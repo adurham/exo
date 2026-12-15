@@ -2035,6 +2035,13 @@ for NODE in "${NODES[@]}"; do
   # EXO_RUNNER_HANG_CEILING_MARGIN_GB: "at ceiling" = footprint within this
   # many GB of hw.memsize (default 2.0). gpu-class extension requires it.
   [ -n "${EXO_RUNNER_HANG_CEILING_MARGIN_GB:-}" ] && EXO_ENV="$EXO_ENV EXO_RUNNER_HANG_CEILING_MARGIN_GB=$EXO_RUNNER_HANG_CEILING_MARGIN_GB"
+  # R1 instrumentation (2026-12-15), default off. Read by
+  # dsv41/r1_instrument.py at engine build. The runner env is an ALLOWLIST, so
+  # without these lines the variables never reach the runner. Values are paths
+  # or 0/1 (no spaces), so they ride in EXO_ENV unquoted.
+  for _r1v in EXO_ROUTER_TRACE EXO_ROUTER_TRACE_DIR EXO_UNCENSOR_HOOK EXO_UNCENSOR_HOOK_ALWAYS; do
+    if [ -n "${!_r1v:-}" ]; then EXO_ENV="$EXO_ENV $_r1v=${!_r1v}"; fi
+  done
   # MLX_JACCL_RELIABLE_INFLIGHT: reliable-path pipeline depth. Depth 8 is
   # validated for sz<=2 chunks (<=16KB concurrent UC sends are clean; the old
   # MUST-be-1 note predates the 2026-07-06 pipelining patch, mlx 452fbebf).

@@ -136,6 +136,15 @@ class Dsv41Builder(MlxBuilder):
     def build(self) -> Engine:
         loaded = self.loaded_dsv41
         assert loaded is not None, "Dsv41Builder.build() before load()"
+        # R1 instrumentation (router trace / refusal-edit hook): inert unless
+        # EXO_ROUTER_TRACE or EXO_UNCENSOR_HOOK is set; a failure here must
+        # never cost the lane.
+        try:
+            from exo.worker.engines.mlx.dsv41 import r1_instrument
+
+            r1_instrument.install(loaded.model, self.group)
+        except Exception as e:  # noqa: BLE001
+            logger.warning(f"[DSV41] r1_instrument install failed: {e!r}")
         engine = Dsv41Engine(
             loaded=loaded,
             model_id=self.model_id,
