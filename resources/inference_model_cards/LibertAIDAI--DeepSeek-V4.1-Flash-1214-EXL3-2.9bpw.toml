@@ -1,0 +1,45 @@
+# DeepSeek-V4.1-Flash-1214, EXL3 2.9 bpw (LibertAI build, revision 2), served by the dedicated DSv4.1 (EXL3) engine.
+#
+# Same engine and geometry as the 1017 card next to it (dealignai--DeepSeek-V4.1-Flash-UNCENSORED-EXL3-2.9bpw.toml: 40 layers, hidden 5120, MoE 384
+# routed top-6 + 1 shared, MLA with one shared KV vector, 1M context, vision tower, DSpark draft head). What is different in this checkpoint, from its
+# own README and a tensor-index diff against the 1017 build:
+#   * six modules are stored as plain FP16 `.weight` instead of EXL3: `attn.indexer.wk` on layers 2/8/14/20 and `engram.wkv` on layers 1/14. The
+#     loader's strict accounting takes them from the plain-tensor path (nothing in this card changes for that);
+#   * `ffn.gate.bias_vl` (image-token routing bias) is IN the checkpoint for all 40 layers, so no sidecar file is needed;
+#   * revision 2 (2026-12-16 commit 40b48425) removed four zero `attn.compressor.ape` placeholders and renamed `mtp.2.markov_head.markov_w1/w2` to
+#     `embed/head`, the names the loader maps. Shards 5, 11, 18, 24, 45 and the index changed against revision 1;
+#   * the Engram tables are NOT in this repo: they are shards 47-48 of deepseek-ai/DeepSeek-V4.1-Flash-1214 (new in 1214; the 1017 tables must not
+#     be reused), found next to the model directory as deepseek-ai--DeepSeek-V4.1-Flash-engram (or via EXO_DSV41_ENGRAM_DIR).
+# Uncensoring is a runtime hook (EXO_UNCENSOR_HOOK), not part of the weights.
+#
+# storage_size = metadata.total_size of the revision-2 model.safetensors.index.json (measured on the downloaded checkpoint, not copied from a page).
+model_id = "LibertAIDAI/DeepSeek-V4.1-Flash-1214-EXL3-2.9bpw"
+n_layers = 40
+hidden_size = 5120
+num_key_value_heads = 1
+supports_tensor = true
+tasks = ["TextGeneration"]
+family = "deepseek"
+quantization = "exl3"
+base_model = "DeepSeek V4.1 Flash 1214"
+engine = "dsv41"
+capabilities = ["text", "thinking", "thinking_toggle", "vision"]
+reasoning_dialect = "tool_conditional"
+
+context_length = 1048576
+backends = ["MlxMetal"]
+[storage_size]
+in_bytes = 211032835744
+
+# GREEDY ONLY, for now. The engine's speculative/greedy round resolves
+# argmaxes; there is no sampling path yet (a non-zero temperature is refused at
+# request time rather than silently served greedy). temperature = 0.0 is
+# therefore the honest card default: it says what this engine does instead of
+# inviting clients to ask for sampling it cannot do. min_p is pinned to 0.0
+# (not omitted) because an absent card value falls through to exo's hardcoded
+# min_p 0.05 -- irrelevant while greedy, but it would silently clip the tail
+# the moment sampling lands. The checkpoint's own README recommends higher
+# temperatures for agentic use; re-point these when sampling exists.
+[sampling_defaults]
+temperature = 0.0
+min_p = 0.0
