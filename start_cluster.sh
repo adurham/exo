@@ -5,6 +5,14 @@
 # Detects the current host and sets up the appropriate environment for the 3-node M4 cluster.
 
 # ── Tunable defaults (override via environment before running) ──
+# EXO_UV_FROZEN=1 passes --frozen to the launcher's `uv sync` / `uv run`: use uv.lock as it is instead of re-resolving.
+# Re-resolution (the default) fetches metadata for every platform's wheels in the lockfile, including ~GB-sized Linux CUDA wheels
+# from GitHub releases, which took >10 min per node on a cold uv cache (2026-12-15) although nothing in pyproject.toml had
+# changed. Use it whenever the dependency set is known unchanged (e.g. only Python/launcher files differ from the last deploy).
+: "${EXO_UV_FROZEN:=0}"
+EXO_UV_FROZEN_FLAG=""
+[ "$EXO_UV_FROZEN" = "1" ] && EXO_UV_FROZEN_FLAG="--frozen"
+
 : "${EXO_FAST_SYNCH:=1}"
 : "${EXO_DISABLE_METAL_TIMEOUT:=1}"
 # GPU command buffer queue depth. Lower = more headroom for macOS
@@ -1756,7 +1764,7 @@ for NODE in "${NODES[@]}"; do
   # intentional -- the unconditional force-reinstall from ./mlx-lm below
   # always overwrites it (see that step's comment for why).
   echo "Syncing dependencies on $NODE..."
-  ssh "$NODE" "$REMOTE_DEV_ENV; zsh -l -c 'cd ~/repos/exo && uv sync --extra mlx --all-packages --inexact --no-install-package mlx'" || {
+  ssh "$NODE" "$REMOTE_DEV_ENV; zsh -l -c 'cd ~/repos/exo && uv sync $EXO_UV_FROZEN_FLAG --extra mlx --all-packages --inexact --no-install-package mlx'" || {
     echo "Failed to sync on $NODE"
     exit 1
   }
@@ -1887,7 +1895,7 @@ sys.exit(0 if got == pathlib.Path(sys.argv[1]).resolve() else 1)
 
   # Rebuild Rust pyo3 bindings from source (uv sync installs a stale pre-compiled version)
   echo "Rebuilding Rust pyo3 bindings on $NODE..."
-  ssh "$NODE" "zsh -l -c 'cd ~/repos/exo && uv pip install maturin 2>/dev/null && uv run maturin develop --release -m rust/exo_rs/Cargo.toml'" || {
+  ssh "$NODE" "zsh -l -c 'cd ~/repos/exo && uv pip install maturin 2>/dev/null && uv run $EXO_UV_FROZEN_FLAG maturin develop --release -m rust/exo_rs/Cargo.toml'" || {
     echo "Failed to rebuild Rust bindings on $NODE"
     exit 1
   }
