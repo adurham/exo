@@ -181,3 +181,24 @@ def test_hook_always_env(tmp_path, monkeypatch: pytest.MonkeyPatch) -> None:
     monkeypatch.setenv("EXO_ROUTER_TRACE_DIR", str(tmp_path))
     r1.install(m, None)
     assert not np.allclose(np.asarray(m.layers[0].attn.wo_b(x)), base)  # active without a flag file
+
+
+def test_hook_counts_only_applied_calls(tmp_path, monkeypatch: pytest.MonkeyPatch) -> None:
+    p, Q, S = _edit(tmp_path)
+    m = _model(seed=7)
+    x = mx.random.normal((2, 6))
+    monkeypatch.setenv("EXO_UNCENSOR_HOOK", str(p))
+    monkeypatch.setenv("EXO_ROUTER_TRACE_DIR", str(tmp_path))
+    r1.install(m, None)
+    status = tmp_path / "hook_calls_rank0.txt"
+    m.layers[0].attn.wo_b(x)                       # flag absent: the hook does not run, nothing is counted
+    assert not status.exists()
+    (tmp_path / "HOOK").touch()
+    m.layers[0].attn.wo_b(x)
+    assert status.read_text().split()[0] == "1"    # the first applied call is recorded at once
+    for _ in range(499):
+        m.layers[2].attn.wo_b(x)
+    assert int(status.read_text().split()[0]) == 500   # then every 500th
+    (tmp_path / "HOOK").unlink()
+    m.layers[0].attn.wo_b(x)
+    assert int(status.read_text().split()[0]) == 500   # off again: no more counting

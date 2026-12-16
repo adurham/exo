@@ -160,18 +160,42 @@ def install_trace(model: Any, group: Any, out_dir: str) -> int:
     return n
 
 
-def _hook_class(base: type, post: Any, flag: Any) -> type:
+def _hook_class(base: type, post: Any, flag: Any, count: Any = None) -> type:
     def __call__(self, *a: Any, **k: Any):
         y = base.__call__(self, *a, **k)
-        return post(y) if flag() else y
+        if not flag():
+            return y
+        if count is not None:
+            count()
+        return post(y)
 
     return type(base.__name__ + "R1Hook", (base,), {"__call__": __call__})
 
 
-def install_hook(model: Any, npz_path: str, out_dir: str) -> int:
+def _make_counter(out_dir: str, rank: int):
+    """Counts applied hook calls and keeps <dir>/hook_calls_rank<R>.txt current (first call, then every 500th), so a smoke test
+    can PROVE the projection ran (a hook that silently never runs would otherwise read as 'free')."""
+    state = [0]
+    path = os.path.join(out_dir, f"hook_calls_rank{rank}.txt")
+
+    def count() -> None:
+        state[0] += 1
+        if state[0] == 1 or state[0] % 500 == 0:
+            try:
+                with open(path, "w") as f:
+                    f.write(f"{state[0]} {time.time():.0f}\n")
+            except OSError:
+                pass
+
+    return count
+
+
+def install_hook(model: Any, npz_path: str, out_dir: str, rank: int = 0) -> int:
     import mlx.core as mx
     import numpy as np
 
+    os.makedirs(out_dir, exist_ok=True)
+    count = _make_counter(out_dir, rank)
     z = np.load(npz_path)
     Q = np.asarray(z["Q"], dtype=np.float32)  # [dim, 2]
     S = np.asarray(z["scales"], dtype=np.float32)  # [n_layers, 2]
@@ -202,7 +226,7 @@ def install_hook(model: Any, npz_path: str, out_dir: str) -> int:
                 continue
             mod._r1_hooked = True
             qs = mx.array(np.ascontiguousarray(s * Q))  # [dim, 2], strength folded in
-            mod.__class__ = _hook_class(type(mod), make_post(qs), flag)
+            mod.__class__ = _hook_class(type(mod), make_post(qs), flag, count)
             n += 1
     return n
 
@@ -219,6 +243,7 @@ def install(model: Any, group: Any) -> dict[str, int]:
     if trace_on:
         out["gates_wrapped"] = install_trace(model, group, out_dir)
     if hook_path:
-        out["hook_sites"] = install_hook(model, hook_path, out_dir)
+        rank = 0 if group is None else int(group.rank())
+        out["hook_sites"] = install_hook(model, hook_path, out_dir, rank)
     _log().info(f"[R1] instrumentation installed: {out} (dir {out_dir})")
     return out
