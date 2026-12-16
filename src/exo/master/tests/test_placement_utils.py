@@ -1365,3 +1365,103 @@ def test_jaccl_coordinator_end_to_end_skips_link_local_cable():
 def testis_link_local_ipv4_boundaries(address: str, expected: bool):
     """Exact /16 boundaries, and no crash on junk input."""
     assert is_link_local_ipv4(address) is expected
+
+
+# --- EXO_JACCL_COORD_IP_PREFIX / EXO_JACCL_COORD_FROM_IFACES (2026-12-15) -------------------------------------------------
+# Opt-in overrides for jaccl's TCP side channel. Unset they must change nothing.
+
+
+def _lan_and_tailscale_topology(node0: NodeId, node1: NodeId) -> Topology:
+    """node1 reaches node0 over the LAN and over Tailscale (socket edges), plus the RDMA cable."""
+    topology = Topology()
+    topology.add_connection(_rdma_conn(node0, node1, "rdma_en3", "rdma_en4"))
+    topology.add_connection(_rdma_conn(node1, node0, "rdma_en4", "rdma_en3"))
+    for ip in ("192.168.86.27", "100.66.38.13"):
+        topology.add_connection(
+            Connection(
+                source=node1,
+                sink=node0,
+                edge=SocketConnection(
+                    sink_multiaddr=Multiaddr(address=f"/ip4/{ip}/tcp/52415")
+                ),
+            )
+        )
+    return topology
+
+
+def _coordinator_network(node0: NodeId, node1: NodeId) -> dict:
+    return {
+        node0: NodeNetworkInfo(
+            interfaces=[
+                NetworkInterfaceInfo(
+                    name="en0", ip_address="192.168.86.27", interface_type="ethernet"
+                ),
+                NetworkInterfaceInfo(
+                    name="utun0", ip_address="100.66.38.13", interface_type="unknown"
+                ),
+                NetworkInterfaceInfo(
+                    name="en3",
+                    ip_address="192.168.201.2",
+                    interface_type="maybe_ethernet",
+                ),
+            ]
+        ),
+        node1: NodeNetworkInfo(
+            interfaces=[
+                NetworkInterfaceInfo(
+                    name="en0", ip_address="192.168.86.77", interface_type="ethernet"
+                ),
+                NetworkInterfaceInfo(
+                    name="en4",
+                    ip_address="192.168.201.1",
+                    interface_type="maybe_ethernet",
+                ),
+            ]
+        ),
+    }
+
+
+def _coordinators(node0: NodeId, node1: NodeId) -> dict:
+    return get_mlx_jaccl_coordinators(
+        coordinator=node0,
+        coordinator_port=5000,
+        cycle_digraph=_lan_and_tailscale_topology(node0, node1),
+        node_network=_coordinator_network(node0, node1),
+    )
+
+
+def test_coord_ip_prefix_unset_changes_nothing(monkeypatch):
+    monkeypatch.delenv("EXO_JACCL_COORD_IP_PREFIX", raising=False)
+    monkeypatch.delenv("EXO_JACCL_COORD_FROM_IFACES", raising=False)
+    node0 = NodeId("00000000-0000-0000-0000-000000000000")
+    node1 = NodeId("11111111-1111-1111-1111-111111111111")
+    assert _coordinators(node0, node1)[node1] == "192.168.86.27:5000"
+
+
+def test_coord_ip_prefix_selects_tailscale_address(monkeypatch):
+    monkeypatch.setenv("EXO_JACCL_COORD_IP_PREFIX", "100.")
+    monkeypatch.delenv("EXO_JACCL_COORD_FROM_IFACES", raising=False)
+    node0 = NodeId("00000000-0000-0000-0000-000000000000")
+    node1 = NodeId("11111111-1111-1111-1111-111111111111")
+    result = _coordinators(node0, node1)
+    assert result[node1] == "100.66.38.13:5000"
+    assert result[node0] == "0.0.0.0:5000"  # the coordinator itself still listens everywhere
+
+
+def test_coord_ip_prefix_without_a_match_falls_back_to_the_default(monkeypatch):
+    monkeypatch.setenv("EXO_JACCL_COORD_IP_PREFIX", "10.99.")
+    node0 = NodeId("00000000-0000-0000-0000-000000000000")
+    node1 = NodeId("11111111-1111-1111-1111-111111111111")
+    assert _coordinators(node0, node1)[node1] == "192.168.86.27:5000"
+
+
+def test_coord_from_ifaces_finds_an_address_with_no_socket_edge(monkeypatch):
+    """The reachability probe runs detached and cannot see the Thunderbolt subnet, so there is no socket edge to
+    192.168.201.2; with FROM_IFACES the coordinator's own interface list supplies it."""
+    monkeypatch.setenv("EXO_JACCL_COORD_IP_PREFIX", "192.168.201.")
+    node0 = NodeId("00000000-0000-0000-0000-000000000000")
+    node1 = NodeId("11111111-1111-1111-1111-111111111111")
+    monkeypatch.delenv("EXO_JACCL_COORD_FROM_IFACES", raising=False)
+    assert _coordinators(node0, node1)[node1] == "192.168.86.27:5000"  # edges only: no match, default
+    monkeypatch.setenv("EXO_JACCL_COORD_FROM_IFACES", "1")
+    assert _coordinators(node0, node1)[node1] == "192.168.201.2:5000"
