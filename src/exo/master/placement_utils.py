@@ -939,6 +939,33 @@ def get_mlx_jaccl_coordinators(
             excluded_rdma_ifaces=reserved,
             prefer_thunderbolt=True,
         )
+        # Opt-in override (2026-12-15): EXO_JACCL_COORD_IP_PREFIX="100." makes the TCP side channel use the coordinator's
+        # Tailscale address when one is reachable. On that night every connection a Studio started over the home LAN
+        # (including jaccl's bootstrap and its coord group) stalled for 30+ s while the same connections over Tailscale
+        # were stable, and the control channel is tiny (RDMA still carries every tensor). Unset = unchanged behaviour.
+        _prefixes = tuple(
+            p.strip()
+            for p in os.environ.get("EXO_JACCL_COORD_IP_PREFIX", "").split(",")
+            if p.strip()
+        )
+        if _prefixes:
+            _preferred = sorted(
+                c
+                for c in _find_connection_ip(
+                    n,
+                    coordinator,
+                    cycle_digraph,
+                    node_network,
+                    excluded_rdma_ifaces=reserved,
+                )
+                if c.startswith(_prefixes)
+            )
+            if _preferred:
+                logger.warning(
+                    f"jaccl coordinator for {n}: EXO_JACCL_COORD_IP_PREFIX={_prefixes} "
+                    f"overrides {ip} -> {_preferred[0]}"
+                )
+                return _preferred[0]
         if ip is not None:
             if is_link_local_ipv4(ip):
                 logger.warning(

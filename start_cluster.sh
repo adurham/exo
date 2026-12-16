@@ -2047,7 +2047,7 @@ for NODE in "${NODES[@]}"; do
   # dsv41/r1_instrument.py at engine build. The runner env is an ALLOWLIST, so
   # without these lines the variables never reach the runner. Values are paths
   # or 0/1 (no spaces), so they ride in EXO_ENV unquoted.
-  for _r1v in EXO_ROUTER_TRACE EXO_ROUTER_TRACE_DIR EXO_UNCENSOR_HOOK EXO_UNCENSOR_HOOK_ALWAYS; do
+  for _r1v in EXO_ROUTER_TRACE EXO_ROUTER_TRACE_DIR EXO_UNCENSOR_HOOK EXO_UNCENSOR_HOOK_ALWAYS EXO_JACCL_COORD_IP_PREFIX; do
     if [ -n "${!_r1v:-}" ]; then EXO_ENV="$EXO_ENV $_r1v=${!_r1v}"; fi
   done
   # MLX_JACCL_RELIABLE_INFLIGHT: reliable-path pipeline depth. Depth 8 is
