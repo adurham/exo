@@ -949,7 +949,7 @@ def get_mlx_jaccl_coordinators(
             if p.strip()
         )
         if _prefixes:
-            _preferred = sorted(
+            _cands = {
                 c
                 for c in _find_connection_ip(
                     n,
@@ -959,7 +959,17 @@ def get_mlx_jaccl_coordinators(
                     excluded_rdma_ifaces=reserved,
                 )
                 if c.startswith(_prefixes)
-            )
+            }
+            # EXO_JACCL_COORD_FROM_IFACES=1: also take addresses straight from the coordinator's own interface list. The reachability
+            # probe runs in the exo process, which (detached) cannot reach the Thunderbolt subnet, so that edge may be absent
+            # even though the runner (started from a held ssh session) can use it.
+            if os.environ.get("EXO_JACCL_COORD_FROM_IFACES") == "1":
+                _cands |= {
+                    i.ip_address
+                    for i in node_network.get(coordinator, NodeNetworkInfo()).interfaces
+                    if i.ip_address and i.ip_address.startswith(_prefixes)
+                }
+            _preferred = sorted(_cands)
             if _preferred:
                 logger.warning(
                     f"jaccl coordinator for {n}: EXO_JACCL_COORD_IP_PREFIX={_prefixes} "

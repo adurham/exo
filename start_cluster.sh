@@ -2047,7 +2047,7 @@ for NODE in "${NODES[@]}"; do
   # dsv41/r1_instrument.py at engine build. The runner env is an ALLOWLIST, so
   # without these lines the variables never reach the runner. Values are paths
   # or 0/1 (no spaces), so they ride in EXO_ENV unquoted.
-  for _r1v in EXO_ROUTER_TRACE EXO_ROUTER_TRACE_DIR EXO_UNCENSOR_HOOK EXO_UNCENSOR_HOOK_ALWAYS EXO_JACCL_COORD_IP_PREFIX; do
+  for _r1v in EXO_ROUTER_TRACE EXO_ROUTER_TRACE_DIR EXO_UNCENSOR_HOOK EXO_UNCENSOR_HOOK_ALWAYS EXO_JACCL_COORD_IP_PREFIX EXO_JACCL_COORD_FROM_IFACES; do
     if [ -n "${!_r1v:-}" ]; then EXO_ENV="$EXO_ENV $_r1v=${!_r1v}"; fi
   done
   # MLX_JACCL_RELIABLE_INFLIGHT: reliable-path pipeline depth. Depth 8 is
@@ -3746,7 +3746,18 @@ RELAUNCH_BODY
   rm -f "$RELAUNCH_TMP"
 
   if [ "$NODE" == "macstudio-m4-1" ] || [ "$NODE" == "macstudio-m4-2" ]; then
-    ssh "$NODE" "screen -dmS exorun zsh -l -c '$LAUNCH_CMD'"
+    if [ "${EXO_LAUNCH_HOLD_SESSION:-0}" = "1" ]; then
+      # EXO_LAUNCH_HOLD_SESSION=1 (2026-12-15): start exo as the child of a LIVE ssh session that this script keeps open, not
+      # under a detached `screen`. macOS 27 refuses detached processes the Thunderbolt subnet (connect -> EHOSTUNREACH) but lets
+      # processes in an interactive session use it (measured: 0.1 ms vs relayed Tailscale 70 ms), and that standing is inherited by
+      # the runner subprocesses. The script then stays alive after READY (see the end) and stopping it stops exo. Default off.
+      ssh -T -o ServerAliveInterval=15 -o ServerAliveCountMax=8 "$NODE" "zsh -l -c '$LAUNCH_CMD'" </dev/null >/dev/null 2>&1 &
+      HOLD_PIDS="${HOLD_PIDS:-} $!"
+      trap 'kill ${HOLD_PIDS:-} 2>/dev/null' EXIT TERM INT HUP
+      echo "  exo on $NODE is held in an ssh session (pid $!)"
+    else
+      ssh "$NODE" "screen -dmS exorun zsh -l -c '$LAUNCH_CMD'"
+    fi
   else
     ssh "$NODE" "screen -dmS exorun zsh -l -c 'cd ~/repos/exo && $EXO_ENV EXO_DISCOVERY_PEERS=$NODE_PEERS $ZENOH_CONNECT_ENV .venv/bin/python -m exo -v >> ~/exo.log 2>&1'"
   fi
@@ -4127,3 +4138,9 @@ fi
 
 # Final environment export
 export IBV_FORK_SAFE=${IBV_FORK_SAFE:-1}
+
+# EXO_LAUNCH_HOLD_SESSION=1: keep the ssh sessions that hold exo open (the trap above stops them, and so exo, when this script ends).
+if [ -n "${HOLD_PIDS:-}" ]; then
+  echo "EXO_LAUNCH_HOLD_SESSION: holding exo's ssh sessions open (pids:${HOLD_PIDS}); stop this script to stop exo."
+  wait
+fi
