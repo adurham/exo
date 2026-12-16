@@ -3844,8 +3844,10 @@ M4_2_NODE_ID=""
 MBP_NODE_ID=""
 for i in {1..15}; do
   NODE_STATE=$(curl -s "$API/state")
-  M4_1_NODE_ID=$(echo "$NODE_STATE" | jq -r '.nodeIdentities | to_entries[] | select(.value.friendlyName | test("Studio.*M4-1")) | .key')
-  M4_2_NODE_ID=$(echo "$NODE_STATE" | jq -r '.nodeIdentities | to_entries[] | select(.value.friendlyName | test("Studio.*M4-2")) | .key')
+  # friendlyName is the macOS computer name: "Mac Studio M4-1" in the past, "Adam's Mac Studio M4 Max 1" since the macOS 27 era
+  # (the old pattern `Studio.*M4-1` matched neither Studio on 2026-12-15 and the launcher skipped instance creation). Accept both.
+  M4_1_NODE_ID=$(echo "$NODE_STATE" | jq -r '.nodeIdentities | to_entries[] | select(.value.friendlyName | test("Studio.*M4[- ](Max[- ])?1$")) | .key')
+  M4_2_NODE_ID=$(echo "$NODE_STATE" | jq -r '.nodeIdentities | to_entries[] | select(.value.friendlyName | test("Studio.*M4[- ](Max[- ])?2$")) | .key')
   # MBP_NODE_ID=$(echo "$NODE_STATE" | jq -r '.nodeIdentities | to_entries[] | select(.value.friendlyName | test("MacBook")) | .key')
 
   if [ -n "$M4_1_NODE_ID" ] && [ -n "$M4_2_NODE_ID" ]; then
