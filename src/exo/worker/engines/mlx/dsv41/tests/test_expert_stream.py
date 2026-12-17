@@ -3,6 +3,8 @@ one source per (rank, world) and refuses a pool larger than the layer, and the s
 
 from __future__ import annotations
 
+import json
+import time
 from types import SimpleNamespace
 
 import pytest
@@ -12,6 +14,7 @@ from exo.worker.engines.mlx.dsv41.expert_stream import (
     StreamSettings,
     collect_stream_stats,
     make_experts_factory,
+    start_stats_reporter,
     stream_settings,
     streamed_experts,
 )
@@ -246,3 +249,69 @@ def test_stats_add_up_over_pooled_layers_and_ignore_resident_ones():
     assert collect_stream_stats(SimpleNamespace(layers=[resident, dense])) == {}
     assert collect_stream_stats(SimpleNamespace()) == {}
     assert expert_stream.ENV_SLOTS == "EXO_DSV41_STREAM_SLOTS"
+
+
+def test_the_stats_reporter_writes_the_totals_and_per_layer_counters_and_stops(
+    tmp_path,
+):
+    pooled = [
+        SimpleNamespace(
+            ffn=SimpleNamespace(
+                experts=SimpleNamespace(
+                    _sg=_pool(
+                        90,
+                        10,
+                        4,
+                        3,
+                        50,
+                        1.0,
+                        0.5,
+                        0.25,
+                        1000,
+                        prefill=(1, 10, 4, 6, 0.1, 0.1),
+                    )
+                )
+            )
+        ),
+        SimpleNamespace(
+            ffn=SimpleNamespace(
+                experts=SimpleNamespace(
+                    _sg=_pool(10, 30, 8, 20, 70, 2.0, 1.5, 0.75, 3000)
+                )
+            )
+        ),
+    ]
+    model = SimpleNamespace(layers=pooled)
+    lines: list[str] = []
+    handle = start_stats_reporter(
+        model, str(tmp_path / "d"), 1, interval=0.02, log=lines.append
+    )
+    assert handle is not None
+    thread, stop = handle
+    path = tmp_path / "d" / "stream_stats_rank1.json"
+    deadline = time.time() + 5
+    while not path.exists() and time.time() < deadline:
+        time.sleep(0.01)
+    got = json.loads(path.read_text())
+    assert (got["layers"], got["hits"], got["misses"], got["bytes_read"]) == (
+        2,
+        100,
+        40,
+        4000,
+    )
+    assert got["per_layer"] == [[90, 10, 3], [10, 30, 20]]
+    assert got["time"] > 0
+    assert not (tmp_path / "d" / "stream_stats_rank1.json.tmp").exists()
+    deadline = time.time() + 5
+    while not lines and time.time() < deadline:
+        time.sleep(0.01)
+    assert lines
+    assert "miss rate 0.286" in lines[0]
+    stop.set()
+    thread.join(timeout=5)
+    assert not thread.is_alive()
+    # an all-resident model gets no reporter at all
+    assert (
+        start_stats_reporter(SimpleNamespace(layers=[]), str(tmp_path / "e"), 0) is None
+    )
+    assert not (tmp_path / "e").exists()

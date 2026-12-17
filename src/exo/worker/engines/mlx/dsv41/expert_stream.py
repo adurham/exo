@@ -17,7 +17,10 @@ Memory: ``slots * rank_bytes`` per layer (226 slots of 6.36 MiB = 1.40 GiB per l
 
 from __future__ import annotations
 
+import json
 import os
+import threading
+import time
 from collections.abc import Callable, Iterator, Mapping
 from contextlib import contextmanager
 from dataclasses import dataclass
@@ -26,8 +29,10 @@ from typing import Any
 from .expert_cache import ExpertCache
 
 __all__ = [
+    "StreamSettings",
     "collect_stream_stats",
     "make_experts_factory",
+    "start_stats_reporter",
     "stream_settings",
     "streamed_experts",
 ]
@@ -37,6 +42,9 @@ ENV_SHARE = "EXO_DSV41_STREAM_PROTECTED_SHARE"
 ENV_NOCACHE = "EXO_DSV41_STREAM_NOCACHE"
 ENV_WORKERS = "EXO_DSV41_STREAM_READ_WORKERS"
 ENV_PREFILL = "EXO_DSV41_STREAM_PREFILL"
+ENV_STATS_DIR = (
+    "EXO_DSV41_STREAM_STATS_DIR"  # read by load.py: where start_stats_reporter writes
+)
 
 
 @dataclass(frozen=True)
@@ -186,3 +194,55 @@ def collect_stream_stats(model: Any) -> dict[str, Any]:
         "prefill_read_s": sum(p.stats.prefill_read_s for p in pools),
         "prefill_write_s": sum(p.stats.prefill_write_s for p in pools),
     }
+
+
+def start_stats_reporter(
+    model: Any,
+    directory: str,
+    rank: int,
+    *,
+    interval: float = 5.0,
+    log: Callable[[str], None] | None = None,
+) -> tuple[threading.Thread, threading.Event] | None:
+    """Write ``collect_stream_stats(model)`` (plus per-layer hits/misses/evictions) to ``<directory>/stream_stats_rank<rank>.json`` every ``interval`` seconds.
+
+    A daemon thread; the counters are plain integers updated by the forward, so reading them from here needs no lock. A failing write is swallowed: statistics must
+    never reach the serving path. ``log`` gets one line per minute while the pools are being used. Returns (thread, stop event), or None for an all-resident model.
+    """
+    pools = _pools(model)
+    if not pools:
+        return None
+    os.makedirs(directory, exist_ok=True)
+    path = os.path.join(directory, f"stream_stats_rank{rank}.json")
+    stop = threading.Event()
+
+    def run() -> None:
+        last_calls, last_log = -1, 0.0
+        while not stop.wait(interval):
+            try:
+                s = collect_stream_stats(model)
+                s["time"] = time.time()
+                s["per_layer"] = [
+                    [p.cache.hits, p.cache.misses, p.cache.evictions] for p in pools
+                ]
+                tmp = path + ".tmp"
+                with open(tmp, "w") as f:
+                    json.dump(s, f)
+                os.replace(tmp, path)
+                if (
+                    log is not None
+                    and s["calls"] != last_calls
+                    and s["time"] - last_log >= 60
+                ):
+                    last_calls, last_log = s["calls"], s["time"]
+                    log(
+                        f"[DSV41] stream pools: {s['calls']} layer-passes, miss rate {s['miss_rate']:.3f}, "
+                        f"{s['bytes_read'] / 2**30:.1f} GiB read, read {s['read_s']:.1f}s write {s['write_s']:.1f}s sync {s['sync_s']:.1f}s, "
+                        f"prefill {s['prefill_calls']} fills ({s['prefill_copied']} copied / {s['prefill_read']} read)"
+                    )
+            except Exception:  # noqa: BLE001 -- never let statistics touch serving
+                pass
+
+    t = threading.Thread(target=run, name="dsv41-stream-stats", daemon=True)
+    t.start()
+    return t, stop

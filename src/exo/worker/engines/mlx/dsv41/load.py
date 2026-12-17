@@ -35,7 +35,11 @@ from exo.shared.types.worker.runner_response import ModelLoadingResponse
 from exo.shared.types.worker.shards import ShardMetadata, TensorShardMetadata
 from exo.worker.engines.mlx.dsv41.engram import ensure_engram_token_map
 from exo.worker.engines.mlx.dsv41.errors import Dsv41UnsupportedPlacement
-from exo.worker.engines.mlx.dsv41.expert_stream import streamed_experts
+from exo.worker.engines.mlx.dsv41.expert_stream import (
+    ENV_STATS_DIR,
+    start_stats_reporter,
+    streamed_experts,
+)
 from exo.worker.engines.mlx.utils_mlx import get_tokenizer, set_wired_limit_for_model
 from exo.worker.runner.bootstrap import logger
 
@@ -171,6 +175,9 @@ def load_dsv41(
             group=group,
         )
     built = sorted(int(k) for k in (report.get("layers") or {}))
+    stats_dir = os.environ.get(ENV_STATS_DIR, "").strip()
+    if stream_slots and stats_dir:
+        start_stats_reporter(model, stats_dir, rank, log=logger.info)
     total = len(getattr(model, "layers", []))
     # The EXL3 build is eager Python work with no per-layer hook; report the
     # layers as a completed sweep so the supervisor's load progress advances
