@@ -139,3 +139,26 @@ def test_the_placement_waits_for_a_name_that_has_not_arrived(monkeypatch):
     monkeypatch.setenv("EXO_STABLE_RANK_ORDER", "1")
     with pytest.raises(ValueError, match="friendly name"):
         _rank_zero(("a", "b"), (0, 1), identities=False)
+
+
+def test_every_api_placement_call_passes_the_node_names():
+    """The API dry-runs ``place_instance`` before it hands the command to the master (preview, validation, growth reserve); a call without ``node_identities`` fails with
+    EXO_STABLE_RANK_ORDER on, and the launcher then retries until its placement attempts run out (found on the first beside window)."""
+    import ast
+    from pathlib import Path
+
+    import exo.api.main as api_main
+
+    tree = ast.parse(Path(api_main.__file__).read_text())
+    calls = [
+        n
+        for n in ast.walk(tree)
+        if isinstance(n, ast.Call)
+        and isinstance(n.func, ast.Name)
+        and n.func.id == "get_instance_placements"
+    ]
+    assert len(calls) >= 3
+    for call in calls:
+        assert "node_identities" in {k.arg for k in call.keywords}, (
+            f"line {call.lineno}"
+        )

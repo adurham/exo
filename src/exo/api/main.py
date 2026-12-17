@@ -663,6 +663,7 @@ class API:
                 current_instances=self.state.instances,
                 download_status=self.state.downloads,
                 node_rdma_ctl=self.state.node_rdma_ctl,
+                node_identities=self.state.node_identities,
                 runners=self.state.runners,
             )
         except ValueError as exc:
@@ -729,6 +730,7 @@ class API:
                     required_nodes=required_nodes,
                     download_status=self.state.downloads,
                     node_rdma_ctl=self.state.node_rdma_ctl,
+                    node_identities=self.state.node_identities,
                     runners=self.state.runners,
                 )
             except ValueError as exc:
@@ -1552,6 +1554,7 @@ class API:
                     current_instances=self.state.instances,
                     download_status=self.state.downloads,
                     node_rdma_ctl=self.state.node_rdma_ctl,
+                    node_identities=self.state.node_identities,
                 )
             except InsufficientMemoryError as exc:
                 # This candidate is viable except for currently-reported node
