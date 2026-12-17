@@ -77,9 +77,9 @@ def run_pair(mx, full, pooled, rng, rows, idx):
     )
 
 
-def assert_slots_hold_their_experts(src, pooled, tag):
+def assert_slots_hold_their_experts(src, pooled, tag, layer=1):
     for e, slot in pooled.resident().items():
-        want_t = src.read(1, e)
+        want_t = src.read(layer, e)
         got_t = pooled.slot_tensors(slot)
         for name in FIELDS:
             assert np.array_equal(got_t[name], getattr(want_t, name)), (
@@ -118,6 +118,10 @@ def test_pooled_output_is_bit_identical_to_the_full_stack(mx, ckpt, world):
             assert_slots_hold_their_experts(src, pooled, (world, rank))
             assert pooled.stats.misses == cache.misses
             assert pooled.stats.bytes_read > 0
+            # the per-expert counters add up to the totals (they select what is worth repacking and replay policies)
+            assert int(pooled.stats.miss_by_expert.sum()) == pooled.stats.misses
+            assert int(pooled.stats.lookup_by_expert.sum()) == pooled.stats.resolved
+            assert (pooled.stats.miss_by_expert <= pooled.stats.lookup_by_expert).all()
 
 
 @pytest.mark.slow
@@ -144,6 +148,7 @@ def test_prefill_on_the_scratch_is_bit_identical_and_leaves_the_pool_alone(
                 protected_share=0.5,
                 scratch=ScratchProvider(),
                 read_workers=3,
+                prefill="scratch",
             )
             hot = rng.choice(N_EXPERTS, 30, replace=False)
             for _ in range(40):  # warm the pool with decode traffic
@@ -201,26 +206,99 @@ def test_prefill_on_the_scratch_is_bit_identical_and_leaves_the_pool_alone(
 
 
 @pytest.mark.slow
-def test_a_prefill_chunk_larger_than_the_pool_needs_the_scratch(mx, ckpt):
-    from exo.worker.engines.mlx.dsv41.expert_pool import (
-        PooledExperts,
-        ScratchProvider,
-    )
+@pytest.mark.parametrize("world", [1, 2])
+def test_prefill_through_the_pool_is_bit_identical_and_warms_the_pool(mx, ckpt, world):
+    """Chunks of 9-128 rows need more experts than the pool has slots; the pool runs them in rounds and ends up holding what the chunk used."""
+    from mlx_lm.models.exl3.loader import Exl3Checkpoint, load_experts
 
-    rng = np.random.default_rng(3)
+    from exo.worker.engines.mlx.dsv41.expert_pool import PooledExperts
+
+    rng = np.random.default_rng(300 + world)
+    for rank in range(world):
+        with Exl3Checkpoint(ckpt) as ck:
+            full = load_experts(ck, 1, rank=rank, world=world)
+        with ExpertSource(ckpt, rank=rank, world=world, nocache=False) as src:
+            pooled = PooledExperts(src, 1, SLOTS, protected_share=0.5, read_workers=3)
+            assert pooled._scratch is None  # no scratch stacks at all
+            cache, st = pooled.cache, pooled.stats
+            hot = rng.choice(N_EXPERTS, 30, replace=False)
+            for step, rows in enumerate(
+                (9, 64, 128, 40, 100, 16, 128)
+            ):  # the first chunks meet a cold pool: several rounds
+                idx = draw(rng, rows, hot, cap=None)
+                uniq = {int(e) for e in np.unique(idx)}
+                held_before = set(pooled.resident()) & uniq
+                counters = (cache.hits, cache.misses, st.calls, st.misses)
+                reads0, pcalls0, pread0, pcopied0 = (
+                    src.reads,
+                    st.prefill_calls,
+                    st.prefill_read,
+                    st.prefill_copied,
+                )
+                diff = run_pair(mx, full, pooled, rng, rows, idx)
+                assert diff == 0.0, (
+                    f"world={world} rank={rank} step {step} rows={rows}: max abs diff {diff:.3g}"
+                )
+                # the chunk's traffic is booked as prefill, not as decode hits/misses
+                assert (cache.hits, cache.misses, st.calls, st.misses) == counters
+                assert st.prefill_calls == pcalls0 + 1
+                assert st.prefill_copied - pcopied0 == len(
+                    held_before
+                )  # served in place
+                # every expert of the chunk the pool did not hold is read exactly once, none twice, and every read is counted
+                assert st.prefill_read - pread0 == len(uniq) - len(held_before)
+                assert src.reads - reads0 == st.prefill_read - pread0
+                # the pool is consistent and holds the right bytes
+                cache.validate()
+                assert_slots_hold_their_experts(src, pooled, (world, rank, step))
+                # ... and it now holds what the chunk used: when the chunk needed at least a pool's worth, every resident expert is one of its experts
+                if len(uniq) >= SLOTS:
+                    assert set(pooled.resident()) <= uniq
+            assert st.prefill_calls == 7
+            assert int(st.prefill_miss_by_expert.sum()) == st.prefill_read
+            # decode afterwards is still bit-identical and finds the chunk's experts in the pool
+            for _ in range(20):
+                assert run_pair(mx, full, pooled, rng, 1, draw(rng, 1, hot)) == 0.0
+            cache.validate()
+
+
+@pytest.mark.slow
+def test_prefill_through_an_empty_pool_takes_several_rounds(mx, ckpt):
+    """A cold pool and a chunk of 96 distinct experts (pool: 64 slots): two rounds, same bytes as the full stack, nothing evicted that the chunk still needed."""
+    from mlx_lm.models.exl3.loader import Exl3Checkpoint, load_experts
+
+    from exo.worker.engines.mlx.dsv41.expert_pool import PooledExperts
+
+    rng = np.random.default_rng(5)
     idx = np.stack(
         [np.arange(r * TOPK, (r + 1) * TOPK) % N_EXPERTS for r in range(40)]
-    )[None]  # 40 rows touching all 96 experts
-    x = mx.array(rng.standard_normal((1, 40, IN_TILES * 16)).astype(np.float16))
+    )  # 40 rows touching all 96 experts
+    for r in range(40):  # expert 7 in EVERY row: by far the busiest
+        if 7 not in idx[r]:
+            idx[r, 0] = 7
+    idx = idx[None]
+    assert (
+        len({int(e) for e in np.unique(idx)}) > SLOTS
+    )  # more than one round on a cold pool
+    with Exl3Checkpoint(ckpt) as ck:
+        full = load_experts(ck, 0, rank=0, world=1)
     with ExpertSource(ckpt, nocache=False) as src:
-        no_scratch = PooledExperts(src, 0, SLOTS)
-        with pytest.raises(CapacityError):
-            no_scratch(x, mx.array(idx.astype(np.int32)))
-        with_scratch = PooledExperts(src, 0, SLOTS, scratch=ScratchProvider())
-        y = with_scratch(x, mx.array(idx.astype(np.int32)))
-        mx.eval(y)
-        assert y.shape == (1, 40, TOPK, IN_TILES * 16)
-        assert len(with_scratch.cache) == 0  # the prompt left the decode pool empty
+        pooled = PooledExperts(src, 0, SLOTS)
+        assert run_pair(mx, full, pooled, rng, 40, idx) == 0.0
+        n_used = len({int(e) for e in np.unique(idx)})
+        assert pooled.stats.prefill_read == n_used  # every expert read exactly once
+        assert pooled.stats.prefill_copied == 0
+        assert len(pooled.cache) == SLOTS  # the pool is full of the chunk's experts
+        assert (
+            7 in pooled.resident()
+        )  # the busiest expert loads last, so it is still there
+        pooled.cache.validate()
+        assert_slots_hold_their_experts(src, pooled, "cold", layer=0)
+        # the same chunk again: what the pool holds is served in place, only the rest is read
+        r0 = src.reads
+        assert run_pair(mx, full, pooled, rng, 40, idx) == 0.0
+        assert pooled.stats.prefill_copied >= SLOTS - 1
+        assert src.reads - r0 == pooled.stats.prefill_read - n_used
 
 
 @pytest.mark.slow
@@ -270,7 +348,7 @@ def test_one_scratch_provider_serves_layers_of_different_bit_widths(mx, tmp_path
         with Exl3Checkpoint(str(ck_dir)) as ck:
             full = load_experts(ck, 0, rank=0, world=1)
         with ExpertSource(str(ck_dir), nocache=False) as src:
-            pooled = PooledExperts(src, 0, SLOTS, scratch=provider)
+            pooled = PooledExperts(src, 0, SLOTS, scratch=provider, prefill="scratch")
             idx = draw(rng, 60, np.arange(N_EXPERTS), cap=None)
             assert run_pair(mx, full, pooled, rng, 60, idx) == 0.0
             assert pooled.stats.prefill_calls == 1

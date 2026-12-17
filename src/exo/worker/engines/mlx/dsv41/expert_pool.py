@@ -56,12 +56,19 @@ class PoolStats:
     sync_s: float = 0.0  # waiting for the router's indices (graph break)
     bytes_read: int = 0
     per_call_misses: list[int] = field(default_factory=list)
+    lookup_by_expert: Any = None  # int32 [n_experts]: how many passes asked for each expert (set by PooledExperts)
+    miss_by_expert: Any = None  # int32 [n_experts]: ... and how many of those asks had to be read from NVMe
     prefill_calls: int = 0
-    prefill_experts: int = 0  # distinct experts staged into the scratch
-    prefill_copied: int = 0  # ... of which came from this layer's pool (GPU copy)
+    prefill_experts: int = 0  # distinct experts a prefill chunk needed from this layer
+    prefill_copied: int = 0  # ... of which the pool held already (scratch mode: copied on the GPU; pool mode: served in place)
     prefill_read: int = 0  # ... of which were read from NVMe
     prefill_read_s: float = 0.0
     prefill_write_s: float = 0.0
+    prefill_miss_by_expert: Any = (
+        None  # int32 [n_experts]: NVMe reads per expert during prefill (pool mode)
+    )
+    prefill_hits: int = 0  # pool mode: cache hits / misses of the prefill chunks (kept out of the decode counters)
+    prefill_misses: int = 0
 
 
 class _SlotStack:
@@ -154,24 +161,49 @@ class _SlotStack:
         sw._dn_suh[idx] = mx.array(np.stack([t.dn_suh for t in tensors]))
         sw._dn_svh[idx] = mx.array(np.stack([t.dn_svh for t in tensors]))
 
-    def copy_many(self, other: _SlotStack, src: np.ndarray, dst: np.ndarray) -> None:
-        """Slots ``src`` of ``other`` into slots ``dst`` of this stack, on the GPU (same geometry)."""
+    def write_run(self, tensors: list[ExpertTensors], start: int) -> None:
+        """Experts into the CONSECUTIVE slots ``start`` .. ``start + len - 1``: one slice update per array (no index scatter, which copies the whole stack)."""
+        mx, g, sw = self._mx, self.geom, self.switch
+        k = len(tensors)
+        hpt, dnt = g.hpt, g.dn_tiles
+
+        def cat(name: str) -> Any:
+            return mx.array(
+                np.concatenate([getattr(t, name) for t in tensors], axis=1).view(
+                    np.uint16
+                )
+            )
+
+        sw._gu_trellis[:, start * hpt : (start + k) * hpt, :] = cat("gate")
+        sw._gu_trellis[:, (self.n + start) * hpt : (self.n + start + k) * hpt, :] = cat(
+            "up"
+        )
+        sw._dn_trellis[:, start * dnt : (start + k) * dnt, :] = cat("down")
+        sw._gu_suh[start : start + k] = mx.array(np.stack([t.gu_suh for t in tensors]))
+        sw._gu_svh[start : start + k] = mx.array(np.stack([t.gu_svh for t in tensors]))
+        sw._dn_suh[start : start + k] = mx.array(np.stack([t.dn_suh for t in tensors]))
+        sw._dn_svh[start : start + k] = mx.array(np.stack([t.dn_svh for t in tensors]))
+
+    def copy_run(self, other: _SlotStack, src: np.ndarray, start: int) -> None:
+        """Slots ``src`` of ``other`` into the CONSECUTIVE slots ``start`` .. of this stack, on the GPU (same geometry): a gather, then one slice update per array."""
         mx, g, sw, ow = self._mx, self.geom, self.switch, other.switch
-        src, dst = np.asarray(src, np.int64), np.asarray(dst, np.int64)
-        sw._gu_trellis[:, self._columns(dst, g.hpt), :] = ow._gu_trellis[
-            :, other._columns(src, g.hpt), :
+        src = np.asarray(src, np.int64)
+        k = len(src)
+        hpt, dnt = g.hpt, g.dn_tiles
+        sw._gu_trellis[:, start * hpt : (start + k) * hpt, :] = ow._gu_trellis[
+            :, other._columns(src, hpt), :
         ]
-        sw._gu_trellis[:, self._columns(dst, g.hpt, self.n), :] = ow._gu_trellis[
-            :, other._columns(src, g.hpt, other.n), :
+        sw._gu_trellis[:, (self.n + start) * hpt : (self.n + start + k) * hpt, :] = (
+            ow._gu_trellis[:, other._columns(src, hpt, other.n), :]
+        )
+        sw._dn_trellis[:, start * dnt : (start + k) * dnt, :] = ow._dn_trellis[
+            :, other._columns(src, dnt), :
         ]
-        sw._dn_trellis[:, self._columns(dst, g.dn_tiles), :] = ow._dn_trellis[
-            :, other._columns(src, g.dn_tiles), :
-        ]
-        s, d = mx.array(src), mx.array(dst)
-        sw._gu_suh[d] = ow._gu_suh[s]
-        sw._gu_svh[d] = ow._gu_svh[s]
-        sw._dn_suh[d] = ow._dn_suh[s]
-        sw._dn_svh[d] = ow._dn_svh[s]
+        s = mx.array(src)
+        sw._gu_suh[start : start + k] = ow._gu_suh[s]
+        sw._gu_svh[start : start + k] = ow._gu_svh[s]
+        sw._dn_suh[start : start + k] = ow._dn_suh[s]
+        sw._dn_svh[start : start + k] = ow._dn_svh[s]
 
     def slot_tensors(self, slot: int) -> dict[str, np.ndarray]:
         """The stack's bytes of one slot as numpy (tests)."""
@@ -195,17 +227,23 @@ class _SlotStack:
 class ScratchExperts(_SlotStack):
     """Every expert a chunk needs from ONE layer at a time (prefill): from the layer's pool where it is resident, else from NVMe."""
 
-    def fill(
+    def fill_runs(
         self, pool: PooledExperts, experts: np.ndarray, *, workers: int = 4
-    ) -> tuple[int, int]:
-        """Stage ``experts[j]`` into slot ``j``; returns (copied from the pool, read from NVMe). Does not touch the pool's cache or recency."""
+    ) -> tuple[np.ndarray, int, int]:
+        """Stage ``experts`` into the scratch and return (slots, copied from the pool, read from NVMe) with ``slots[j]`` the scratch slot holding ``experts[j]``.
+
+        The experts read from NVMe take the first slots and the ones the pool already holds follow them, so each group lands with ONE slice update per array. Does not touch the pool's cache or recency.
+        """
         if len(experts) > self.n:
             raise ValueError(
                 f"{len(experts)} experts do not fit a scratch of {self.n} slots"
             )
-        slot_of = [pool.cache.slot_of(0, int(e)) for e in experts]
-        copy_j = [j for j, s in enumerate(slot_of) if s is not None]
-        read_j = [j for j, s in enumerate(slot_of) if s is None]
+        pool_slot = [pool.cache.slot_of(0, int(e)) for e in experts]
+        copy_j = [j for j, s in enumerate(pool_slot) if s is not None]
+        read_j = [j for j, s in enumerate(pool_slot) if s is None]
+        slots = np.empty(len(experts), np.int64)
+        slots[read_j] = np.arange(len(read_j))
+        slots[copy_j] = len(read_j) + np.arange(len(copy_j))
         t0 = time.perf_counter()
         b0 = pool.source.bytes_read
         ids = [int(experts[j]) for j in read_j]
@@ -216,11 +254,9 @@ class ScratchExperts(_SlotStack):
             tensors = [pool.source.read(pool.layer, e) for e in ids]
         t1 = time.perf_counter()
         if read_j:
-            self.write_many(tensors, np.array(read_j))
+            self.write_run(tensors, 0)
         if copy_j:
-            self.copy_many(
-                pool, np.array([slot_of[j] for j in copy_j]), np.array(copy_j)
-            )
+            self.copy_run(pool, np.array([pool_slot[j] for j in copy_j]), len(read_j))
         self._mx.eval(*self._arrays())
         t2 = time.perf_counter()
         st = pool.stats
@@ -231,7 +267,7 @@ class ScratchExperts(_SlotStack):
         st.prefill_read_s += t1 - t0
         st.prefill_write_s += t2 - t1
         st.bytes_read += pool.source.bytes_read - b0
-        return len(copy_j), len(read_j)
+        return slots, len(copy_j), len(read_j)
 
 
 class ScratchProvider:
@@ -277,7 +313,12 @@ class PooledExperts(_SlotStack):
         keep_per_call: bool = False,
         scratch: ScratchProvider | None = None,
         read_workers: int = 4,
+        prefill: str = "pool",
     ) -> None:
+        if prefill not in ("pool", "scratch"):
+            raise ValueError(f"prefill must be 'pool' or 'scratch', got {prefill!r}")
+        if prefill == "scratch" and scratch is None:
+            raise ValueError("prefill='scratch' needs a ScratchProvider")
         super().__init__(
             source.geometry(layer), slots, activation=activation, mul1=mul1
         )
@@ -287,14 +328,19 @@ class PooledExperts(_SlotStack):
         self.cache = ExpertCache(
             1, self.n_experts, slots, protected_share=protected_share
         )
-        self.stats = PoolStats()
+        self.stats = PoolStats(
+            lookup_by_expert=np.zeros(self.n_experts, np.int32),
+            miss_by_expert=np.zeros(self.n_experts, np.int32),
+            prefill_miss_by_expert=np.zeros(self.n_experts, np.int32),
+        )
+        self._prefill_mode = prefill
         self._keep = keep_per_call
         self._scratch = scratch
         self._workers = read_workers
 
     # ------------------------------------------------------------------------------------------------------------------------------ staging
-    def stage(self, misses: list[tuple[int, int]]) -> None:
-        """Read each (expert, slot) from NVMe and write it into the pool. Returns once the writes are queued and evaluated."""
+    def stage(self, misses: list[tuple[int, int]], *, prefill: bool = False) -> None:
+        """Read each (expert, slot) from NVMe and write it into the pool. Returns once the writes are queued and evaluated. ``prefill`` books the time under the prefill counters."""
         t0 = time.perf_counter()
         b0 = self.source.bytes_read
         ids = [e for e, _ in misses]
@@ -311,9 +357,13 @@ class PooledExperts(_SlotStack):
                 self.write(t, slot)
         self._mx.eval(*self._arrays())
         t2 = time.perf_counter()
-        self.stats.misses += len(misses)
-        self.stats.read_s += t1 - t0
-        self.stats.write_s += t2 - t1
+        if prefill:
+            self.stats.prefill_read_s += t1 - t0
+            self.stats.prefill_write_s += t2 - t1
+        else:
+            self.stats.misses += len(misses)
+            self.stats.read_s += t1 - t0
+            self.stats.write_s += t2 - t1
         self.stats.bytes_read += self.source.bytes_read - b0
 
     # -------------------------------------------------------------------------------------------------------------------------------- forward
@@ -331,7 +381,9 @@ class PooledExperts(_SlotStack):
         flat = idx.reshape(-1).astype(np.int64)
         uniq, inv = np.unique(flat, return_inverse=True)
         res = self.cache.resolve(0, uniq)
+        self.stats.lookup_by_expert[uniq] += 1
         if res.misses:
+            self.stats.miss_by_expert[[e for e, _ in res.misses]] += 1
             self.stage(res.misses)
         self.stats.calls += 1
         self.stats.resolved += len(uniq)
@@ -348,14 +400,68 @@ class PooledExperts(_SlotStack):
         assert self._scratch is not None
         uniq, inv = np.unique(idx.reshape(-1).astype(np.int64), return_inverse=True)
         sc = self._scratch.get(self.geom, self.n_experts)
-        sc.fill(self, uniq, workers=self._workers)
-        return sc.switch(x, self._mx.array(inv.reshape(idx.shape).astype(np.int32)))
+        slots, _, _ = sc.fill_runs(self, uniq, workers=self._workers)
+        scratch_idx = slots[inv.reshape(-1)].reshape(idx.shape)
+        return sc.switch(x, self._mx.array(scratch_idx.astype(np.int32)))
+
+    def _prefill_pool(self, x: Any, idx: np.ndarray) -> Any:
+        """A chunk of many rows THROUGH the pool, in rounds, so the pool ends up holding what the chunk used (a prompt warms the pool for the decode that follows).
+
+        Round 0 computes every pair whose expert the pool holds already. Each further round loads the next group of at most ``capacity`` missing experts (the busiest last, so
+        they end up the most recent), computes the pairs of that group and rewrites the pool slots in place. Every round is the unchanged kernel call on the chunk's own
+        (1, T, k) indices (pairs of other rounds point at slot 0 and are thrown away by ``where``), so each pair's bytes are exactly those of the stock stack.
+        """
+        mx, cache, st = self._mx, self.cache, self.stats
+        uniq, inv, counts = np.unique(
+            idx.reshape(-1).astype(np.int64), return_inverse=True, return_counts=True
+        )
+        inv = inv.reshape(-1)
+        held = np.array([cache.slot_of(0, int(e)) is not None for e in uniq])
+        missing = np.flatnonzero(~held)
+        missing = missing[np.argsort(counts[missing], kind="stable")]
+        groups = ([np.flatnonzero(held)] if held.any() else []) + [
+            missing[i : i + cache.capacity]
+            for i in range(0, len(missing), cache.capacity)
+        ]
+        pre = (cache.hits, cache.misses, int(cache.misses_by_layer[0]))
+        slot_of = np.zeros(len(uniq), np.int64)
+        acc = None
+        for members in groups:
+            res = cache.resolve(0, uniq[members])
+            slot_of[members] = res.slots
+            if res.misses:
+                st.prefill_miss_by_expert[[e for e, _ in res.misses]] += 1
+                st.prefill_read += len(res.misses)
+                self.stage(res.misses, prefill=True)
+            in_group = np.zeros(len(uniq), bool)
+            in_group[members] = True
+            mask = in_group[inv].reshape(idx.shape)
+            sel = np.where(mask, slot_of[inv].reshape(idx.shape), 0).astype(np.int32)
+            y = self.switch(x, mx.array(sel))
+            acc = y if acc is None else mx.where(mx.array(mask)[..., None], y, acc)
+            mx.eval(
+                acc
+            )  # the kernel has read the pool: the next round may rewrite its slots in place
+        # the chunk's cache traffic is booked as prefill, not as decode hits and misses
+        d_hits, d_miss = cache.hits - pre[0], cache.misses - pre[1]
+        cache.hits, cache.misses = pre[0], pre[1]
+        cache.misses_by_layer[0] = pre[2]
+        st.prefill_calls += 1
+        st.prefill_experts += len(uniq)
+        st.prefill_copied += int(held.sum())
+        st.prefill_hits += d_hits
+        st.prefill_misses += d_miss
+        return acc
 
     def __call__(self, x: Any, indices: Any) -> Any:
         idx = self._host(indices)
         rows = idx.size // max(1, idx.shape[-1])
-        if rows > DECODE_ROWS and self._scratch is not None:
-            return self._prefill(x, idx)
+        if rows > DECODE_ROWS:
+            return (
+                self._prefill_pool(x, idx)
+                if self._prefill_mode == "pool"
+                else self._prefill(x, idx)
+            )
         slots, _ = self._resolve_host(idx)
         return self.switch(x, self._mx.array(slots.astype(np.int32)))
 

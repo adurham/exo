@@ -9,8 +9,8 @@ ONE shared ``ExpertSource`` of the checkpoint; the dense weights, the shared exp
   ``EXO_DSV41_STREAM_PROTECTED_SHARE``  segmented-LRU protected share, default 0.7 (0 = plain LRU)
   ``EXO_DSV41_STREAM_NOCACHE``          1 (default) reads experts with F_NOCACHE, 0 uses the page cache
   ``EXO_DSV41_STREAM_READ_WORKERS``     threads that read experts in parallel for a prefill chunk or a burst of misses (default 4; 1 = sequential)
-  ``EXO_DSV41_STREAM_PREFILL``          1 (default) runs prefill chunks (more than 8 rows) on the shared scratch; 0 sends them through the pool (fails when a chunk needs more
-                                        experts than the pool has slots: tests only)
+  ``EXO_DSV41_STREAM_PREFILL``          ``pool`` (default): prefill chunks (more than 8 rows) run THROUGH the pool in rounds, so a prompt leaves the pool holding what it used;
+                                        ``scratch``: chunks run on a shared scratch stack and the pool is never touched (2.4 GiB + 1.6 GiB of scratch)
 
 Memory: ``slots * rank_bytes`` per layer (226 slots of 6.36 MiB = 1.40 GiB per layer and rank, 56 GiB for 40 layers at 59%).
 """
@@ -53,7 +53,7 @@ class StreamSettings:
     protected_share: float = 0.7
     nocache: bool = True
     read_workers: int = 4
-    prefill_scratch: bool = True
+    prefill: str = "pool"
 
 
 def stream_settings(env: Mapping[str, str] | None = None) -> StreamSettings:
@@ -86,12 +86,15 @@ def stream_settings(env: Mapping[str, str] | None = None) -> StreamSettings:
         ) from e
     if not 1 <= workers <= 64:
         raise ValueError(f"{ENV_WORKERS}={workers}: must be within [1, 64]")
+    prefill = env.get(ENV_PREFILL, "pool").strip() or "pool"
+    if prefill not in ("pool", "scratch"):
+        raise ValueError(f"{ENV_PREFILL}={prefill!r}: must be 'pool' or 'scratch'")
     return StreamSettings(
         slots=slots,
         protected_share=share,
         nocache=env.get(ENV_NOCACHE, "1").strip() != "0",
         read_workers=workers,
-        prefill_scratch=env.get(ENV_PREFILL, "1").strip() != "0",
+        prefill=prefill,
     )
 
 
@@ -120,7 +123,7 @@ def make_experts_factory(
                 f"layer {layer_id} has {n} routed experts, fewer than the {cfg.slots} slots asked for"
             )
         scratch = None
-        if cfg.prefill_scratch:
+        if cfg.prefill == "scratch":
             scratch = shared.get("scratch")
             if scratch is None:
                 scratch = shared["scratch"] = ScratchProvider()
@@ -131,6 +134,7 @@ def make_experts_factory(
             protected_share=cfg.protected_share,
             scratch=scratch,
             read_workers=cfg.read_workers,
+            prefill=cfg.prefill,
         )
 
     return factory
@@ -193,6 +197,8 @@ def collect_stream_stats(model: Any) -> dict[str, Any]:
         "prefill_read": sum(p.stats.prefill_read for p in pools),
         "prefill_read_s": sum(p.stats.prefill_read_s for p in pools),
         "prefill_write_s": sum(p.stats.prefill_write_s for p in pools),
+        "prefill_hits": sum(p.stats.prefill_hits for p in pools),
+        "prefill_misses": sum(p.stats.prefill_misses for p in pools),
     }
 
 
@@ -214,10 +220,11 @@ def start_stats_reporter(
         return None
     os.makedirs(directory, exist_ok=True)
     path = os.path.join(directory, f"stream_stats_rank{rank}.json")
+    experts_path = os.path.join(directory, f"stream_experts_rank{rank}.json")
     stop = threading.Event()
 
     def run() -> None:
-        last_calls, last_log = -1, 0.0
+        last_calls, last_log, last_experts = -1, 0.0, 0.0
         while not stop.wait(interval):
             try:
                 s = collect_stream_stats(model)
@@ -230,6 +237,30 @@ def start_stats_reporter(
                     json.dump(s, f)
                 os.replace(tmp, path)
                 if (
+                    s["time"] - last_experts >= 30
+                ):  # per expert: how often each was asked for and how often it had to be read (selects what is worth repacking, replays policies)
+                    last_experts = s["time"]
+                    tmp = experts_path + ".tmp"
+                    with open(tmp, "w") as f:
+                        json.dump(
+                            {
+                                "time": s["time"],
+                                "slots": s["slots_per_layer"],
+                                "lookups": [
+                                    p.stats.lookup_by_expert.tolist() for p in pools
+                                ],
+                                "misses": [
+                                    p.stats.miss_by_expert.tolist() for p in pools
+                                ],
+                                "prefill_misses": [
+                                    p.stats.prefill_miss_by_expert.tolist()
+                                    for p in pools
+                                ],
+                            },
+                            f,
+                        )
+                    os.replace(tmp, experts_path)
+                if (
                     log is not None
                     and s["calls"] != last_calls
                     and s["time"] - last_log >= 60
@@ -238,7 +269,7 @@ def start_stats_reporter(
                     log(
                         f"[DSV41] stream pools: {s['calls']} layer-passes, miss rate {s['miss_rate']:.3f}, "
                         f"{s['bytes_read'] / 2**30:.1f} GiB read, read {s['read_s']:.1f}s write {s['write_s']:.1f}s sync {s['sync_s']:.1f}s, "
-                        f"prefill {s['prefill_calls']} fills ({s['prefill_copied']} copied / {s['prefill_read']} read)"
+                        f"prefill {s['prefill_calls']} chunk-layers ({s['prefill_copied']} held / {s['prefill_read']} read)"
                     )
             except Exception:  # noqa: BLE001 -- never let statistics touch serving
                 pass

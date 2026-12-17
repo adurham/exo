@@ -124,6 +124,9 @@ fi
 # scraping): 128 = 289 t/s, 256 = 353 t/s (+22%), 512 = 293 t/s (regression
 # — OPT-4 gathered-tensor tiling overhead dominates). Needle + BOS-spam
 # gates clean. 512 stays a non-default override.
+# Streamed routed experts (EXO_DSV41_STREAM_SLOTS) stage a whole layer of experts per prefill chunk (layer-major scratch fill, ~35-50 s per chunk on 33K prompts at
+# 2048, measured 2026-12-17: 884 s TTFT vs 145 s resident), so the staging is amortised over bigger chunks.
+if [ -n "${EXO_DSV41_STREAM_SLOTS:-}" ] && [ "${EXO_DSV41_STREAM_SLOTS}" != "0" ]; then : "${EXO_PREFILL_STEP_SIZE:=8192}"; fi
 : "${EXO_PREFILL_STEP_SIZE:=2048}" # 2026-10-06 RETESTED, REVERTED: on the M2/sparse stack 4096 measured +2.0% shallow (160K) but -0.9% at 750K and -0.3% at 1M (policy keeps 4096 out to ~600K offset; the big-chunk transient hurts exactly where production lives). The old "4096 breaks quality" claim WAS falsified (battery CLEAN at 350K) -- the reason to keep 2048 is now PERFORMANCE at depth, not quality. =4096 remains a valid shallow-workload override.
 # Context-adaptive prefill chunk sizing (2026-06-21). At LOW context, larger
 # chunks (256) amortize the ~390ms per-chunk fixed overhead (43 layers x kernel

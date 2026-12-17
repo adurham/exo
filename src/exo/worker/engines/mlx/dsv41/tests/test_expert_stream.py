@@ -7,6 +7,7 @@ import json
 import time
 from types import SimpleNamespace
 
+import numpy as np
 import pytest
 
 from exo.worker.engines.mlx.dsv41 import expert_pool, expert_source, expert_stream
@@ -32,7 +33,7 @@ def test_off_unless_slots_are_set():
 
 def test_settings_and_their_validation():
     assert stream_settings({"EXO_DSV41_STREAM_SLOTS": "226"}) == StreamSettings(
-        226, 0.7, True, 4, True
+        226, 0.7, True, 4, "pool"
     )
     got = stream_settings(
         {
@@ -40,10 +41,10 @@ def test_settings_and_their_validation():
             "EXO_DSV41_STREAM_PROTECTED_SHARE": "0",
             "EXO_DSV41_STREAM_NOCACHE": "0",
             "EXO_DSV41_STREAM_READ_WORKERS": "1",
-            "EXO_DSV41_STREAM_PREFILL": "0",
+            "EXO_DSV41_STREAM_PREFILL": "scratch",
         }
     )
-    assert got == StreamSettings(64, 0.0, False, 1, False)
+    assert got == StreamSettings(64, 0.0, False, 1, "scratch")
     for bad in (
         {"EXO_DSV41_STREAM_SLOTS": "abc"},
         {"EXO_DSV41_STREAM_SLOTS": "63"},
@@ -58,6 +59,8 @@ def test_settings_and_their_validation():
         ("EXO_DSV41_STREAM_READ_WORKERS", "0"),
         ("EXO_DSV41_STREAM_READ_WORKERS", "65"),
         ("EXO_DSV41_STREAM_READ_WORKERS", "many"),
+        ("EXO_DSV41_STREAM_PREFILL", "yes"),
+        ("EXO_DSV41_STREAM_PREFILL", "0"),
     ):
         with pytest.raises(ValueError):
             stream_settings({"EXO_DSV41_STREAM_SLOTS": "100", key: value})
@@ -104,14 +107,16 @@ class FakeSource:
 
 
 class FakePool:
-    def __init__(self, source, layer, slots, *, protected_share, scratch, read_workers):
+    def __init__(
+        self, source, layer, slots, *, protected_share, scratch, read_workers, prefill
+    ):
         self.source, self.layer, self.slots, self.protected_share = (
             source,
             layer,
             slots,
             protected_share,
         )
-        self.scratch, self.read_workers = scratch, read_workers
+        self.scratch, self.read_workers, self.prefill = scratch, read_workers, prefill
 
 
 def test_the_factory_shares_one_source_per_rank_and_one_scratch_and_checks_the_pool_fits(
@@ -120,7 +125,7 @@ def test_the_factory_shares_one_source_per_rank_and_one_scratch_and_checks_the_p
     FakeSource.made = []
     monkeypatch.setattr(expert_source, "ExpertSource", FakeSource)
     monkeypatch.setattr(expert_pool, "PooledExperts", FakePool)
-    f = make_experts_factory("/model", StreamSettings(226, 0.5, False, 8, True))
+    f = make_experts_factory("/model", StreamSettings(226, 0.5, False, 8, "scratch"))
     a, b = f(None, 3, 0, 2), f(None, 4, 0, 2)
     assert a.source is b.source
     assert len(FakeSource.made) == 1
@@ -134,6 +139,7 @@ def test_the_factory_shares_one_source_per_rank_and_one_scratch_and_checks_the_p
     )
     assert a.scratch is b.scratch
     assert isinstance(a.scratch, expert_pool.ScratchProvider)
+    assert a.prefill == "scratch"
     other = f(
         None, 3, 1, 2
     )  # the other rank gets its own source (and shares the scratch provider: it is per process)
@@ -141,12 +147,11 @@ def test_the_factory_shares_one_source_per_rank_and_one_scratch_and_checks_the_p
     assert len(FakeSource.made) == 2
     with pytest.raises(ValueError, match="fewer than"):
         make_experts_factory("/model", StreamSettings(400))(None, 3, 0, 2)
+    pooled = make_experts_factory("/model", StreamSettings(100))(None, 3, 0, 2)
     assert (
-        make_experts_factory("/model", StreamSettings(100, prefill_scratch=False))(
-            None, 3, 0, 2
-        ).scratch
-        is None
-    )
+        pooled.scratch is None
+    )  # the default prefill goes through the pool: no scratch stacks at all
+    assert pooled.prefill == "pool"
 
 
 def _pool(
@@ -169,11 +174,16 @@ def _pool(
             hits=hits, misses=misses, first_touch=first, evictions=evict
         ),
         stats=SimpleNamespace(
+            lookup_by_expert=np.array([3, 0, 2], np.int32),
+            miss_by_expert=np.array([1, 0, 1], np.int32),
             calls=calls,
             read_s=read,
             write_s=write,
             sync_s=sync,
             bytes_read=nbytes,
+            prefill_hits=0,
+            prefill_misses=0,
+            prefill_miss_by_expert=np.array([0, 1, 0], np.int32),
             prefill_calls=pcalls,
             prefill_experts=pexperts,
             prefill_copied=pcopied,
@@ -300,6 +310,14 @@ def test_the_stats_reporter_writes_the_totals_and_per_layer_counters_and_stops(
         4000,
     )
     assert got["per_layer"] == [[90, 10, 3], [10, 30, 20]]
+    deadline = time.time() + 5
+    ex_path = tmp_path / "d" / "stream_experts_rank1.json"
+    while not ex_path.exists() and time.time() < deadline:
+        time.sleep(0.01)
+    ex = json.loads(ex_path.read_text())
+    assert ex["lookups"] == [[3, 0, 2], [3, 0, 2]]
+    assert ex["misses"] == [[1, 0, 1], [1, 0, 1]]
+    assert ex["prefill_misses"] == [[0, 1, 0], [0, 1, 0]]
     assert got["time"] > 0
     assert not (tmp_path / "d" / "stream_stats_rank1.json.tmp").exists()
     deadline = time.time() + 5
