@@ -179,6 +179,10 @@ KV_NEUTRAL: frozenset[str] = frozenset(
         "exo.worker.engines.mlx.dsv41.kv_touch",  # diagnostic: read-only strided read of the cache (default OFF); writes nothing
         "exo.worker.engines.mlx.dsv41.kv_remat",  # diagnostic: copies cache buffers into fresh allocations at decode start (default OFF); values identical
         "exo.worker.engines.mlx.dsv41.sync_cadence",  # decode-only pipeline-depth bound: host-evals every Kth collective (default OFF); values identical, timing only
+        "exo.worker.engines.mlx.dsv41.expert_cache",  # streamed experts (off unless EXO_DSV41_STREAM_SLOTS): slot allocator + eviction policy; no tensors
+        "exo.worker.engines.mlx.dsv41.expert_source",  # streamed experts: reads one expert's checkpoint bytes from NVMe; the same bytes load_experts stacks
+        "exo.worker.engines.mlx.dsv41.expert_pool",  # streamed experts: where a layer's expert weights live (slot pool); output bit-identical to the stacked experts (tests/test_expert_pool.py)
+        "exo.worker.engines.mlx.dsv41.expert_stream",  # streamed experts: env switch, exl3_build hook, statistics; no forward math of its own
         "exo.worker.engines.mlx.dsv41.shutdown",  # §G3 signal state + shutdown budget + orchestration; no cache, no KV bytes
         "exo.worker.engines.mlx.dsv41.vision",  # engine-side ViT adapter; image convos forced cold, never parked
         "exo.worker.engines.mlx.dsv41.fingerprint",  # this module: hashes sources, touches no tensors/KV
