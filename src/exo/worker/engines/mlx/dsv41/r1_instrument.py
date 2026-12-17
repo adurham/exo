@@ -41,9 +41,11 @@ boundary.
     ``ffn_pre`` and the layer's routed expert ids. Decode passes (<= 8 rows)
     record every row; prefill chunks record every ``stride``-th row, ``stride``
     being the integer in the TAP file (default ``EXO_TAP_STRIDE``, 16). Both TP
-    ranks evaluate the sampled arrays (symmetric, like the trace); only the ranks
-    named in ``EXO_TAP_RANKS`` (default ``1``: Studio 2 has the free disk) write
-    ``<dir>/tap_rank<R>.bin``. The block's ``_fused_call`` is re-implemented line
+    ranks evaluate the sampled arrays (symmetric, like the trace); only ONE
+    process writes ``<dir>/tap_rank<R>.bin``: the one whose hostname contains
+    ``EXO_TAP_HOST`` (case-insensitive; use this, because which Studio is rank 0
+    changes from one launch to the next) or, without it, the ranks named in
+    ``EXO_TAP_RANKS`` (default ``1``). The block's ``_fused_call`` is re-implemented line
     for line with the recording inserted; the install REFUSES (and logs) unless
     the installed ``Block._fused_call`` has exactly the source this copy was
     made from, so a changed model file can never be silently mis-recorded.
@@ -466,10 +468,17 @@ def install_tap(model: Any, group: Any, out_dir: str) -> int:
     if got != _FUSED_CALL_SHA:
         _log().warning(f"[R1] tap NOT installed: Block._fused_call changed (sha {got[:12]} != {_FUSED_CALL_SHA[:12]}); re-derive the copy in _tapped_block_class")
         return 0
-    ranks = {int(t) for t in os.environ.get("EXO_TAP_RANKS", "1").split(",") if t.strip()}
+    import socket
+
+    host_name = socket.gethostname()
+    host_pat = os.environ.get("EXO_TAP_HOST", "").strip().lower()
+    if host_pat:  # the two TP ranks swap machines between launches, so the machine that has the disk is named, never a rank number
+        writer = host_pat in host_name.lower()
+    else:
+        writer = rank in {int(t) for t in os.environ.get("EXO_TAP_RANKS", "1").split(",") if t.strip()}
     x_layers = _tap_x_layers(os.environ.get("EXO_TAP_X_LAYERS", ""), len(layers))
     stride = int(os.environ.get("EXO_TAP_STRIDE", "16"))
-    tap = TapRecorder(out_dir, rank, len(layers), rank in ranks, x_layers, stride)
+    tap = TapRecorder(out_dir, rank, len(layers), writer, x_layers, stride)
     n = 0
     for blk in layers:
         if getattr(blk, "_r1_tap", False):
@@ -480,7 +489,7 @@ def install_tap(model: Any, group: Any, out_dir: str) -> int:
         blk.__class__ = _tapped_block_class(type(blk), tap)
         n += 1
     meta = {
-        "format": "TAP1", "rank": rank, "writer": rank in ranks, "world": 1 if group is None else int(group.size()), "pid": os.getpid(),
+        "format": "TAP1", "rank": rank, "writer": writer, "host": host_name, "world": 1 if group is None else int(group.size()), "pid": os.getpid(),
         "n_main_layers": len(layers), "x_layers": "all" if x_layers is None else sorted(x_layers), "default_stride": stride,
         "fused_call_sha": got, "installed_at": time.strftime("%Y-%m-%dT%H:%M:%S%z"),
     }

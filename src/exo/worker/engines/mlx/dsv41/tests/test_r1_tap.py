@@ -102,7 +102,7 @@ def _manual(model, x, pre):
 @pytest.fixture(autouse=True)
 def _env(monkeypatch: pytest.MonkeyPatch, tmp_path) -> None:
     monkeypatch.setattr(r1, "_FLAG_EVERY", 0.0)
-    for k in ("EXO_ROUTER_TRACE", "EXO_UNCENSOR_HOOK", "EXO_TAP", "EXO_TAP_X_LAYERS", "EXO_TAP_STRIDE"):
+    for k in ("EXO_ROUTER_TRACE", "EXO_UNCENSOR_HOOK", "EXO_TAP", "EXO_TAP_HOST", "EXO_TAP_X_LAYERS", "EXO_TAP_STRIDE"):
         monkeypatch.delenv(k, raising=False)
     monkeypatch.setenv("EXO_ROUTER_TRACE_DIR", str(tmp_path))
     monkeypatch.setenv("EXO_TAP_RANKS", "0")  # these tests run as rank 0 of 1
@@ -225,6 +225,31 @@ def test_non_writer_rank_runs_but_writes_nothing(tmp_path, monkeypatch: pytest.M
     got_x, _ = _forward(m, x, pre)
     assert _same(got_x, ref_x)
     assert not (tmp_path / "tap_rank0.bin").exists()
+
+
+@pytest.mark.parametrize("this_host,writes", [("Adams-Mac-Studio-M4-Max-2", True), ("Adams-Mac-Studio-M4-Max-1.local", False)])
+def test_writer_is_chosen_by_host_not_by_rank(tmp_path, monkeypatch: pytest.MonkeyPatch, this_host, writes) -> None:
+    """Which Studio is rank 0 changes between launches: EXO_TAP_HOST names the machine with the disk and overrides EXO_TAP_RANKS."""
+    import json
+    import socket
+
+    monkeypatch.setattr(socket, "gethostname", lambda: this_host)
+    monkeypatch.setenv("EXO_TAP_HOST", "max-2")
+    monkeypatch.setenv("EXO_TAP_RANKS", "7")  # a rank rule that could never match this rank-0 process
+    m = _model()
+    x, pre = _inputs(4)
+    ref_x, _ = _forward(m, x, pre)
+    mx.eval(ref_x)
+    r1.install_tap(m, None, str(tmp_path))
+    (tmp_path / "TAP").touch()
+    got_x, _ = _forward(m, x, pre)
+    assert _same(got_x, ref_x)  # the other machine still evaluates the arrays, bit-identically
+    meta = json.loads((tmp_path / "tap_meta_rank0.json").read_text())
+    assert meta["writer"] is writes and meta["host"] == this_host
+    if writes:
+        assert [o["layer"] for o in r1.read_tap(str(tmp_path / "tap_rank0.bin"))] == [0, 1, 2]
+    else:
+        assert not (tmp_path / "tap_rank0.bin").exists()
 
 
 def test_a_failing_recording_never_breaks_the_forward(tmp_path, monkeypatch: pytest.MonkeyPatch) -> None:

@@ -2047,8 +2047,9 @@ for NODE in "${NODES[@]}"; do
   # dsv41/r1_instrument.py at engine build. The runner env is an ALLOWLIST, so
   # without these lines the variables never reach the runner. Values are paths
   # or 0/1 (no spaces), so they ride in EXO_ENV unquoted.
-  # EXO_TAP* (2026-12-16): hidden-state tap (r1_instrument.install_tap); X_LAYERS is a comma list or "all", RANKS a comma list of writer ranks.
-  for _r1v in EXO_ROUTER_TRACE EXO_ROUTER_TRACE_DIR EXO_UNCENSOR_HOOK EXO_UNCENSOR_HOOK_ALWAYS EXO_JACCL_COORD_IP_PREFIX EXO_JACCL_COORD_FROM_IFACES EXO_TAP EXO_TAP_RANKS EXO_TAP_X_LAYERS EXO_TAP_STRIDE; do
+  # EXO_TAP* (2026-12-16): hidden-state tap (r1_instrument.install_tap); X_LAYERS is a comma list or "all"; the writer is the process whose hostname
+  # contains EXO_TAP_HOST (rank numbers swap machines between launches), or without it the ranks in EXO_TAP_RANKS.
+  for _r1v in EXO_ROUTER_TRACE EXO_ROUTER_TRACE_DIR EXO_UNCENSOR_HOOK EXO_UNCENSOR_HOOK_ALWAYS EXO_JACCL_COORD_IP_PREFIX EXO_JACCL_COORD_FROM_IFACES EXO_TAP EXO_TAP_HOST EXO_TAP_RANKS EXO_TAP_X_LAYERS EXO_TAP_STRIDE; do
     if [ -n "${!_r1v:-}" ]; then EXO_ENV="$EXO_ENV $_r1v=${!_r1v}"; fi
   done
   # MLX_JACCL_RELIABLE_INFLIGHT: reliable-path pipeline depth. Depth 8 is
