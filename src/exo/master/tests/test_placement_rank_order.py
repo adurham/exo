@@ -107,16 +107,23 @@ def test_off_by_default_the_placement_is_exactly_what_it_was(monkeypatch, insert
     )
 
 
-def test_without_names_nothing_is_reordered(monkeypatch):
+def test_a_node_without_a_name_is_an_error_not_a_guess(monkeypatch):
     monkeypatch.setenv("EXO_STABLE_RANK_ORDER", "1")
     a, b = NodeId(), NodeId()
     cyc = Cycle(node_ids=[b, a])
-    assert stable_rank_order(cyc, None) is cyc and stable_rank_order(cyc, {}) is cyc
-
-
-def test_a_rotation_keeps_the_ring_and_a_node_without_a_name_goes_last(monkeypatch):
+    for identities in (None, {}, {a: NodeIdentity(friendly_name="alpha")}):
+        with pytest.raises(ValueError, match="friendly name"):
+            stable_rank_order(cyc, identities)
+    # off, or a single node: nothing is asked of the identities
+    monkeypatch.delenv("EXO_STABLE_RANK_ORDER")
+    assert stable_rank_order(cyc, None) is cyc
     monkeypatch.setenv("EXO_STABLE_RANK_ORDER", "1")
-    a, b, c, d = NodeId(), NodeId(), NodeId(), NodeId()
+    assert stable_rank_order(Cycle(node_ids=[a]), None).node_ids == [a]
+
+
+def test_a_rotation_keeps_the_ring(monkeypatch):
+    monkeypatch.setenv("EXO_STABLE_RANK_ORDER", "1")
+    a, b, c = NodeId(), NodeId(), NodeId()
     names = {
         a: NodeIdentity(friendly_name="alpha"),
         b: NodeIdentity(friendly_name="beta"),
@@ -126,6 +133,9 @@ def test_a_rotation_keeps_the_ring_and_a_node_without_a_name_goes_last(monkeypat
     assert stable_rank_order(Cycle(node_ids=[c, a, b]), names).node_ids == [a, b, c]
     assert stable_rank_order(Cycle(node_ids=[a, b, c]), names).node_ids == [a, b, c]
     assert stable_rank_order(Cycle(node_ids=[b, c, a]), names).node_ids == [a, b, c]
-    # d has no identity: it sorts after every named node, so it never becomes rank 0 while a named node exists
-    assert stable_rank_order(Cycle(node_ids=[d, b, a]), names).node_ids == [a, d, b]
-    assert stable_rank_order(Cycle(node_ids=[a]), names).node_ids == [a]
+
+
+def test_the_placement_waits_for_a_name_that_has_not_arrived(monkeypatch):
+    monkeypatch.setenv("EXO_STABLE_RANK_ORDER", "1")
+    with pytest.raises(ValueError, match="friendly name"):
+        _rank_zero(("a", "b"), (0, 1), identities=False)

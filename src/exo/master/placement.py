@@ -228,19 +228,24 @@ def stable_rank_order(
 
     Tensor-parallel rank i is the i-th node of the selected cycle, and the cycle search starts wherever the graph happens to start (node ids are random on every launch), so
     rank 0 swapped between the two Studios from launch to launch. Anything cut per rank (the DSv4.1 expert repack, whose files sit on one Studio's SSD) needs the same host to
-    be the same rank every time. A ROTATION keeps the cyclic order, so a ring stays a ring; a node without a known name sorts last.
+    be the same rank every time. A ROTATION keeps the cyclic order, so a ring stays a ring. With the flag on, a node whose name has not arrived yet is an ERROR (the placement
+    is retried): guessing would give a random rank 0 for that launch.
     """
     if (
         os.environ.get("EXO_STABLE_RANK_ORDER", "").strip() in ("", "0")
-        or not identities
         or len(cycle) < 2
     ):
         return cycle
     ids = list(cycle.node_ids)
+    unnamed = [n for n in ids if identities is None or n not in identities]
+    if unnamed:
+        raise ValueError(
+            f"EXO_STABLE_RANK_ORDER: the friendly name of {len(unnamed)} of {len(ids)} nodes is not known yet"
+        )
+    assert identities is not None
 
     def key(i: int) -> tuple[str, str]:
-        ident = identities.get(ids[i])
-        return (ident.friendly_name if ident is not None else "\uffff", str(ids[i]))
+        return (identities[ids[i]].friendly_name, str(ids[i]))
 
     first = min(range(len(ids)), key=key)
     return cycle if first == 0 else Cycle(node_ids=ids[first:] + ids[:first])
