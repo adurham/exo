@@ -191,3 +191,26 @@ def test_an_empty_checkpoint_is_refused(tmp_path):
     )
     with pytest.raises(KeyError, match="no routed expert"):
         ExpertSource(str(tmp_path / "e"))
+
+
+def test_concurrent_reads_return_the_same_bytes_and_the_counters_stay_exact(ckpt):
+    from concurrent.futures import ThreadPoolExecutor
+
+    path, raw = ckpt
+    ids = [
+        (layer, e) for layer in (1, 2) for e in range(N_EXPERTS)
+    ] * 3  # repeats: the same range read from several threads at once
+    with ExpertSource(str(path), rank=1, world=2, nocache=True) as seq:
+        for layer, e in ids:
+            seq.read(layer, e)
+        want_reads, want_bytes = seq.reads, seq.bytes_read
+    with (
+        ExpertSource(str(path), rank=1, world=2, nocache=True) as par,
+        ThreadPoolExecutor(8) as ex,
+    ):
+        out = list(ex.map(lambda k: par.read(*k), ids))
+        assert par.reads == want_reads == len(ids)
+        assert par.bytes_read == want_bytes
+    for (layer, e), got in zip(ids, out, strict=True):
+        for name, want in expect(raw[(layer, e)], 1, 2).items():
+            assert np.array_equal(getattr(got, name), want), (layer, e, name)

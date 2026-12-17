@@ -203,8 +203,9 @@ class ExpertSource:
             raise OSError(
                 f"short read from {sh.path}: wanted {sh.base + hi - a0} bytes at {a0}, got {len(buf)}"
             )
-        self.reads += 1
-        self.bytes_read += len(buf)
+        with self._lock:  # reads run on several threads (a prefill stages hundreds of experts at once)
+            self.reads += 1
+            self.bytes_read += len(buf)
         return buf, sh.base + lo - a0
 
     def read(self, layer: int, expert: int) -> ExpertTensors:

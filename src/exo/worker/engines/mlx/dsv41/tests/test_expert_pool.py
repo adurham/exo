@@ -1,6 +1,6 @@
 """GPU tests for the pooled experts: the pooled ``EXL3SwitchGLU`` must give BIT-IDENTICAL output to the real full stack built by ``mlx_lm``'s own loader, for
-decode (1 row), the speculative verify (2-8 rows) and the segmented prefill (> 8 rows), through hundreds of calls with misses and evictions, for the whole model
-and for each tensor-parallel rank.
+decode (1 row), the speculative verify (2-8 rows) and prefill (> 8 rows, on the pool alone and on the shared scratch), through hundreds of calls with misses and
+evictions, for the whole model and for each tensor-parallel rank, at 3 bits per weight (35 layers of the 1214 checkpoint) and at 2 (layers 18-22).
 
 Needs Metal and the mlx-lm fork's ``exl3`` package, i.e. a Mac Studio's exo venv, so every test is marked ``slow`` (the project deselects those by default):
 
@@ -19,10 +19,9 @@ from exo.worker.engines.mlx.dsv41.expert_cache import CapacityError
 from exo.worker.engines.mlx.dsv41.expert_source import ExpertSource
 from exo.worker.engines.mlx.dsv41.tests._expert_fixture import write_checkpoint
 
-IN_TILES, GU_TILES, PACKED = (
+IN_TILES, GU_TILES = (
     16,
     16,
-    48,
 )  # hidden 256, intermediate 256 (128 per rank at world 2): the v2 kernels need intermediate % 128 == 0
 N_EXPERTS, SLOTS, TOPK = 96, 64, 6
 FIELDS = ("gate", "up", "down", "gu_suh", "gu_svh", "dn_suh", "dn_svh")
@@ -38,30 +37,57 @@ def mx():
     core.set_default_device(prev)
 
 
-@pytest.fixture(scope="module")
-def ckpt(tmp_path_factory):
-    path = tmp_path_factory.mktemp("exl3ck")
+@pytest.fixture(scope="module", params=[48, 32], ids=["3bit", "2bit"])
+def ckpt(request, tmp_path_factory):
+    path = tmp_path_factory.mktemp(f"exl3ck{request.param}")
     write_checkpoint(
         path,
         layers=[0, 1],
         n_experts=N_EXPERTS,
         in_tiles=IN_TILES,
         gu_tiles=GU_TILES,
-        packed=PACKED,
+        packed=request.param,
         seed=7,
     )
     return str(path)
 
 
-def draw(rng: np.random.Generator, rows: int, hot: np.ndarray) -> np.ndarray:
-    """(1, rows, TOPK) router-like indices: skewed toward a hot set, distinct within a row, at most SLOTS distinct experts per call."""
+def draw(
+    rng: np.random.Generator, rows: int, hot: np.ndarray, cap: int | None = SLOTS
+) -> np.ndarray:
+    """(1, rows, TOPK) router-like indices: skewed toward a hot set, distinct within a row, at most ``cap`` distinct experts per call (None: no cap)."""
     while True:
         out = np.empty((rows, TOPK), np.int64)
         for r in range(rows):
             pool = hot if rng.random() < 0.7 else np.arange(N_EXPERTS)
             out[r] = rng.choice(pool, TOPK, replace=False)
-        if len(np.unique(out)) <= SLOTS:
+        if cap is None or len(np.unique(out)) <= cap:
             return out[None]
+
+
+def run_pair(mx, full, pooled, rng, rows, idx):
+    x = mx.array(rng.standard_normal((1, rows, IN_TILES * 16)).astype(np.float16))
+    want = full(x, mx.array(idx.astype(np.int32)))
+    got = pooled(x, mx.array(idx.astype(np.int32)))
+    mx.eval(want, got)
+    assert got.shape == want.shape
+    assert got.dtype == want.dtype
+    return float(
+        mx.max(mx.abs(want.astype(mx.float32) - got.astype(mx.float32))).item()
+    )
+
+
+def assert_slots_hold_their_experts(src, pooled, tag):
+    for e, slot in pooled.resident().items():
+        want_t = src.read(1, e)
+        got_t = pooled.slot_tensors(slot)
+        for name in FIELDS:
+            assert np.array_equal(got_t[name], getattr(want_t, name)), (
+                tag,
+                e,
+                slot,
+                name,
+            )
 
 
 @pytest.mark.slow
@@ -78,23 +104,9 @@ def test_pooled_output_is_bit_identical_to_the_full_stack(mx, ckpt, world):
         with ExpertSource(ckpt, rank=rank, world=world, nocache=False) as src:
             pooled = PooledExperts(src, 1, SLOTS, protected_share=0.5)
             hot = rng.choice(N_EXPERTS, 30, replace=False)
-            for calls, rows in enumerate(
-                [1] * 60 + [2, 3, 4, 5, 6, 7, 8] * 6 + [9, 12, 16] * 4
-            ):
-                idx = draw(rng, rows, hot)
-                x = mx.array(
-                    rng.standard_normal((1, rows, IN_TILES * 16)).astype(np.float16)
-                )
-                want = full(x, mx.array(idx.astype(np.int32)))
-                got = pooled(x, mx.array(idx.astype(np.int32)))
-                mx.eval(want, got)
-                assert got.shape == want.shape
-                assert got.dtype == want.dtype
-                diff = float(
-                    mx.max(
-                        mx.abs(want.astype(mx.float32) - got.astype(mx.float32))
-                    ).item()
-                )
+            plan = [1] * 60 + [2, 3, 4, 5, 6, 7, 8] * 6 + [9, 12, 16] * 4
+            for calls, rows in enumerate(plan):
+                diff = run_pair(mx, full, pooled, rng, rows, draw(rng, rows, hot))
                 assert diff == 0.0, (
                     f"world={world} rank={rank} rows={rows} call {calls}: max abs diff {diff:.3g}"
                 )
@@ -102,21 +114,113 @@ def test_pooled_output_is_bit_identical_to_the_full_stack(mx, ckpt, world):
             assert cache.misses > SLOTS
             assert cache.evictions > 0  # the run really cycled the pool
             assert cache.hits > 0
-            pooled.cache.validate()
-            # every resident slot holds exactly the bytes of the expert the cache says it holds
-            for e, slot in pooled.resident().items():
-                want_t = src.read(1, e)
-                got_t = pooled.slot_tensors(slot)
-                for name in FIELDS:
-                    assert np.array_equal(got_t[name], getattr(want_t, name)), (
-                        world,
-                        rank,
-                        e,
-                        slot,
-                        name,
-                    )
+            cache.validate()
+            assert_slots_hold_their_experts(src, pooled, (world, rank))
             assert pooled.stats.misses == cache.misses
             assert pooled.stats.bytes_read > 0
+
+
+@pytest.mark.slow
+@pytest.mark.parametrize("world", [1, 2])
+def test_prefill_on_the_scratch_is_bit_identical_and_leaves_the_pool_alone(
+    mx, ckpt, world
+):
+    from mlx_lm.models.exl3.loader import Exl3Checkpoint, load_experts
+
+    from exo.worker.engines.mlx.dsv41.expert_pool import (
+        PooledExperts,
+        ScratchProvider,
+    )
+
+    rng = np.random.default_rng(100 + world)
+    for rank in range(world):
+        with Exl3Checkpoint(ckpt) as ck:
+            full = load_experts(ck, 1, rank=rank, world=world)
+        with ExpertSource(ckpt, rank=rank, world=world, nocache=False) as src:
+            pooled = PooledExperts(
+                src,
+                1,
+                SLOTS,
+                protected_share=0.5,
+                scratch=ScratchProvider(),
+                read_workers=3,
+            )
+            hot = rng.choice(N_EXPERTS, 30, replace=False)
+            for _ in range(40):  # warm the pool with decode traffic
+                rows = int(rng.choice([1, 1, 1, 4]))
+                assert (
+                    run_pair(mx, full, pooled, rng, rows, draw(rng, rows, hot)) == 0.0
+                )
+            sizes = (
+                9,
+                16,
+                40,
+                64,
+                100,
+                128,
+            )  # the bigger chunks touch (nearly) all 96 experts: more than the 64 slots, which the pool alone refuses
+            for rows in sizes:
+                idx = draw(rng, rows, hot, cap=None)
+                uniq = {int(e) for e in np.unique(idx)}
+                resident_before = pooled.resident()
+                cache = pooled.cache
+                counters = (
+                    cache.hits,
+                    cache.misses,
+                    cache.evictions,
+                    cache.first_touch,
+                )
+                st = pooled.stats
+                copied0, read0, reads0 = st.prefill_copied, st.prefill_read, src.reads
+                diff = run_pair(mx, full, pooled, rng, rows, idx)
+                assert diff == 0.0, (
+                    f"world={world} rank={rank} rows={rows}: max abs diff {diff:.3g}"
+                )
+                # the pool and its cache are exactly as they were: a prompt never flushes the decode working set
+                assert pooled.resident() == resident_before
+                assert (
+                    cache.hits,
+                    cache.misses,
+                    cache.evictions,
+                    cache.first_touch,
+                ) == counters
+                # resident experts were copied on the GPU, the others read from NVMe, each exactly once
+                n_res = len(uniq & set(resident_before))
+                assert st.prefill_copied - copied0 == n_res
+                assert st.prefill_read - read0 == len(uniq) - n_res
+                assert src.reads - reads0 == len(uniq) - n_res
+            assert pooled.stats.prefill_calls == len(sizes)
+            assert (
+                pooled.stats.prefill_copied > 0
+            )  # the pool really supplied part of the scratch
+            assert pooled.stats.prefill_read > 0
+            for _ in range(20):  # decode afterwards is still bit-identical
+                assert run_pair(mx, full, pooled, rng, 1, draw(rng, 1, hot)) == 0.0
+            pooled.cache.validate()
+            assert_slots_hold_their_experts(src, pooled, (world, rank))
+
+
+@pytest.mark.slow
+def test_a_prefill_chunk_larger_than_the_pool_needs_the_scratch(mx, ckpt):
+    from exo.worker.engines.mlx.dsv41.expert_pool import (
+        PooledExperts,
+        ScratchProvider,
+    )
+
+    rng = np.random.default_rng(3)
+    idx = np.stack(
+        [np.arange(r * TOPK, (r + 1) * TOPK) % N_EXPERTS for r in range(40)]
+    )[None]  # 40 rows touching all 96 experts
+    x = mx.array(rng.standard_normal((1, 40, IN_TILES * 16)).astype(np.float16))
+    with ExpertSource(ckpt, nocache=False) as src:
+        no_scratch = PooledExperts(src, 0, SLOTS)
+        with pytest.raises(CapacityError):
+            no_scratch(x, mx.array(idx.astype(np.int32)))
+        with_scratch = PooledExperts(src, 0, SLOTS, scratch=ScratchProvider())
+        y = with_scratch(x, mx.array(idx.astype(np.int32)))
+        mx.eval(y)
+        assert y.shape == (1, 40, TOPK, IN_TILES * 16)
+        assert len(with_scratch.cache) == 0  # the prompt left the decode pool empty
 
 
 @pytest.mark.slow
@@ -137,3 +241,39 @@ def test_a_call_with_too_many_distinct_experts_is_refused_and_leaves_the_pool_us
         mx.eval(y)
         assert len(pooled.cache) == 6
         assert y.shape == (1, 1, TOPK, IN_TILES * 16)
+
+
+@pytest.mark.slow
+def test_one_scratch_provider_serves_layers_of_different_bit_widths(mx, tmp_path):
+    """The 1214 checkpoint has 3-bit layers and five 2-bit ones (18-22); one provider must hold a scratch per bit width and use the right one."""
+    from mlx_lm.models.exl3.loader import Exl3Checkpoint, load_experts
+
+    from exo.worker.engines.mlx.dsv41.expert_pool import (
+        PooledExperts,
+        ScratchProvider,
+    )
+
+    provider = ScratchProvider()
+    rng = np.random.default_rng(9)
+    for packed in (48, 32, 48):
+        ck_dir = tmp_path / f"c{packed}"
+        if not ck_dir.exists():
+            write_checkpoint(
+                ck_dir,
+                layers=[0],
+                n_experts=N_EXPERTS,
+                in_tiles=IN_TILES,
+                gu_tiles=GU_TILES,
+                packed=packed,
+                seed=packed,
+            )
+        with Exl3Checkpoint(str(ck_dir)) as ck:
+            full = load_experts(ck, 0, rank=0, world=1)
+        with ExpertSource(str(ck_dir), nocache=False) as src:
+            pooled = PooledExperts(src, 0, SLOTS, scratch=provider)
+            idx = draw(rng, 60, np.arange(N_EXPERTS), cap=None)
+            assert run_pair(mx, full, pooled, rng, 60, idx) == 0.0
+            assert pooled.stats.prefill_calls == 1
+    assert (
+        len(provider._by_geometry) == 2
+    )  # one scratch per bit width, the third layer reused the first one's

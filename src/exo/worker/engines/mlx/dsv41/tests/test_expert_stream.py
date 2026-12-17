@@ -9,6 +9,7 @@ import pytest
 
 from exo.worker.engines.mlx.dsv41 import expert_pool, expert_source, expert_stream
 from exo.worker.engines.mlx.dsv41.expert_stream import (
+    StreamSettings,
     collect_stream_stats,
     make_experts_factory,
     stream_settings,
@@ -23,18 +24,23 @@ def test_off_unless_slots_are_set():
         {"EXO_DSV41_STREAM_SLOTS": "  "},
         {"EXO_DSV41_STREAM_SLOTS": "0"},
     ):
-        assert stream_settings(env)[0] == 0
+        assert stream_settings(env).slots == 0
 
 
 def test_settings_and_their_validation():
-    assert stream_settings({"EXO_DSV41_STREAM_SLOTS": "226"}) == (226, 0.7, True)
-    assert stream_settings(
+    assert stream_settings({"EXO_DSV41_STREAM_SLOTS": "226"}) == StreamSettings(
+        226, 0.7, True, 4, True
+    )
+    got = stream_settings(
         {
             "EXO_DSV41_STREAM_SLOTS": "64",
             "EXO_DSV41_STREAM_PROTECTED_SHARE": "0",
             "EXO_DSV41_STREAM_NOCACHE": "0",
+            "EXO_DSV41_STREAM_READ_WORKERS": "1",
+            "EXO_DSV41_STREAM_PREFILL": "0",
         }
-    ) == (64, 0.0, False)
+    )
+    assert got == StreamSettings(64, 0.0, False, 1, False)
     for bad in (
         {"EXO_DSV41_STREAM_SLOTS": "abc"},
         {"EXO_DSV41_STREAM_SLOTS": "63"},
@@ -42,14 +48,16 @@ def test_settings_and_their_validation():
     ):
         with pytest.raises(ValueError):
             stream_settings(bad)
-    for share in ("0.95", "-0.1", "x"):
+    for key, value in (
+        ("EXO_DSV41_STREAM_PROTECTED_SHARE", "0.95"),
+        ("EXO_DSV41_STREAM_PROTECTED_SHARE", "-0.1"),
+        ("EXO_DSV41_STREAM_PROTECTED_SHARE", "x"),
+        ("EXO_DSV41_STREAM_READ_WORKERS", "0"),
+        ("EXO_DSV41_STREAM_READ_WORKERS", "65"),
+        ("EXO_DSV41_STREAM_READ_WORKERS", "many"),
+    ):
         with pytest.raises(ValueError):
-            stream_settings(
-                {
-                    "EXO_DSV41_STREAM_SLOTS": "100",
-                    "EXO_DSV41_STREAM_PROTECTED_SHARE": share,
-                }
-            )
+            stream_settings({"EXO_DSV41_STREAM_SLOTS": "100", key: value})
 
 
 def test_the_hook_is_set_only_while_the_model_is_built_and_always_restored():
@@ -93,38 +101,82 @@ class FakeSource:
 
 
 class FakePool:
-    def __init__(self, source, layer, slots, *, protected_share):
+    def __init__(self, source, layer, slots, *, protected_share, scratch, read_workers):
         self.source, self.layer, self.slots, self.protected_share = (
             source,
             layer,
             slots,
             protected_share,
         )
+        self.scratch, self.read_workers = scratch, read_workers
 
 
-def test_the_factory_shares_one_source_per_rank_and_checks_the_pool_fits(monkeypatch):
+def test_the_factory_shares_one_source_per_rank_and_one_scratch_and_checks_the_pool_fits(
+    monkeypatch,
+):
     FakeSource.made = []
     monkeypatch.setattr(expert_source, "ExpertSource", FakeSource)
     monkeypatch.setattr(expert_pool, "PooledExperts", FakePool)
-    f = make_experts_factory("/model", 226, protected_share=0.5, nocache=False)
+    f = make_experts_factory("/model", StreamSettings(226, 0.5, False, 8, True))
     a, b = f(None, 3, 0, 2), f(None, 4, 0, 2)
-    assert a.source is b.source and len(FakeSource.made) == 1
+    assert a.source is b.source
+    assert len(FakeSource.made) == 1
     assert FakeSource.made[0].args == ("/model", 0, 2, False)
-    assert (a.layer, b.layer, a.slots, a.protected_share) == (3, 4, 226, 0.5)
-    other = f(None, 3, 1, 2)  # the other rank gets its own source
-    assert other.source is not a.source and len(FakeSource.made) == 2
+    assert (a.layer, b.layer, a.slots, a.protected_share, a.read_workers) == (
+        3,
+        4,
+        226,
+        0.5,
+        8,
+    )
+    assert a.scratch is b.scratch
+    assert isinstance(a.scratch, expert_pool.ScratchProvider)
+    other = f(
+        None, 3, 1, 2
+    )  # the other rank gets its own source (and shares the scratch provider: it is per process)
+    assert other.source is not a.source
+    assert len(FakeSource.made) == 2
     with pytest.raises(ValueError, match="fewer than"):
-        make_experts_factory("/model", 400)(None, 3, 0, 2)
+        make_experts_factory("/model", StreamSettings(400))(None, 3, 0, 2)
+    assert (
+        make_experts_factory("/model", StreamSettings(100, prefill_scratch=False))(
+            None, 3, 0, 2
+        ).scratch
+        is None
+    )
 
 
-def _pool(hits, misses, first, evict, calls, read, write, sync, nbytes, slots=226):
+def _pool(
+    hits,
+    misses,
+    first,
+    evict,
+    calls,
+    read,
+    write,
+    sync,
+    nbytes,
+    prefill=(0, 0, 0, 0, 0.0, 0.0),
+    slots=226,
+):
+    pcalls, pexperts, pcopied, pread, pread_s, pwrite_s = prefill
     return SimpleNamespace(
         slots=slots,
         cache=SimpleNamespace(
             hits=hits, misses=misses, first_touch=first, evictions=evict
         ),
         stats=SimpleNamespace(
-            calls=calls, read_s=read, write_s=write, sync_s=sync, bytes_read=nbytes
+            calls=calls,
+            read_s=read,
+            write_s=write,
+            sync_s=sync,
+            bytes_read=nbytes,
+            prefill_calls=pcalls,
+            prefill_experts=pexperts,
+            prefill_copied=pcopied,
+            prefill_read=pread,
+            prefill_read_s=pread_s,
+            prefill_write_s=pwrite_s,
         ),
     )
 
@@ -138,14 +190,36 @@ def test_stats_add_up_over_pooled_layers_and_ignore_resident_ones():
         SimpleNamespace(
             ffn=SimpleNamespace(
                 experts=SimpleNamespace(
-                    _sg=_pool(90, 10, 4, 3, 50, 1.0, 0.5, 0.25, 1000)
+                    _sg=_pool(
+                        90,
+                        10,
+                        4,
+                        3,
+                        50,
+                        1.0,
+                        0.5,
+                        0.25,
+                        1000,
+                        prefill=(3, 100, 40, 60, 0.5, 0.25),
+                    )
                 )
             )
         ),
         SimpleNamespace(
             ffn=SimpleNamespace(
                 experts=SimpleNamespace(
-                    _sg=_pool(10, 30, 8, 20, 70, 2.0, 1.5, 0.75, 3000)
+                    _sg=_pool(
+                        10,
+                        30,
+                        8,
+                        20,
+                        70,
+                        2.0,
+                        1.5,
+                        0.75,
+                        3000,
+                        prefill=(4, 200, 80, 120, 1.0, 0.25),
+                    )
                 )
             )
         ),
@@ -161,6 +235,13 @@ def test_stats_add_up_over_pooled_layers_and_ignore_resident_ones():
     )
     assert s["miss_rate"] == pytest.approx(40 / 140)
     assert (s["first_touch"], s["evictions"], s["bytes_read"]) == (12, 23, 4000)
+    assert (
+        s["prefill_calls"],
+        s["prefill_experts"],
+        s["prefill_copied"],
+        s["prefill_read"],
+    ) == (7, 300, 120, 180)
+    assert (s["prefill_read_s"], s["prefill_write_s"]) == (1.5, 0.5)
     assert (s["read_s"], s["write_s"], s["sync_s"]) == (3.0, 2.0, 1.0)
     assert collect_stream_stats(SimpleNamespace(layers=[resident, dense])) == {}
     assert collect_stream_stats(SimpleNamespace()) == {}

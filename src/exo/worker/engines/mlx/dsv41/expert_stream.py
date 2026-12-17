@@ -8,6 +8,9 @@ ONE shared ``ExpertSource`` of the checkpoint; the dense weights, the shared exp
   ``EXO_DSV41_STREAM_SLOTS``            slots per layer (unset/0 = off)
   ``EXO_DSV41_STREAM_PROTECTED_SHARE``  segmented-LRU protected share, default 0.7 (0 = plain LRU)
   ``EXO_DSV41_STREAM_NOCACHE``          1 (default) reads experts with F_NOCACHE, 0 uses the page cache
+  ``EXO_DSV41_STREAM_READ_WORKERS``     threads that read experts in parallel for a prefill chunk or a burst of misses (default 4; 1 = sequential)
+  ``EXO_DSV41_STREAM_PREFILL``          1 (default) runs prefill chunks (more than 8 rows) on the shared scratch; 0 sends them through the pool (fails when a chunk needs more
+                                        experts than the pool has slots: tests only)
 
 Memory: ``slots * rank_bytes`` per layer (226 slots of 6.36 MiB = 1.40 GiB per layer and rank, 56 GiB for 40 layers at 59%).
 """
@@ -17,6 +20,7 @@ from __future__ import annotations
 import os
 from collections.abc import Callable, Iterator, Mapping
 from contextlib import contextmanager
+from dataclasses import dataclass
 from typing import Any
 
 from .expert_cache import ExpertCache
@@ -31,14 +35,25 @@ __all__ = [
 ENV_SLOTS = "EXO_DSV41_STREAM_SLOTS"
 ENV_SHARE = "EXO_DSV41_STREAM_PROTECTED_SHARE"
 ENV_NOCACHE = "EXO_DSV41_STREAM_NOCACHE"
+ENV_WORKERS = "EXO_DSV41_STREAM_READ_WORKERS"
+ENV_PREFILL = "EXO_DSV41_STREAM_PREFILL"
 
 
-def stream_settings(env: Mapping[str, str] | None = None) -> tuple[int, float, bool]:
-    """(slots per layer, protected share, nocache) from the environment; slots == 0 means streaming is off."""
+@dataclass(frozen=True)
+class StreamSettings:
+    slots: int = 0  # per layer; 0 = streaming off
+    protected_share: float = 0.7
+    nocache: bool = True
+    read_workers: int = 4
+    prefill_scratch: bool = True
+
+
+def stream_settings(env: Mapping[str, str] | None = None) -> StreamSettings:
+    """The streaming settings from the environment; ``slots == 0`` means streaming is off."""
     env = os.environ if env is None else env
     raw = env.get(ENV_SLOTS, "").strip()
     if not raw or raw == "0":
-        return 0, 0.7, True
+        return StreamSettings()
     try:
         slots = int(raw)
     except ValueError as e:
@@ -55,34 +70,60 @@ def stream_settings(env: Mapping[str, str] | None = None) -> tuple[int, float, b
         raise ValueError(
             f"{ENV_SHARE}={share}: must be within [0, {ExpertCache.MAX_PROTECTED_SHARE}]"
         )
-    return slots, share, env.get(ENV_NOCACHE, "1").strip() != "0"
+    try:
+        workers = int(env.get(ENV_WORKERS, "4"))
+    except ValueError as e:
+        raise ValueError(
+            f"{ENV_WORKERS}={env.get(ENV_WORKERS)!r} is not an integer"
+        ) from e
+    if not 1 <= workers <= 64:
+        raise ValueError(f"{ENV_WORKERS}={workers}: must be within [1, 64]")
+    return StreamSettings(
+        slots=slots,
+        protected_share=share,
+        nocache=env.get(ENV_NOCACHE, "1").strip() != "0",
+        read_workers=workers,
+        prefill_scratch=env.get(ENV_PREFILL, "1").strip() != "0",
+    )
 
 
 def make_experts_factory(
-    model_dir: str,
-    slots: int,
-    *,
-    protected_share: float = 0.7,
-    nocache: bool = True,
+    model_dir: str, cfg: StreamSettings
 ) -> Callable[[Any, int, int, int], Any]:
-    """``(ck, layer_id, rank, world) -> PooledExperts`` for ``exl3_build.EXPERTS_FACTORY``; every layer shares one ``ExpertSource`` per (rank, world)."""
+    """``(ck, layer_id, rank, world) -> PooledExperts`` for ``exl3_build.EXPERTS_FACTORY``.
+
+    Every layer shares one ``ExpertSource`` per (rank, world) and one ``ScratchProvider`` (the prefill scratch stacks, one per bit width).
+    """
     sources: dict[tuple[int, int], Any] = {}
+    shared: dict[str, Any] = {}
 
     def factory(ck: Any, layer_id: int, rank: int, world: int) -> Any:
-        from .expert_pool import PooledExperts
+        from .expert_pool import PooledExperts, ScratchProvider
         from .expert_source import ExpertSource
 
         src = sources.get((rank, world))
         if src is None:
             src = sources[(rank, world)] = ExpertSource(
-                model_dir, rank=rank, world=world, nocache=nocache
+                model_dir, rank=rank, world=world, nocache=cfg.nocache
             )
         n = src.n_experts(layer_id)
-        if slots > n:
+        if cfg.slots > n:
             raise ValueError(
-                f"layer {layer_id} has {n} routed experts, fewer than the {slots} slots asked for"
+                f"layer {layer_id} has {n} routed experts, fewer than the {cfg.slots} slots asked for"
             )
-        return PooledExperts(src, layer_id, slots, protected_share=protected_share)
+        scratch = None
+        if cfg.prefill_scratch:
+            scratch = shared.get("scratch")
+            if scratch is None:
+                scratch = shared["scratch"] = ScratchProvider()
+        return PooledExperts(
+            src,
+            layer_id,
+            cfg.slots,
+            protected_share=cfg.protected_share,
+            scratch=scratch,
+            read_workers=cfg.read_workers,
+        )
 
     return factory
 
@@ -92,8 +133,8 @@ def streamed_experts(
     exl3_build: Any, model_dir: str, env: Mapping[str, str] | None = None
 ) -> Iterator[int]:
     """While the body runs, ``exl3_build`` builds routed experts as pools (when ``EXO_DSV41_STREAM_SLOTS`` asks for it); yields the slots per layer, 0 when off."""
-    slots, share, nocache = stream_settings(env)
-    if not slots:
+    cfg = stream_settings(env)
+    if not cfg.slots:
         yield 0
         return
     if not hasattr(exl3_build, "EXPERTS_FACTORY"):
@@ -102,11 +143,9 @@ def streamed_experts(
             "(needs the adurham/mlx-lm branch stream/experts-factory-20261217)"
         )
     previous = exl3_build.EXPERTS_FACTORY
-    exl3_build.EXPERTS_FACTORY = make_experts_factory(
-        model_dir, slots, protected_share=share, nocache=nocache
-    )
+    exl3_build.EXPERTS_FACTORY = make_experts_factory(model_dir, cfg)
     try:
-        yield slots
+        yield cfg.slots
     finally:
         exl3_build.EXPERTS_FACTORY = previous
 
@@ -140,4 +179,10 @@ def collect_stream_stats(model: Any) -> dict[str, Any]:
         "write_s": sum(p.stats.write_s for p in pools),
         "sync_s": sum(p.stats.sync_s for p in pools),
         "bytes_read": sum(p.stats.bytes_read for p in pools),
+        "prefill_calls": sum(p.stats.prefill_calls for p in pools),
+        "prefill_experts": sum(p.stats.prefill_experts for p in pools),
+        "prefill_copied": sum(p.stats.prefill_copied for p in pools),
+        "prefill_read": sum(p.stats.prefill_read for p in pools),
+        "prefill_read_s": sum(p.stats.prefill_read_s for p in pools),
+        "prefill_write_s": sum(p.stats.prefill_write_s for p in pools),
     }
