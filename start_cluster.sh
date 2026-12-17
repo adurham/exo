@@ -2054,9 +2054,11 @@ for NODE in "${NODES[@]}"; do
   # lane), PROTECTED_SHARE, NOCACHE, READ_WORKERS, PREFILL (scratch for prefill chunks), STATS_DIR (a JSON of pool counters is written there every few seconds).
   # EXO_DSV41_STREAM_REPACK_DIR / _STRICT (2026-12-17): a per-rank expert repack (dsv41/expert_repack.py) read instead of the checkpoint's 12.7 MiB range; the directory is
   # per Studio (each holds its own rank's files). EXO_STABLE_RANK_ORDER=1 (read by the MASTER, placement.py) keeps Studio 1 (smallest friendly name) tensor-parallel rank 0 on every launch.
+  # EXO_DSV41_PARK=0 (2026-12-17): no parking of idle sessions to SSD (an evicted conversation is discarded), so a comparison run re-prefills like the resident reference does
+  # instead of restoring KV that an earlier decode produced.
   # EXO_TAP* (2026-12-16): hidden-state tap (r1_instrument.install_tap); X_LAYERS is a comma list or "all"; the writer is the process whose hostname
   # contains EXO_TAP_HOST (rank numbers swap machines between launches), or without it the ranks in EXO_TAP_RANKS.
-  for _r1v in EXO_ROUTER_TRACE EXO_ROUTER_TRACE_DIR EXO_UNCENSOR_HOOK EXO_UNCENSOR_HOOK_ALWAYS EXO_JACCL_COORD_IP_PREFIX EXO_JACCL_COORD_FROM_IFACES EXO_TAP EXO_TAP_HOST EXO_TAP_RANKS EXO_TAP_X_LAYERS EXO_TAP_STRIDE EXO_DSV41_STREAM_SLOTS EXO_DSV41_STREAM_PROTECTED_SHARE EXO_DSV41_STREAM_NOCACHE EXO_DSV41_STREAM_READ_WORKERS EXO_DSV41_STREAM_PREFILL EXO_DSV41_STREAM_STATS_DIR EXO_DSV41_STREAM_REPACK_DIR EXO_DSV41_STREAM_REPACK_STRICT EXO_STABLE_RANK_ORDER; do
+  for _r1v in EXO_ROUTER_TRACE EXO_ROUTER_TRACE_DIR EXO_UNCENSOR_HOOK EXO_UNCENSOR_HOOK_ALWAYS EXO_JACCL_COORD_IP_PREFIX EXO_JACCL_COORD_FROM_IFACES EXO_TAP EXO_TAP_HOST EXO_TAP_RANKS EXO_TAP_X_LAYERS EXO_TAP_STRIDE EXO_DSV41_STREAM_SLOTS EXO_DSV41_STREAM_PROTECTED_SHARE EXO_DSV41_STREAM_NOCACHE EXO_DSV41_STREAM_READ_WORKERS EXO_DSV41_STREAM_PREFILL EXO_DSV41_STREAM_STATS_DIR EXO_DSV41_STREAM_REPACK_DIR EXO_DSV41_STREAM_REPACK_STRICT EXO_STABLE_RANK_ORDER EXO_DSV41_PARK; do
     if [ -n "${!_r1v:-}" ]; then EXO_ENV="$EXO_ENV $_r1v=${!_r1v}"; fi
   done
   # MLX_JACCL_RELIABLE_INFLIGHT: reliable-path pipeline depth. Depth 8 is
