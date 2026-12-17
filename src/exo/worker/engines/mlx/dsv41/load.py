@@ -160,7 +160,7 @@ def load_dsv41(
     native_dir = _resolve_engram_dir(path, args, requested)
     # EXO_DSV41_STREAM_SLOTS=N serves the routed experts from NVMe through a pool of N slots per layer (dsv41/expert_stream.py); unset = the stock
     # all-resident build, byte for byte the old path.
-    with streamed_experts(exl3_build, str(path)) as stream_slots:
+    with streamed_experts(exl3_build, str(path), log=logger.warning) as stream_slots:
         if stream_slots:
             logger.warning(
                 f"[DSV41] STREAMING the routed experts: {stream_slots} slots per layer "

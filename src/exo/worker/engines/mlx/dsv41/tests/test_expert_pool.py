@@ -126,6 +126,51 @@ def test_pooled_output_is_bit_identical_to_the_full_stack(mx, ckpt, world):
 
 @pytest.mark.slow
 @pytest.mark.parametrize("world", [1, 2])
+def test_a_pool_over_a_repack_is_bit_identical_to_the_full_stack(
+    mx, ckpt, world, tmp_path
+):
+    """The same run as above with every expert read from the per-rank repack: decode, verify and prefill (rows > 8 go through the pool in rounds)."""
+    from mlx_lm.models.exl3.loader import Exl3Checkpoint, load_experts
+
+    from exo.worker.engines.mlx.dsv41 import expert_repack
+    from exo.worker.engines.mlx.dsv41.expert_pool import PooledExperts
+
+    rng = np.random.default_rng(100 + world)
+    for rank in range(world):
+        rp = tmp_path / f"rank{rank}"
+        expert_repack.build(
+            ckpt, str(rp), rank=rank, world=world, log=lambda _m: None, nocache=False
+        )
+        with Exl3Checkpoint(ckpt) as ck:
+            full = load_experts(ck, 1, rank=rank, world=world)
+        with ExpertSource(
+            ckpt,
+            rank=rank,
+            world=world,
+            nocache=False,
+            repack_dir=str(rp),
+            repack_strict=True,
+        ) as src:
+            pooled = PooledExperts(src, 1, SLOTS, protected_share=0.5)
+            hot = rng.choice(N_EXPERTS, 30, replace=False)
+            plan = [1] * 60 + [2, 3, 4, 5, 6, 7, 8] * 6 + [9, 12, 16] * 4
+            for calls, rows in enumerate(plan):
+                diff = run_pair(mx, full, pooled, rng, rows, draw(rng, rows, hot))
+                assert diff == 0.0, (
+                    f"world={world} rank={rank} rows={rows} call {calls}: max abs diff {diff:.3g}"
+                )
+            assert pooled.cache.misses > SLOTS and pooled.cache.evictions > 0
+            pooled.cache.validate()
+            assert_slots_hold_their_experts(src, pooled, (world, rank))
+            # every read of this run was served by the repack, one aligned record each
+            assert src.repack.reads == src.reads > 0
+            assert src.repack.bytes_read == src.bytes_read
+            lay = expert_repack.layout_for(src.geometry(1))
+            assert src.bytes_read == src.reads * lay.stride
+
+
+@pytest.mark.slow
+@pytest.mark.parametrize("world", [1, 2])
 def test_prefill_on_the_scratch_is_bit_identical_and_leaves_the_pool_alone(
     mx, ckpt, world
 ):

@@ -9,6 +9,9 @@ ONE shared ``ExpertSource`` of the checkpoint; the dense weights, the shared exp
   ``EXO_DSV41_STREAM_PROTECTED_SHARE``  segmented-LRU protected share, default 0.7 (0 = plain LRU)
   ``EXO_DSV41_STREAM_NOCACHE``          1 (default) reads experts with F_NOCACHE, 0 uses the page cache
   ``EXO_DSV41_STREAM_READ_WORKERS``     threads that read experts in parallel for a prefill chunk or a burst of misses (default 4; 1 = sequential)
+  ``EXO_DSV41_STREAM_REPACK_DIR``       a per-rank repack made by ``expert_repack`` (one aligned ~6 MiB read per miss instead of the checkpoint's 12.7 MiB range); layers it does not
+                                        have, or all of it when it does not match this rank / checkpoint, read the checkpoint as before (warned in the log, shown in the stats)
+  ``EXO_DSV41_STREAM_REPACK_STRICT``    1: a repack that does not match is an error instead of a fallback
   ``EXO_DSV41_STREAM_PREFILL``          ``pool`` (default): prefill chunks (more than 8 rows) run THROUGH the pool in rounds, so a prompt leaves the pool holding what it used;
                                         ``scratch``: chunks run on a shared scratch stack and the pool is never touched (2.4 GiB + 1.6 GiB of scratch)
 
@@ -42,6 +45,8 @@ ENV_SHARE = "EXO_DSV41_STREAM_PROTECTED_SHARE"
 ENV_NOCACHE = "EXO_DSV41_STREAM_NOCACHE"
 ENV_WORKERS = "EXO_DSV41_STREAM_READ_WORKERS"
 ENV_PREFILL = "EXO_DSV41_STREAM_PREFILL"
+ENV_REPACK = "EXO_DSV41_STREAM_REPACK_DIR"
+ENV_REPACK_STRICT = "EXO_DSV41_STREAM_REPACK_STRICT"
 ENV_STATS_DIR = (
     "EXO_DSV41_STREAM_STATS_DIR"  # read by load.py: where start_stats_reporter writes
 )
@@ -54,6 +59,8 @@ class StreamSettings:
     nocache: bool = True
     read_workers: int = 4
     prefill: str = "pool"
+    repack_dir: str = ""  # a per-rank expert repack to read from ("" = none)
+    repack_strict: bool = False
 
 
 def stream_settings(env: Mapping[str, str] | None = None) -> StreamSettings:
@@ -89,17 +96,22 @@ def stream_settings(env: Mapping[str, str] | None = None) -> StreamSettings:
     prefill = env.get(ENV_PREFILL, "pool").strip() or "pool"
     if prefill not in ("pool", "scratch"):
         raise ValueError(f"{ENV_PREFILL}={prefill!r}: must be 'pool' or 'scratch'")
+    repack = os.path.expanduser(env.get(ENV_REPACK, "").strip())
+    if repack and not os.path.isdir(repack):
+        raise ValueError(f"{ENV_REPACK}={repack!r} is not a directory")
     return StreamSettings(
         slots=slots,
         protected_share=share,
         nocache=env.get(ENV_NOCACHE, "1").strip() != "0",
         read_workers=workers,
         prefill=prefill,
+        repack_dir=repack,
+        repack_strict=env.get(ENV_REPACK_STRICT, "0").strip() not in ("", "0"),
     )
 
 
 def make_experts_factory(
-    model_dir: str, cfg: StreamSettings
+    model_dir: str, cfg: StreamSettings, log: Callable[[str], None] | None = None
 ) -> Callable[[Any, int, int, int], Any]:
     """``(ck, layer_id, rank, world) -> PooledExperts`` for ``exl3_build.EXPERTS_FACTORY``.
 
@@ -115,8 +127,24 @@ def make_experts_factory(
         src = sources.get((rank, world))
         if src is None:
             src = sources[(rank, world)] = ExpertSource(
-                model_dir, rank=rank, world=world, nocache=cfg.nocache
+                model_dir,
+                rank=rank,
+                world=world,
+                nocache=cfg.nocache,
+                repack_dir=cfg.repack_dir or None,
+                repack_strict=cfg.repack_strict,
             )
+            rp = src.repack_summary()
+            if log is not None and rp is not None:
+                if rp["problem"] or rp["refused"]:
+                    log(
+                        f"[DSV41] expert repack {rp['dir']} NOT fully used (rank {rank} of {world}): {rp['problem'] or ''} "
+                        f"{'refused layers ' + str(rp['refused']) if rp['refused'] else ''}; {rp['layers']} layer(s) served from it, the rest read the checkpoint"
+                    )
+                else:
+                    log(
+                        f"[DSV41] expert repack {rp['dir']}: {rp['layers']} of {len(src.layers)} layers serve rank {rank} of {world} from one aligned read per expert"
+                    )
         n = src.n_experts(layer_id)
         if cfg.slots > n:
             raise ValueError(
@@ -142,7 +170,10 @@ def make_experts_factory(
 
 @contextmanager
 def streamed_experts(
-    exl3_build: Any, model_dir: str, env: Mapping[str, str] | None = None
+    exl3_build: Any,
+    model_dir: str,
+    env: Mapping[str, str] | None = None,
+    log: Callable[[str], None] | None = None,
 ) -> Iterator[int]:
     """While the body runs, ``exl3_build`` builds routed experts as pools (when ``EXO_DSV41_STREAM_SLOTS`` asks for it); yields the slots per layer, 0 when off."""
     cfg = stream_settings(env)
@@ -155,7 +186,7 @@ def streamed_experts(
             "(needs the adurham/mlx-lm branch stream/experts-factory-20261217)"
         )
     previous = exl3_build.EXPERTS_FACTORY
-    exl3_build.EXPERTS_FACTORY = make_experts_factory(model_dir, cfg)
+    exl3_build.EXPERTS_FACTORY = make_experts_factory(model_dir, cfg, log)
     try:
         yield cfg.slots
     finally:
@@ -178,7 +209,10 @@ def collect_stream_stats(model: Any) -> dict[str, Any]:
         return {}
     hits = sum(p.cache.hits for p in pools)
     misses = sum(p.cache.misses for p in pools)
+    src = getattr(pools[0], "source", None)
+    repack = src.repack_summary() if hasattr(src, "repack_summary") else None
     return {
+        "repack": repack,
         "layers": len(pools),
         "slots_per_layer": pools[0].slots,
         "calls": sum(p.stats.calls for p in pools),

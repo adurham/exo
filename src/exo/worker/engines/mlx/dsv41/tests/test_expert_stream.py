@@ -98,12 +98,21 @@ def test_an_mlx_lm_without_the_hook_is_refused_loudly_only_when_streaming_is_ask
 class FakeSource:
     made: list = []
 
-    def __init__(self, model_dir, *, rank, world, nocache):
+    summary: dict | None = None
+    layers = list(range(40))
+
+    def __init__(
+        self, model_dir, *, rank, world, nocache, repack_dir=None, repack_strict=False
+    ):
         self.args = (model_dir, rank, world, nocache)
+        self.repack_args = (repack_dir, repack_strict)
         FakeSource.made.append(self)
 
     def n_experts(self, layer):
         return 384
+
+    def repack_summary(self):
+        return FakeSource.summary
 
 
 class FakePool:
@@ -333,3 +342,78 @@ def test_the_stats_reporter_writes_the_totals_and_per_layer_counters_and_stops(
         start_stats_reporter(SimpleNamespace(layers=[]), str(tmp_path / "e"), 0) is None
     )
     assert not (tmp_path / "e").exists()
+
+
+def test_the_repack_settings_come_from_the_environment(tmp_path):
+    base = {"EXO_DSV41_STREAM_SLOTS": "226"}
+    assert (
+        stream_settings(base).repack_dir == ""
+        and not stream_settings(base).repack_strict
+    )
+    got = stream_settings({**base, "EXO_DSV41_STREAM_REPACK_DIR": str(tmp_path)})
+    assert got.repack_dir == str(tmp_path) and not got.repack_strict
+    for raw, want in (("1", True), ("true", True), ("0", False), ("", False)):
+        env = {
+            **base,
+            "EXO_DSV41_STREAM_REPACK_DIR": str(tmp_path),
+            "EXO_DSV41_STREAM_REPACK_STRICT": raw,
+        }
+        assert stream_settings(env).repack_strict is want, raw
+    with pytest.raises(ValueError, match="not a directory"):
+        stream_settings({**base, "EXO_DSV41_STREAM_REPACK_DIR": str(tmp_path / "nope")})
+    assert (
+        stream_settings({"EXO_DSV41_STREAM_REPACK_DIR": str(tmp_path / "nope")}).slots
+        == 0
+    )  # streaming off: nothing to check
+
+
+def test_the_factory_hands_the_repack_to_the_source_and_says_what_it_got(monkeypatch):
+    FakeSource.made, lines = [], []
+    monkeypatch.setattr(expert_source, "ExpertSource", FakeSource)
+    monkeypatch.setattr(expert_pool, "PooledExperts", FakePool)
+    cfg = StreamSettings(226, repack_dir="/rp", repack_strict=True)
+    FakeSource.summary = {"dir": "/rp", "layers": 40, "refused": {}, "problem": None}
+    make_experts_factory("/model", cfg, lines.append)(None, 3, 0, 2)
+    assert FakeSource.made[0].repack_args == ("/rp", True)
+    assert len(lines) == 1 and "40 of 40 layers serve rank 0 of 2" in lines[0]
+    FakeSource.made, lines = [], []
+    FakeSource.summary = {
+        "dir": "/rp",
+        "layers": 8,
+        "refused": {9: "file is cut"},
+        "problem": "built for rank 1 of 2",
+    }
+    make_experts_factory("/model", cfg, lines.append)(None, 3, 0, 2)
+    assert (
+        len(lines) == 1
+        and "NOT fully used" in lines[0]
+        and "built for rank 1 of 2" in lines[0]
+        and "file is cut" in lines[0]
+    )
+    FakeSource.made, lines = [], []
+    FakeSource.summary = (
+        None  # no repack asked for: no line, and the source gets no directory
+    )
+    make_experts_factory("/model", StreamSettings(226), lines.append)(None, 3, 0, 2)
+    assert lines == [] and FakeSource.made[0].repack_args == (None, False)
+
+
+def test_the_stats_carry_what_the_repack_served():
+    pooled = SimpleNamespace(
+        ffn=SimpleNamespace(
+            experts=SimpleNamespace(_sg=_pool(90, 10, 4, 3, 50, 1.0, 0.5, 0.25, 1000))
+        )
+    )
+    pooled.ffn.experts._sg.source = SimpleNamespace(
+        repack_summary=lambda: {"layers": 8, "reads": 5}
+    )
+    assert collect_stream_stats(SimpleNamespace(layers=[pooled]))["repack"] == {
+        "layers": 8,
+        "reads": 5,
+    }
+    pooled.ffn.experts._sg.source = SimpleNamespace(repack_summary=lambda: None)
+    assert collect_stream_stats(SimpleNamespace(layers=[pooled]))["repack"] is None
+    del (
+        pooled.ffn.experts._sg.source
+    )  # a pool without a source attribute (older objects): no key error
+    assert collect_stream_stats(SimpleNamespace(layers=[pooled]))["repack"] is None

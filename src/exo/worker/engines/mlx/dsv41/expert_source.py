@@ -126,6 +126,8 @@ class ExpertSource:
         rank: int = 0,
         world: int = 1,
         nocache: bool = True,
+        repack_dir: str | None = None,
+        repack_strict: bool = False,
     ) -> None:
         self.model_dir = os.path.expanduser(model_dir)
         with open(os.path.join(self.model_dir, "model.safetensors.index.json")) as f:
@@ -145,6 +147,20 @@ class ExpertSource:
         self._geom: dict[int, ExpertGeometry] = {}
         self.reads = 0
         self.bytes_read = 0
+        # optional per-rank repack (``expert_repack``): one aligned read of the rank's half instead of the whole range; what does not match the checkpoint is refused
+        self.repack = None
+        if repack_dir:
+            from .expert_repack import (
+                RepackReader,
+            )  # lazy: expert_repack imports this module
+
+            self.repack = RepackReader(
+                repack_dir,
+                self,
+                nocache=nocache,
+                strict=repack_strict,
+                count=self._count,
+            )
 
     # ------------------------------------------------------------------------------------------------------------------------------ queries
     @property
@@ -208,12 +224,25 @@ class ExpertSource:
             self.bytes_read += len(buf)
         return buf, sh.base + lo - a0
 
+    def _count(self, nbytes: int) -> None:
+        with self._lock:
+            self.reads += 1
+            self.bytes_read += nbytes
+
+    def repack_summary(self) -> dict | None:
+        """What the repack serves (None when none was asked for): layers loaded, layers refused and why, reads and bytes served from it."""
+        return None if self.repack is None else self.repack.summary()
+
     def read(self, layer: int, expert: int) -> ExpertTensors:
         g = self.geometry(layer)
         if not 0 <= expert < self._experts[layer]:
             raise IndexError(
                 f"layer {layer}: expert {expert} out of range [0, {self._experts[layer]})"
             )
+        if self.repack is not None:
+            got = self.repack.read(layer, expert)
+            if got is not None:
+                return got
         pre = f"layers.{layer}.ffn.experts.{expert}."
         sh = self._shard(pre + "w1.trellis")
         ents = {t: sh.header[pre + t] for t in _NEEDED}
@@ -266,6 +295,8 @@ class ExpertSource:
         return out
 
     def close(self) -> None:
+        if self.repack is not None:
+            self.repack.close()
         with self._lock:
             for sh in self._shards.values():
                 if sh.fd is not None:
