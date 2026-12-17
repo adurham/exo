@@ -1,3 +1,4 @@
+import os
 from collections import defaultdict
 from collections.abc import Mapping
 from copy import deepcopy
@@ -16,7 +17,7 @@ from exo.master.placement_utils import (
     jit_memory_reserve,
     weight_share_per_node,
 )
-from exo.shared.models.model_cards import ModelId
+from exo.shared.models.model_cards import ModelCard, ModelId
 from exo.shared.topology import Topology
 from exo.shared.types.backends import Backend
 from exo.shared.types.commands import (
@@ -122,6 +123,29 @@ def _cycle_download_score(
     )
 
 
+#: A DSv4.1 lane that streams its routed experts (``EXO_DSV41_STREAM_SLOTS``) keeps per rank: the dense weights, the DSpark draft head's experts and the KV/activation
+#: working set (~22 GiB, measured: dense 9.6 + draft head 7.2 + ~5) plus ``slots`` x 40 layers x ~6.4 MiB of pool (0.2485 GiB per slot). The placement must find THAT free, not
+#: the whole 196 GB of the checkpoint, or the lane could never be placed beside another model.
+_DSV41_STREAM_FIXED_GB = 22.0
+_DSV41_STREAM_GB_PER_SLOT = 0.2485
+
+
+def placement_storage(model_card: ModelCard) -> Memory:
+    """What placement must find free for ``model_card``: its ``storage_size`` (the whole checkpoint) except for a streaming DSv4.1 lane."""
+    raw = os.environ.get("EXO_DSV41_STREAM_SLOTS", "").strip()
+    if (
+        getattr(model_card, "engine", None) != "dsv41"
+        or not raw.isdigit()
+        or int(raw) <= 0
+    ):
+        return model_card.storage_size
+    fixed = float(os.environ.get("EXO_DSV41_STREAM_FIXED_GB", _DSV41_STREAM_FIXED_GB))
+    per_rank = fixed + int(raw) * _DSV41_STREAM_GB_PER_SLOT
+    return Memory.from_gb(
+        min(model_card.storage_size.in_gb, 2 * per_rank)
+    )  # two tensor-parallel ranks
+
+
 def _not_enough_memory(
     command: PlaceInstance,
     cycles: Sequence[Cycle],
@@ -136,7 +160,7 @@ def _not_enough_memory(
     )
     return (
         f"Not enough memory: {command.model_card.model_id} needs "
-        f"{command.model_card.storage_size.in_gb:.1f} GB, but connected nodes have at most "
+        f"{placement_storage(command.model_card).in_gb:.1f} GB, but connected nodes have at most "
         f"{most_free.in_gb:.1f} GB free between them"
     )
 
@@ -154,7 +178,7 @@ _NOT_PENDING = (
 
 def _shard_bytes(shard: ShardMetadata) -> int:
     """The memory a runner needs for its shard of the model."""
-    storage = shard.model_card.storage_size.in_bytes
+    storage = placement_storage(shard.model_card).in_bytes
     if isinstance(shard, TensorShardMetadata):
         return storage // shard.world_size
     if shard.n_layers == 0:
@@ -231,7 +255,7 @@ def place_instance(
         if not candidate_cycles:
             raise ValueError("The chosen nodes aren't all connected to each other")
     cycles_with_sufficient_memory = filter_cycles_by_memory(
-        candidate_cycles, node_memory, command.model_card.storage_size
+        candidate_cycles, node_memory, placement_storage(command.model_card)
     )
     if len(cycles_with_sufficient_memory) == 0:
         # Cycles exist (upstream raises above when there are none / too few /
