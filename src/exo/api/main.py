@@ -142,6 +142,9 @@ from exo.api.types.openai_responses import (
     ResponsesResponse,
 )
 from exo.master.image_store import ImageStore
+from exo.master.placement import (
+    placement_storage,
+)
 from exo.master.placement import place_instance as get_instance_placements
 from exo.master.placement_utils import (
     InsufficientMemoryError,
@@ -619,7 +622,9 @@ class API:
     ) -> CreateInstanceResponse:
         instance = payload.instance
         model_card = await ModelCard.load(instance.shard_assignments.model_id)
-        required_memory = model_card.storage_size
+        required_memory = placement_storage(
+            model_card
+        )  # a streaming DSv4.1 lane needs its pool placed, not the whole checkpoint
         available_memory = self._calculate_total_available_memory()
 
         if required_memory > available_memory:

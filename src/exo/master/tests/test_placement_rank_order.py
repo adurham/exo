@@ -162,3 +162,29 @@ def test_every_api_placement_call_passes_the_node_names():
         assert "node_identities" in {k.arg for k in call.keywords}, (
             f"line {call.lineno}"
         )
+
+
+def test_creating_an_instance_asks_for_the_placement_storage_not_the_whole_checkpoint():
+    """``POST /instance`` re-checks memory itself; with ``model_card.storage_size`` a streaming DSv4.1 lane (196.5 GB checkpoint, ~115 GB placed) was refused with HTTP 400
+    'Insufficient memory to create instance' even though ``place_instance`` had accepted it (found on the first beside window: no instance was ever created)."""
+    import ast
+    from pathlib import Path
+
+    import exo.api.main as api_main
+
+    tree = ast.parse(Path(api_main.__file__).read_text())
+    values = [
+        n.value
+        for n in ast.walk(tree)
+        if isinstance(n, ast.Assign)
+        and any(
+            isinstance(t, ast.Name) and t.id == "required_memory" for t in n.targets
+        )
+    ]
+    assert values, "create_instance no longer assigns required_memory"
+    for v in values:
+        assert (
+            isinstance(v, ast.Call)
+            and isinstance(v.func, ast.Name)
+            and v.func.id == "placement_storage"
+        )
