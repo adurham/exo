@@ -35,7 +35,12 @@ from exo.shared.types.events import (
     TaskStatusUpdated,
 )
 from exo.shared.types.memory import Memory
-from exo.shared.types.profiling import MemoryUsage, NodeNetworkInfo, NodeRdmaCtlStatus
+from exo.shared.types.profiling import (
+    MemoryUsage,
+    NodeIdentity,
+    NodeNetworkInfo,
+    NodeRdmaCtlStatus,
+)
 from exo.shared.types.tasks import Task, TaskId, TaskStatus
 from exo.shared.types.worker.downloads import (
     DownloadCompleted,
@@ -216,6 +221,31 @@ def memory_once_loaded(
     }
 
 
+def stable_rank_order(
+    cycle: Cycle, identities: Mapping[NodeId, NodeIdentity] | None
+) -> Cycle:
+    """Rotate ``cycle`` so the node with the smallest friendly name comes first (EXO_STABLE_RANK_ORDER=1; otherwise the cycle is returned as it is).
+
+    Tensor-parallel rank i is the i-th node of the selected cycle, and the cycle search starts wherever the graph happens to start (node ids are random on every launch), so
+    rank 0 swapped between the two Studios from launch to launch. Anything cut per rank (the DSv4.1 expert repack, whose files sit on one Studio's SSD) needs the same host to
+    be the same rank every time. A ROTATION keeps the cyclic order, so a ring stays a ring; a node without a known name sorts last.
+    """
+    if (
+        os.environ.get("EXO_STABLE_RANK_ORDER", "").strip() in ("", "0")
+        or not identities
+        or len(cycle) < 2
+    ):
+        return cycle
+    ids = list(cycle.node_ids)
+
+    def key(i: int) -> tuple[str, str]:
+        ident = identities.get(ids[i])
+        return (ident.friendly_name if ident is not None else "\uffff", str(ids[i]))
+
+    first = min(range(len(ids)), key=key)
+    return cycle if first == 0 else Cycle(node_ids=ids[first:] + ids[:first])
+
+
 def place_instance(
     command: PlaceInstance,
     topology: Topology,
@@ -227,6 +257,7 @@ def place_instance(
     download_status: Mapping[NodeId, Sequence[DownloadProgress]] | None = None,
     node_rdma_ctl: Mapping[NodeId, NodeRdmaCtlStatus] | None = None,
     runners: Mapping[RunnerId, RunnerStatus] | None = None,
+    node_identities: Mapping[NodeId, NodeIdentity] | None = None,
 ) -> dict[InstanceId, Instance]:
     """Place an instance of the command's model on the best group of nodes.
 
@@ -405,6 +436,8 @@ def place_instance(
             ),
         ),
     )
+
+    selected_cycle = stable_rank_order(selected_cycle, node_identities)
 
     # Single-node: force Pipeline/Ring (Tensor and Jaccl require multi-node)
     if len(selected_cycle) == 1:
