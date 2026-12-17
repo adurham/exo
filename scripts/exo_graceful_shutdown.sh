@@ -104,11 +104,19 @@ HOST=$(hostname -s 2>/dev/null || uname -n)
 _not_self() { grep -v -e "^${SELF}\$" -e "^${PARENT}\$"; }
 
 # Processes the SIGTERM/SIGKILL sweep targets by name.
+# A Qwen4 lane (mlx_vlm.server) sits next to exo on the Studios and its command line carries the model directory ('.exo/models'), which '[p]ython.*exo' matches:
+# never a target (launching or stopping the cluster lane must not take the local Qwen4 down with it).
+_not_qwen() {
+  while read -r _p; do
+    ps -o command= -p "$_p" 2>/dev/null | grep -q 'mlx_vlm\.server' || echo "$_p"
+  done
+}
+
 _kill_targets() {
   {
     pgrep -f "$P_PROC" 2>/dev/null
     pgrep -f "$P_MAIN" 2>/dev/null
-  } | _not_self | sort -u
+  } | _not_self | _not_qwen | sort -u
 }
 
 # Processes still holding exo's API/runner ports. Cannot be spoofed by a
