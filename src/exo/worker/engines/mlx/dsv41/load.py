@@ -35,6 +35,7 @@ from exo.shared.types.worker.runner_response import ModelLoadingResponse
 from exo.shared.types.worker.shards import ShardMetadata, TensorShardMetadata
 from exo.worker.engines.mlx.dsv41.engram import ensure_engram_token_map
 from exo.worker.engines.mlx.dsv41.errors import Dsv41UnsupportedPlacement
+from exo.worker.engines.mlx.dsv41.expert_stream import streamed_experts
 from exo.worker.engines.mlx.utils_mlx import get_tokenizer, set_wired_limit_for_model
 from exo.worker.runner.bootstrap import logger
 
@@ -153,14 +154,22 @@ def load_dsv41(
         f"{model_card.storage_size.in_gb:.1f} GB)"
     )
     native_dir = _resolve_engram_dir(path, args, requested)
-    model, report = exl3_build.build_model(
-        str(path),
-        native_dir=None if native_dir is None else str(native_dir),
-        layers=requested,
-        rank=rank,
-        world=world,
-        group=group,
-    )
+    # EXO_DSV41_STREAM_SLOTS=N serves the routed experts from NVMe through a pool of N slots per layer (dsv41/expert_stream.py); unset = the stock
+    # all-resident build, byte for byte the old path.
+    with streamed_experts(exl3_build, str(path)) as stream_slots:
+        if stream_slots:
+            logger.warning(
+                f"[DSV41] STREAMING the routed experts: {stream_slots} slots per layer "
+                "from NVMe; the dense weights stay resident."
+            )
+        model, report = exl3_build.build_model(
+            str(path),
+            native_dir=None if native_dir is None else str(native_dir),
+            layers=requested,
+            rank=rank,
+            world=world,
+            group=group,
+        )
     built = sorted(int(k) for k in (report.get("layers") or {}))
     total = len(getattr(model, "layers", []))
     # The EXL3 build is eager Python work with no per-layer hook; report the
