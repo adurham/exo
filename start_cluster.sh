@@ -2821,6 +2821,11 @@ for NODE in "${NODES[@]}"; do
   # DSV41_INDEXER_TILE_MB (default 128) / _TILE / _TILE_MIN_NB: the untiled-vs-tiled ROUTE of the decode/verify indexer. A verify round (4 rows) is untiled while its fp32
   # [rows, 32 heads, pool] transient fits the budget, i.e. pool <= ~254K entries (L <= 254K tokens on the ratio-1 layers 20/24/28/32/36); above it the call is tiled with a
   # blocking host mx.eval per tile. NOTE the hierarchical (prefill) exact-pass budget DEFAULTS to this variable: pin DSV41_INDEXER_HIER_EXACT_MB=128 when raising it.
+  # DSV41_SNAP_ZERO_LATENTS=1: the speculative rollback saves ZEROS (not a lazy view of the pre-verify pool) for the comp_kv/index_k rows a verify overwrites, so the verify's
+  # in-place pool write donates the pool buffer instead of copying the whole pool (capacity rows) every round. DSV41_CACHE_INITIAL_CAPACITY=N: start the pools at N rows
+  # (measurement knob: a 30K context with the pools at the size a 500K one has).
+  [ -n "${DSV41_SNAP_ZERO_LATENTS:-}" ] && EXO_ENV="$EXO_ENV DSV41_SNAP_ZERO_LATENTS=$DSV41_SNAP_ZERO_LATENTS"
+  [ -n "${DSV41_CACHE_INITIAL_CAPACITY:-}" ] && EXO_ENV="$EXO_ENV DSV41_CACHE_INITIAL_CAPACITY=$DSV41_CACHE_INITIAL_CAPACITY"
   [ -n "${DSV41_INDEXER_TILE_MB:-}" ] && EXO_ENV="$EXO_ENV DSV41_INDEXER_TILE_MB=$DSV41_INDEXER_TILE_MB"
   [ -n "${DSV41_INDEXER_TILE:-}" ] && EXO_ENV="$EXO_ENV DSV41_INDEXER_TILE=$DSV41_INDEXER_TILE"
   [ -n "${DSV41_INDEXER_TILE_MIN_NB:-}" ] && EXO_ENV="$EXO_ENV DSV41_INDEXER_TILE_MIN_NB=$DSV41_INDEXER_TILE_MIN_NB"
