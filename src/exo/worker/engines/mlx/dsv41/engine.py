@@ -2284,6 +2284,7 @@ class Dsv41Engine(Engine):
         _gap_n = int(os.environ.get("EXO_DSV41_GAP_PROFILE", "0") or 0)
         _gap = [0, 0.0, 0.0, 0.0]            # rounds, loop-top ms, pre-yield ms, consumer ms
         _t_resume = time.perf_counter()
+        _t_yield = _t_resume
         pld_shadow = None
         if os.environ.get("EXO_DSV41_PLD_SHADOW"):
             try:
