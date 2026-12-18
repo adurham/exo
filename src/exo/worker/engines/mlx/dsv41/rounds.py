@@ -362,10 +362,16 @@ def _dot_maybe(tag: str, engine: Any, *arrays: mx.array) -> None:
         logger.warning("[DOT] export failed", exc_info=True)
 
 
-def _spec_policy(gamma: int) -> Any:
-    """Adaptive gamma policy for the speculative round (see ``spec.GammaPolicy``).
+#: Product contract (the owner's call): MTP / DSpark speculation drafts 2 or 3 tokens per round. Measured at 491K (EXO_DSV41_GAMMA_AB=3,4:16): gamma 4 costs +24 ms per round for
+#: no net gain (23.3 vs 29.8 tok/s), gamma 1 throws the head away. The default adaptive policy therefore chooses INSIDE this set and starts inside it, whatever
+#: EXO_SPECULATIVE_GAMMA says (a one-line stderr note when it had to clamp); the explicit profiling knobs below stay unclamped.
+_GAMMA_CHOICES = (2, 3)
 
-    EXO_DSV41_GAMMA_FIXED=N pins the draft length; EXO_DSV41_GAMMA_AB="3,4:16" rotates it (profiling)."""
+
+def _spec_policy(gamma: int) -> Any:
+    """Adaptive gamma policy for the speculative round (see ``spec.GammaPolicy``), confined to ``_GAMMA_CHOICES`` (2 or 3 drafted tokens).
+
+    EXO_DSV41_GAMMA_FIXED=N pins the draft length; EXO_DSV41_GAMMA_AB="3,4:16" rotates it (profiling; neither is clamped)."""
     from mlx_lm.models.deepseek_v41.spec import GammaPolicy
 
     ab = os.environ.get("EXO_DSV41_GAMMA_AB", "").strip()
@@ -376,7 +382,12 @@ def _spec_policy(gamma: int) -> Any:
     if fixed:
         g = int(fixed)
         return GammaPolicy(gammas=(g,), start=g)
-    return GammaPolicy(start=gamma)
+    start = min(max(int(gamma), _GAMMA_CHOICES[0]), _GAMMA_CHOICES[-1])
+    if start != int(gamma):
+        import sys as _sys
+        print("[DSV41] speculative gamma=%d is outside the supported draft lengths %s; using %d (EXO_DSV41_GAMMA_FIXED / EXO_DSV41_GAMMA_AB bypass this for profiling)"
+              % (int(gamma), _GAMMA_CHOICES, start), file=_sys.stderr, flush=True)
+    return GammaPolicy(gammas=_GAMMA_CHOICES, start=start)
 
 
 def _row_penalties(
