@@ -330,10 +330,36 @@ def _rows_logprobs(lp: dict[str, mx.array], n: int, lp_out: list[Any]) -> None:
         lp_out.append((float(s_), i_, l_))
 
 
+class _GammaAB:
+    """Profiling policy (EXO_DSV41_GAMMA_AB="3,4:16"): rotate the draft length through the listed values in blocks of N rounds inside ONE run, so the verify
+    time and the tokens per round of each width are measured on the same session, depth and prompt (ABAB, no relaunch). No adaptation."""
+
+    def __init__(self, gammas: tuple[int, ...], block: int) -> None:
+        self.gammas, self.block, self.n, self.g = gammas, max(1, block), 0, gammas[0]
+
+    def next(self) -> int:
+        self.g = self.gammas[(self.n // self.block) % len(self.gammas)]
+        self.n += 1
+        return self.g
+
+    def update(self, gamma: int, n_acc: int) -> None:
+        return None
+
+
 def _spec_policy(gamma: int) -> Any:
-    """Adaptive gamma policy for the speculative round (see ``spec.GammaPolicy``)."""
+    """Adaptive gamma policy for the speculative round (see ``spec.GammaPolicy``).
+
+    EXO_DSV41_GAMMA_FIXED=N pins the draft length; EXO_DSV41_GAMMA_AB="3,4:16" rotates it (profiling)."""
     from mlx_lm.models.deepseek_v41.spec import GammaPolicy
 
+    ab = os.environ.get("EXO_DSV41_GAMMA_AB", "").strip()
+    if ab:
+        vals, _, blk = ab.partition(":")
+        return _GammaAB(tuple(int(v) for v in vals.split(",") if v.strip()), int(blk or 16))
+    fixed = os.environ.get("EXO_DSV41_GAMMA_FIXED", "").strip()
+    if fixed:
+        g = int(fixed)
+        return GammaPolicy(gammas=(g,), start=g)
     return GammaPolicy(start=gamma)
 
 
@@ -834,7 +860,7 @@ def _one_round(
                 f"active={mx.get_active_memory() / 1e9:.2f} "
                 f"cache={mx.get_cache_memory() / 1e9:.2f} "
                 f"peak={mx.get_peak_memory() / 1e9:.2f} "
-                f"committed={len(committed)} accepted={accepted}"
+                f"committed={len(committed)} accepted={accepted} g={gamma}"
             )
         except Exception:
             pass
