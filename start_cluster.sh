@@ -91,6 +91,7 @@ EXO_UV_FROZEN_FLAG=""
 : "${DSV41_SNAP_ZERO_LATENTS:=1}"
 : "${DSV41_INDEXER_CAND_GATHER:=1}"
 : "${DSV41_INDEXER_FUSED_SCORE:=1}"
+: "${DSV41_INDEXER_QSPLIT_DECODE:=1}"   # each TP rank indexes ceil(n/2) of the verify rows + one small all_sum per index layer: bit-identical, round p50 -2.7 ms @491K
 # EXL3_MOE_DEDUP: gate+up MoE decode shares one trellis decode across the verify rows that chose the same expert. LOSSLESS (bit-identical outputs: 3 GPU tests + the
 # 491K code / prose / agent probes hash-identical in the engine); round p50 111.0 -> 107.0 ms at 491K. =0 restores the stock kernels.
 : "${EXL3_MOE_DEDUP:=1}"
@@ -2864,6 +2865,8 @@ for NODE in "${NODES[@]}"; do
   [ -n "${EXO_DSV41_GAP_PROFILE:-}" ] && EXO_ENV="$EXO_ENV EXO_DSV41_GAP_PROFILE=$EXO_DSV41_GAP_PROFILE"
   # EXO_DSV41_DOT_AT=N (diagnostic): on the Nth decode round write the lazy draft / verify graphs to /tmp/dsv41_{draft,verify}_rank<R>.dot (kernel-launch census).
   [ -n "${EXO_DSV41_DOT_AT:-}" ] && EXO_ENV="$EXO_ENV EXO_DSV41_DOT_AT=$EXO_DSV41_DOT_AT"
+  [ -n "${EXO_DSV41_DOT_LAYER_AT:-}" ] && EXO_ENV="$EXO_ENV EXO_DSV41_DOT_LAYER_AT=$EXO_DSV41_DOT_LAYER_AT"
+  [ -n "${EXO_DSV41_DOT_LAYERS:-}" ] && EXO_ENV="$EXO_ENV EXO_DSV41_DOT_LAYERS=$EXO_DSV41_DOT_LAYERS"
   [ -n "${DSV41_VERIFY_CUT:-}" ] && EXO_ENV="$EXO_ENV DSV41_VERIFY_CUT=$DSV41_VERIFY_CUT"
   # EXL3_MOE_DEDUP=1 (LOSSLESS, default OFF): the gate+up MoE decode kernel decodes each expert trellis once for all verify rows that chose it (bit-identical outputs;
   # ~3 ms/round at 491K where 24 slots/layer hit ~16.7 distinct experts). _PARTS a|b|ab (default a; b is slower), _ROWS = max rows sharing one decode (default 4).
