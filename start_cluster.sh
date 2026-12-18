@@ -2979,6 +2979,9 @@ for NODE in "${NODES[@]}"; do
   [ -n "${DSV41_SPARSE_FUSED_DECODE:-}" ] && EXO_ENV="$EXO_ENV DSV41_SPARSE_FUSED_DECODE=$DSV41_SPARSE_FUSED_DECODE"
   [ -n "${DSV41_SPARSE_DECODE_COLSPLIT:-}" ] && EXO_ENV="$EXO_ENV DSV41_SPARSE_DECODE_COLSPLIT=$DSV41_SPARSE_DECODE_COLSPLIT"
   [ -n "${DSV41_POS_MEMO:-}" ] && EXO_ENV="$EXO_ENV DSV41_POS_MEMO=$DSV41_POS_MEMO"
+  # DSV41_PREFILL_KEEP_POOL_ROWS=N: a prefill feeding at most N rows does not clear the allocator pool (the first decode round after a short delta turn then reuses the previous turn's buffers
+  # instead of creating them afresh); pair with EXO_DSV41_IDLE_CLEAR_CACHE=0. Default 0 = clears as before.
+  [ -n "${DSV41_PREFILL_KEEP_POOL_ROWS:-}" ] && EXO_ENV="$EXO_ENV DSV41_PREFILL_KEEP_POOL_ROWS=$DSV41_PREFILL_KEEP_POOL_ROWS"
   # DSV41_NEXT18_CAPTURE*: the next18 real-tensor capture hook (R1 ship precondition
   # A2 / R2 hard gate). bench/next18_capture.py auto-installs its Indexer.__call__
   # wrapper only when DSV41_NEXT18_CAPTURE names an output path; the three vars are
