@@ -2281,6 +2281,10 @@ class Dsv41Engine(Engine):
         # Prompt-lookup SHADOW (EXO_DSV41_PLD_SHADOW=1, dsv41/pld.py): host-only; proposes copy drafts from (prompt + produced) each round and scores them against what the model went on to
         # produce, paired with the DSpark acceptance of the same round. No effect on tokens; off (None) unless the env is set. Keeps its own produced-token list (the ban trims ``history``).
         # EXO_DSV41_GAP_PROFILE=N (diagnostic): every N rounds log where the host time BETWEEN rounds goes (loop top before _one_round / after _one_round until the yield / inside the consumer).
+        # Cancellation agreement between the TP ranks is a collective (mx_any) + host sync: ~0.5 ms of GPU-idle time at the top of EVERY round. Run it every EXO_DSV41_CANCEL_EVERY rounds
+        # (default 4; 1 = every round). Both ranks count rounds from the same start of this turn's decode, so they check at the same rounds; a cancel is noticed at most N-1 rounds (~0.4 s) late.
+        _cancel_every = max(1, int(os.environ.get("EXO_DSV41_CANCEL_EVERY", "4") or 4))
+        _cancel_i = 0
         _gap_n = int(os.environ.get("EXO_DSV41_GAP_PROFILE", "0") or 0)
         _gap = [0, 0.0, 0.0, 0.0]            # rounds, loop-top ms, pre-yield ms, consumer ms
         _t_resume = time.perf_counter()
@@ -2300,7 +2304,9 @@ class Dsv41Engine(Engine):
         try:
             while n < max_tokens:
                 active = self._active
-                self._check_cancel(active.task.task_id if active is not None else None)
+                if _cancel_i % _cancel_every == 0:
+                    self._check_cancel(active.task.task_id if active is not None else None)
+                _cancel_i += 1
                 lps: list[Any] = []
                 if pld_shadow is not None:
                     pld_shadow.propose()
