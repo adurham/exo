@@ -432,6 +432,17 @@ def park_safe(conv: "Conversation") -> bool:
         return False
     if conv._inflight:
         return False
+    # The committed token history must cover exactly the rows the cache holds. A turn feeds
+    # its prefill / decode rows straight into the cache and the history is reconciled only when
+    # the turn ends (``sync_history``), so after an ABORTED turn that was not rolled back
+    # ``offset > len(tokens)``. That state serializes, but ``restore_conversation`` refuses it
+    # (offset != token_count); the dead generation then outranks the older RESTORABLE ones in
+    # the restore race, is quarantined ``.bad`` and the next request goes cold.
+    try:
+        if len(conv.cache.tokens) != int(conv.offset):
+            return False
+    except Exception:  # pragma: no cover - broken history
+        return False
     if getattr(conv, "draft_state", None) is not None:
         try:
             if conv.draft_ctx() != conv.offset:

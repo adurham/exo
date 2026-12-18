@@ -1075,3 +1075,29 @@ def test_audit_med2_two_ranks_keyed_restore_newest(tmp_path: Path) -> None:
                    lambda: fresh[1].get(ids.tolist(), "A")])
     assert [s.stats["restored"] for s in fresh] == [1, 1]
     assert [c.offset for c in convs] == [offs[-1], offs[-1]]
+
+
+
+def test_checkpoint_refuses_a_cache_that_is_ahead_of_its_history(tmp_path: Path) -> None:
+    """An ABORTED turn that was not rolled back leaves ``offset > len(tokens)`` (a turn feeds
+    its rows straight into the cache; the history is reconciled when the turn ends). That
+    state serializes but ``restore_conversation`` refuses it, so the generation would only
+    shadow the older restorable ones and be quarantined. ``park_safe`` / ``should_park`` must
+    refuse it and no generation may be written; the same conversation is parkable again
+    once cache and history agree."""
+    root = tmp_path / "park"
+    body = _body()
+    store = _store(root, body)
+    sess = _sessions(body, store)
+    conv, _gen = _turn(sess, IDS)
+    assert pk.park_safe(conv) and store.should_park(conv)          # control: a finished turn
+    assert len(conv.tokens) == conv.offset
+    mc = conv.cache.cache
+    mc.offset = int(mc.offset) + 8                                  # rows fed ahead of the history
+    assert len(conv.tokens) != conv.offset
+    assert not pk.park_safe(conv)
+    assert not store.should_park(conv)
+    assert store.write_generation(conv, 1) is None
+    assert _gens(root) == {}
+    mc.offset = int(mc.offset) - 8
+    assert pk.park_safe(conv) and store.should_park(conv)
