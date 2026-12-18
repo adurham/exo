@@ -651,6 +651,9 @@ def test_t9_donation_survives_checkpoint_commit_and_abort(tmp_path: Path) -> Non
     base = _ptrs(mc)
     _decode_step(mc, 64)
     assert _ptrs(mc) == base, "control: decode steps must donate"
+    # The turn-end history sync (``sync_history``): a checkpoint is only taken when the committed
+    # history covers exactly the rows the cache holds (``park_safe``).
+    conv.cache._ids = np.arange(int(mc.offset), dtype=np.int64)
 
     out = sess.maybe_checkpoint()
     assert out is not None and out.all_committed
@@ -658,6 +661,7 @@ def test_t9_donation_survives_checkpoint_commit_and_abort(tmp_path: Path) -> Non
     for pos in range(65, 75):
         _decode_step(mc, pos)
         assert _ptrs(mc) == p0, f"donation broken after commit at step {pos}"
+    conv.cache._ids = np.arange(int(mc.offset), dtype=np.int64)
 
     conv.ckpt_offset = 0
     n_units = {"n": 0}
