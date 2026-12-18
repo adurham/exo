@@ -2979,6 +2979,8 @@ for NODE in "${NODES[@]}"; do
   [ -n "${DSV41_SPARSE_FUSED_DECODE:-}" ] && EXO_ENV="$EXO_ENV DSV41_SPARSE_FUSED_DECODE=$DSV41_SPARSE_FUSED_DECODE"
   [ -n "${DSV41_SPARSE_DECODE_COLSPLIT:-}" ] && EXO_ENV="$EXO_ENV DSV41_SPARSE_DECODE_COLSPLIT=$DSV41_SPARSE_DECODE_COLSPLIT"
   [ -n "${DSV41_POS_MEMO:-}" ] && EXO_ENV="$EXO_ENV DSV41_POS_MEMO=$DSV41_POS_MEMO"
+  # DSV41_DONATION_PROBE=1 (diagnostic): force every comp_kv / index_k pool write to evaluate and log whether it donated the pool buffer or copied the whole pool ([DONATION] lines on the runner's stderr).
+  [ -n "${DSV41_DONATION_PROBE:-}" ] && EXO_ENV="$EXO_ENV DSV41_DONATION_PROBE=$DSV41_DONATION_PROBE"
   # DSV41_NEXT18_CAPTURE*: the next18 real-tensor capture hook (R1 ship precondition
   # A2 / R2 hard gate). bench/next18_capture.py auto-installs its Indexer.__call__
   # wrapper only when DSV41_NEXT18_CAPTURE names an output path; the three vars are
