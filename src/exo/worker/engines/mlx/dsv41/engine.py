@@ -2279,9 +2279,9 @@ class Dsv41Engine(Engine):
         ban_stats: BanTurnStats | None = BanTurnStats() if ban.enabled else None
         history: list[int] = [int(anchor)]
         # Prompt-lookup SHADOW (EXO_DSV41_PLD_SHADOW=1, dsv41/pld.py): host-only; proposes copy drafts from (prompt + produced) each round and scores them against what the model went on to
-        # produce, paired with the DSpark acceptance of the same round. No effect on tokens; off (None) unless the env is set, and never with the ban (it trims ``history``).
+        # produce, paired with the DSpark acceptance of the same round. No effect on tokens; off (None) unless the env is set. Keeps its own produced-token list (the ban trims ``history``).
         pld_shadow = None
-        if os.environ.get("EXO_DSV41_PLD_SHADOW") and not ban.enabled:
+        if os.environ.get("EXO_DSV41_PLD_SHADOW"):
             try:
                 from exo.worker.engines.mlx.dsv41.pld import PldShadow
 
@@ -2298,7 +2298,7 @@ class Dsv41Engine(Engine):
                 self._check_cancel(active.task.task_id if active is not None else None)
                 lps: list[Any] = []
                 if pld_shadow is not None:
-                    pld_shadow.propose(history)
+                    pld_shadow.propose()
                 committed, _round_ms, _accepted, _gamma = _one_round(
                     self,
                     model=self.loaded.model,
@@ -2381,7 +2381,7 @@ class Dsv41Engine(Engine):
                 # does not grow with the whole turn.
                 history.extend(batch)
                 if pld_shadow is not None:
-                    pld_shadow.observe(history, int(_accepted))
+                    pld_shadow.observe(batch, int(_accepted))
                 if ban.enabled:
                     keep = int(ban.window) + int(ban.n)
                     if keep > 0 and len(history) > 2 * keep:

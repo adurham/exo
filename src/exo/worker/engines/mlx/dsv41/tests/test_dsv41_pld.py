@@ -45,14 +45,19 @@ def test_extend_appends_and_grows():
 
 def test_shadow_pairs_proposals_with_the_true_continuation():
     base = [5, 6, 7, 1, 2, 3, 0, 0]
-    history = [5, 6, 7]                                    # the anchor is 7; the lookup of (5,6,7) proposes 1 2 3
-    sh = PldShadow(np.asarray(base), history, k=3)
-    sh.propose(history)
-    history += [1, 2]                                      # round committed 2 tokens: not resolvable yet (needs 3)
-    sh.observe(history, dspark_accepted=1)
+    sh = PldShadow(np.asarray(base), [5, 6, 7], k=3)       # the anchor is 7; the lookup of (5,6,7) proposes 1 2 3
+    sh.propose()
+    sh.observe([1, 2], dspark_accepted=1)                  # round 1 committed 2 tokens: not resolvable yet (needs 3)
     assert sh.rows == []
-    sh.propose(history)                                    # next round's own proposal: suffix (2) ... fine
-    history += [9, 9]                                      # truth after the anchor is 1 2 9 -> the first proposal 1 2 3 accepts 2
-    sh.observe(history, dspark_accepted=0)
+    sh.propose()
+    sh.observe([9, 9], dspark_accepted=0)                  # truth after the anchor is 1 2 9 -> the first proposal 1 2 3 accepts 2
     assert sh.rows[0][0] == 1 and sh.rows[0][1] == 1
-    assert sh.rows[0][2]["a"] == 2 and sh.rows[0][2]["b"] == 2
+    assert sh.rows[0][2]["a"] == 2 and sh.rows[0][2]["b"] == 2 and sh.rows[0][2]["d"] == -1
+
+
+def test_shadow_logs_one_line_per_resolved_round():
+    out = []
+    sh = PldShadow(np.asarray([1, 2, 3, 4, 5]), [1, 2], k=2, log=out.append)
+    sh.propose()
+    sh.observe([3, 4], dspark_accepted=2)
+    assert len(out) == 1 and out[0].startswith("[PLDSHADOW] r=1 dsp=2 ")
