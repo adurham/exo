@@ -111,12 +111,19 @@ def test_shadow_stats_false_accept_and_control_mismatch() -> None:
 # ---------------------------------------------------------------------------
 
 def _cache_bytes(cache: Any) -> dict[str, bytes]:
-    out: dict[str, bytes] = {"offset": str(int(cache.offset)).encode()}
+    """Everything a later forward can READ: the offset, the window ring and the LIVE carry rows ``[0, offset % ratio)``.
+
+    The carry rows above that are dead by construction (``spec.rollback`` canonicalises them to zero / -inf instead of restoring them: "the next compressor call
+    prepends only start_pos % ratio rows"), so a byte comparison of the whole buffer would flag a documented, unobservable difference.
+    """
+    off = int(cache.offset)
+    out: dict[str, bytes] = {"offset": str(off).encode()}
     for i, lc in enumerate(cache.layers):
         out[f"win{i}"] = np.asarray(lc.win_kv.astype(mx.float32)).tobytes()
         if lc.comp_state is not None:
-            out[f"kv{i}"] = np.asarray(lc.comp_state.kv_state).tobytes()
-            out[f"sc{i}"] = np.asarray(lc.comp_state.score_state).tobytes()
+            m = off % max(int(lc.ratio or 0), 1)
+            out[f"kv{i}"] = np.asarray(lc.comp_state.kv_state[:, :m]).tobytes()
+            out[f"sc{i}"] = np.asarray(lc.comp_state.score_state[:, :m]).tobytes()
     return out
 
 
