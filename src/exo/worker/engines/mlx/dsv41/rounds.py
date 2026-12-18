@@ -70,6 +70,14 @@ _ROUND_SEQ = 0
 _DECODE_ROUND_SEQ = 0
 
 
+def _gpu_time_ns() -> int:
+    """``mx.metal.gpu_time_ns()`` (cumulative GPU-busy ns; needs MLX_GPU_TIME=1); 0 when the counter is off or the build lacks it."""
+    try:
+        return int(mx.metal.gpu_time_ns())
+    except Exception:  # noqa: BLE001
+        return 0
+
+
 def _decode_clear_cache_every() -> int:
     """Rounds between decode-side ``mx.clear_cache()`` calls (0 = never)."""
     raw = os.environ.get("EXO_DSV41_DECODE_CLEAR_CACHE", "")
@@ -588,6 +596,7 @@ def _one_round(
     pre-ban round.
     """
     started = time.perf_counter()
+    _gpu0_ns = _gpu_time_ns() if os.environ.get("EXO_DSV41_ROUND_MEM") else 0
     # Per-round all_sum wait window (EXO_DSV41_ALLSUM_WAIT=1): opens here so
     # every collective this round takes is host-timed; emit_round closes it.
     # No-op unless the instrument is installed.
@@ -892,6 +901,8 @@ def _one_round(
                 f"cache={mx.get_cache_memory() / 1e9:.2f} "
                 f"peak={mx.get_peak_memory() / 1e9:.2f} "
                 f"committed={len(committed)} accepted={accepted} g={gamma}"
+                # GPU-busy time of this round (MLX_GPU_TIME=1): wall - gpu is host / allocator / OS wait, the number that tells a stalled round from a slow one.
+                + (f" gpu_ms={(_gpu_time_ns() - _gpu0_ns) / 1e6:.1f}" if os.environ.get("MLX_GPU_TIME") else "")
             )
         except Exception:
             pass
