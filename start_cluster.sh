@@ -2986,6 +2986,16 @@ for NODE in "${NODES[@]}"; do
   # EXO_DSV41_PRE_ROUND_CLEAR (default ON, =0 disables): timed mx.clear_cache() right before round 1 -- releases the post-prefill allocator cache with the GPU idle (7-8 ms) instead of
   # piecemeal inside the first decode round (613-1290 ms -> 160-390 ms at 491K). EXO_DSV41_CACHE_LIMIT_MB=<n>: mx.set_cache_limit at load (default off).
   [ -n "${EXO_DSV41_PRE_ROUND_CLEAR:-}" ] && EXO_ENV="$EXO_ENV EXO_DSV41_PRE_ROUND_CLEAR=$EXO_DSV41_PRE_ROUND_CLEAR"
+  # EXO_DSV41_RESIDENCY_PIN=1 (default OFF): pin the model weights in ONE Metal residency set and freeze it after warmup. Measured at 491K: the first decode round after a delta prefill drops from
+  # ~315 ms to ~40 ms over steady (the weights' GPU residency otherwise lapses across the prefill and is re-established layer by layer in round 1) at zero steady-state cost, output shas identical.
+  # It turns on three things, each still overridable: MLX_RESIDENCY_SETS=1, MLX_RESIDENCY_SET_MAX_PCT=100 (one set; 20 sets cost +3.5 ms per round in per-commit work) and
+  # EXO_DSV41_RESIDENCY_FREEZE=1 (memory_levers.py). See docs/iogpu-residency-set-abort.md for why sets are off by default: Apple's IOGPUMetalResidencySet aborts inside addAllocation near capacity
+  # under dense allocation; the freeze means nothing is added after load.
+  if [ "${EXO_DSV41_RESIDENCY_PIN:-0}" = "1" ]; then
+    : "${MLX_RESIDENCY_SETS:=1}"
+    : "${MLX_RESIDENCY_SET_MAX_PCT:=100}"
+    : "${EXO_DSV41_RESIDENCY_FREEZE:=1}"
+  fi
   # Metal residency sets are DISABLED in this MLX fork unless MLX_RESIDENCY_SETS=1 (Apple's IOGPUMetalResidencySet aborted inside add/removeAllocation in long decodes, 2026-06). Pass the knobs
   # through for A/B (diagnostic, default off): MLX_RESIDENCY_SET_MAX_PCT (per-set size, % of the recommended working set, default 5), MLX_RESIDENCY_DEBUG, MLX_METAL_RESIDENCY_REFRESH_INTERVAL_MS.
   [ -n "${EXO_DSV41_RESIDENCY_FREEZE:-}" ] && EXO_ENV="$EXO_ENV EXO_DSV41_RESIDENCY_FREEZE=$EXO_DSV41_RESIDENCY_FREEZE"    # with MLX_RESIDENCY_SETS=1: after warmup lower the wired limit to the active bytes (freezes the sets)

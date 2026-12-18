@@ -91,6 +91,7 @@ from exo.worker.engines.mlx.dsv41 import (
     collective_wait,
     kv_remat,
     kv_touch,
+    memory_levers,
     opsbuf,
     sync_cadence,
 )
@@ -925,19 +926,8 @@ class Dsv41Engine(Engine):
             f"peak={mx.get_peak_memory() / 1e9:.1f} GB"
         )
         mx.clear_cache()
-        # Residency freeze (EXO_DSV41_RESIDENCY_FREEZE=1, needs MLX_RESIDENCY_SETS=1; default off). With residency sets on, every weight buffer is in a standing set (kept resident across the
-        # prefill/decode boundary: the first decode round after a delta prefill drops from ~300 ms to ~40 ms over steady), but every later fresh allocation also pays an insert + commit
-        # (+5.5 ms per steady round) and exposes Apple's IOGPUMetalResidencySet abort (docs/iogpu-residency-set-abort.md: addAllocation near capacity during dense allocation). ResidencySets::insert
-        # skips any buffer that would push the wired total past `capacity_` (the wired limit), so lowering the limit to the current active bytes after load freezes the sets: the weights stay
-        # pinned, later buffers are tracked but never added (no commit, no abort exposure).
-        if os.environ.get("EXO_DSV41_RESIDENCY_FREEZE", "").strip().lower() in ("1", "true", "on", "yes"):
-            try:
-                _active = int(mx.get_active_memory())
-                _margin = int(float(os.environ.get("EXO_DSV41_RESIDENCY_FREEZE_MARGIN_MB", "0")) * (1 << 20))
-                _prev = int(mx.set_wired_limit(_active + _margin))
-                logger.info(f"[RESFREEZE] wired limit {_prev / 1e9:.2f} -> {(_active + _margin) / 1e9:.2f} GB (active {_active / 1e9:.2f} GB, margin {_margin >> 20} MiB)")
-            except Exception as _exc:  # pragma: no cover - diagnostic only
-                logger.warning(f"[RESFREEZE] failed: {_exc!r}")
+        # Residency freeze (EXO_DSV41_RESIDENCY_FREEZE=1 with MLX_RESIDENCY_SETS=1; default off): keep the weights pinned in their residency set and stop the set growing -- see memory_levers.py.
+        memory_levers.freeze_residency(mx, logger.info)
 
     def submit(self, task: GenerationTask) -> None:
         assert isinstance(task, TextGeneration)
@@ -2200,7 +2190,7 @@ class Dsv41Engine(Engine):
             _ts = time.perf_counter()
             mx.synchronize()
             logger.info(f"[PRESYNC] mx.synchronize() before round 1: {(time.perf_counter() - _ts) * 1e3:.1f} ms")
-        if os.environ.get("EXO_DSV41_PRE_ROUND_CLEAR", "1").strip().lower() not in ("", "0", "false", "off", "no"):
+        if memory_levers.pre_round_clear_enabled():
             _a0, _c0, _t0 = mx.get_active_memory(), mx.get_cache_memory(), time.perf_counter()
             mx.clear_cache()
             logger.info(

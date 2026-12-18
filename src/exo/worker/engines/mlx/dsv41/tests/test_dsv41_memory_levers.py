@@ -1,0 +1,85 @@
+"""EXO_DSV41_PRE_ROUND_CLEAR (default on) and EXO_DSV41_RESIDENCY_FREEZE (default off): env parsing and the freeze arithmetic."""
+
+from __future__ import annotations
+
+import pytest
+
+from exo.worker.engines.mlx.dsv41 import memory_levers as ml
+
+
+class _FakeMx:
+    def __init__(self, active: int, limit: int = 125_830_000_000, fail: bool = False) -> None:
+        self.active, self.limit, self.fail, self.calls = active, limit, fail, []
+
+    def get_active_memory(self) -> int:
+        return self.active
+
+    def set_wired_limit(self, n: int) -> int:
+        if self.fail:
+            raise ValueError("larger than the maximum working set size")
+        self.calls.append(n)
+        prev, self.limit = self.limit, n
+        return prev
+
+
+def test_pre_round_clear_is_on_by_default(monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.delenv("EXO_DSV41_PRE_ROUND_CLEAR", raising=False)
+    assert ml.pre_round_clear_enabled() is True
+
+
+@pytest.mark.parametrize("raw", ["0", "false", "off", "no", "", " ", "OFF", "False"])
+def test_pre_round_clear_can_be_disabled(monkeypatch: pytest.MonkeyPatch, raw: str) -> None:
+    monkeypatch.setenv("EXO_DSV41_PRE_ROUND_CLEAR", raw)
+    assert ml.pre_round_clear_enabled() is False
+
+
+@pytest.mark.parametrize("raw", ["1", "true", "on", "yes", "2"])
+def test_pre_round_clear_stays_on_for_anything_else(monkeypatch: pytest.MonkeyPatch, raw: str) -> None:
+    monkeypatch.setenv("EXO_DSV41_PRE_ROUND_CLEAR", raw)
+    assert ml.pre_round_clear_enabled() is True
+
+
+def test_freeze_is_off_by_default_and_touches_nothing(monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.delenv("EXO_DSV41_RESIDENCY_FREEZE", raising=False)
+    monkeypatch.setenv("MLX_RESIDENCY_SETS", "1")
+    fake = _FakeMx(110_000_000_000)
+    assert ml.freeze_residency(fake) is None
+    assert fake.calls == []
+
+
+def test_freeze_needs_residency_sets_to_be_enabled(monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setenv("EXO_DSV41_RESIDENCY_FREEZE", "1")
+    monkeypatch.delenv("MLX_RESIDENCY_SETS", raising=False)
+    msgs: list[str] = []
+    fake = _FakeMx(110_000_000_000)
+    assert ml.freeze_residency(fake, msgs.append) is None
+    assert fake.calls == []
+    assert msgs and "MLX_RESIDENCY_SETS" in msgs[0]
+
+
+def test_freeze_lowers_the_wired_limit_to_the_active_bytes(monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setenv("EXO_DSV41_RESIDENCY_FREEZE", "1")
+    monkeypatch.setenv("MLX_RESIDENCY_SETS", "1")
+    monkeypatch.delenv("EXO_DSV41_RESIDENCY_FREEZE_MARGIN_MB", raising=False)
+    fake = _FakeMx(109_840_000_000)
+    assert ml.freeze_residency(fake) == (125_830_000_000, 109_840_000_000)
+    assert fake.calls == [109_840_000_000]
+
+
+def test_freeze_margin_is_added_and_never_negative(monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setenv("EXO_DSV41_RESIDENCY_FREEZE", "1")
+    monkeypatch.setenv("MLX_RESIDENCY_SETS", "1")
+    monkeypatch.setenv("EXO_DSV41_RESIDENCY_FREEZE_MARGIN_MB", "64")
+    fake = _FakeMx(100 << 30)
+    assert ml.freeze_residency(fake) == (125_830_000_000, (100 << 30) + (64 << 20))
+    monkeypatch.setenv("EXO_DSV41_RESIDENCY_FREEZE_MARGIN_MB", "-500")        # a negative margin would shrink the budget below the pinned bytes and evict weights
+    fake2 = _FakeMx(100 << 30)
+    assert ml.freeze_residency(fake2) == (125_830_000_000, 100 << 30)
+
+
+def test_freeze_never_raises(monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setenv("EXO_DSV41_RESIDENCY_FREEZE", "1")
+    monkeypatch.setenv("MLX_RESIDENCY_SETS", "1")
+    msgs: list[str] = []
+    assert ml.freeze_residency(_FakeMx(1, fail=True), msgs.append) is None
+    assert msgs and "failed" in msgs[0]
