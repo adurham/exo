@@ -2280,6 +2280,10 @@ class Dsv41Engine(Engine):
         history: list[int] = [int(anchor)]
         # Prompt-lookup SHADOW (EXO_DSV41_PLD_SHADOW=1, dsv41/pld.py): host-only; proposes copy drafts from (prompt + produced) each round and scores them against what the model went on to
         # produce, paired with the DSpark acceptance of the same round. No effect on tokens; off (None) unless the env is set. Keeps its own produced-token list (the ban trims ``history``).
+        # EXO_DSV41_GAP_PROFILE=N (diagnostic): every N rounds log where the host time BETWEEN rounds goes (loop top before _one_round / after _one_round until the yield / inside the consumer).
+        _gap_n = int(os.environ.get("EXO_DSV41_GAP_PROFILE", "0") or 0)
+        _gap = [0, 0.0, 0.0, 0.0]            # rounds, loop-top ms, pre-yield ms, consumer ms
+        _t_resume = time.perf_counter()
         pld_shadow = None
         if os.environ.get("EXO_DSV41_PLD_SHADOW"):
             try:
@@ -2299,6 +2303,8 @@ class Dsv41Engine(Engine):
                 lps: list[Any] = []
                 if pld_shadow is not None:
                     pld_shadow.propose()
+                if _gap_n:
+                    _gap[1] += (time.perf_counter() - _t_resume) * 1e3
                 committed, _round_ms, _accepted, _gamma = _one_round(
                     self,
                     model=self.loaded.model,
@@ -2322,6 +2328,7 @@ class Dsv41Engine(Engine):
                     self._spec_rounds += 1
                     self._spec_accepted += int(_accepted)
                     self._spec_drafted += int(_gamma)
+                _t_round_end = time.perf_counter()
                 batch = [int(t) for t in committed]
                 if not batch:
                     # A round ALWAYS commits >= 1 token: the limiter admits the
@@ -2419,7 +2426,18 @@ class Dsv41Engine(Engine):
                 # assistant-turn seam undershoot rewinds to the previous turn start
                 # = unbounded refeed.
                 session.maybe_checkpoint()  # pyright: ignore[reportAny]
+                if _gap_n:
+                    _t_yield = time.perf_counter()
+                    _gap[2] += (_t_yield - _t_round_end) * 1e3
                 yield batch, lps
+                if _gap_n:
+                    _t_resume = time.perf_counter()
+                    _gap[3] += (_t_resume - _t_yield) * 1e3
+                    _gap[0] += 1
+                    if _gap[0] % _gap_n == 0:
+                        logger.info(
+                            f"[GAP] rounds={_gap[0]} per round: loop_top={_gap[1] / _gap[0]:.3f} ms  after_round_until_yield={_gap[2] / _gap[0]:.3f} ms  consumer={_gap[3] / _gap[0]:.3f} ms"
+                        )
                 if session.eos_id in batch:
                     return
         finally:
