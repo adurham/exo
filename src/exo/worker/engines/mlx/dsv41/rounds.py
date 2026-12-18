@@ -47,7 +47,7 @@ from exo.shared.types.memory import Memory
 from exo.shared.types.tasks import TaskId
 from exo.shared.types.text_generation import TextGenerationTaskParams
 from exo.shared.types.worker.runner_response import GenerationResponse
-from exo.worker.engines.mlx.dsv41 import collective_wait, opsbuf, sync_cadence
+from exo.worker.engines.mlx.dsv41 import collective_wait, opsbuf, sync_cadence, verify_route
 from exo.worker.engines.mlx.dsv41.errors import Dsv41UnsupportedFeature
 from exo.worker.engines.mlx.dsv41.no_repeat import (
     NEG_INF,
@@ -675,7 +675,15 @@ def _one_round(
     # (1 + gamma) rows of one vocab row, only while the knob is enabled.
     ban_policy = ban if (ban is not None and ban.enabled) else None
     sampling_on = sampling is not None and not sampling.greedy
-    with span("round.verify"):
+    # Verify-row routing control (dsv41/verify_route.py; every piece default OFF). SHADOW: score reduced-expert
+    # variants on THESE verify rows (full-reject rollback after each), then run the real full-routing verify below.
+    shadow_rec = None
+    if verify_route.shadow_enabled() and ban_policy is None and not sampling_on and not logprobs:
+        shadow_rec = verify_route.run_shadow(model, cache, verify_in, snapshot, position,
+                                             verify_route.shadow_policies())
+    else:
+        verify_route.begin_real()
+    with span("round.verify"), verify_route.real_scope():
         if ban_policy is not None or sampling_on:
             # Both the escape and sampling need the FULL vocab rows (argmax=False):
             # the mask/penalty has to land before the argmax or the distribution, and
@@ -762,6 +770,9 @@ def _one_round(
     # position, so the decoded count still advances by one.
     if not sampling_on:
         committed = draft[:accepted] + [target[min(accepted, len(target) - 1)]]
+    if shadow_rec is not None:
+        verify_route.observe_shadow(shadow_rec, draft, target, accepted, position)
+    verify_route.observe_route(position)
     if limiter is not None:
         # Reasoning-budget cut: admit only up to the threshold. A SHORTER batch
         # means the rollback target and the draft-window append below both follow

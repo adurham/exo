@@ -2843,6 +2843,15 @@ for NODE in "${NODES[@]}"; do
   [ -n "${DSV41_INDEXER_FUSED_SCORE:-}" ] && EXO_ENV="$EXO_ENV DSV41_INDEXER_FUSED_SCORE=$DSV41_INDEXER_FUSED_SCORE"
   [ -n "${DSV41_INDEXER_FUSED_MIN_NB:-}" ] && EXO_ENV="$EXO_ENV DSV41_INDEXER_FUSED_MIN_NB=$DSV41_INDEXER_FUSED_MIN_NB"
   [ -n "${DSV41_INDEXER_FUSED_KT:-}" ] && EXO_ENV="$EXO_ENV DSV41_INDEXER_FUSED_KT=$DSV41_INDEXER_FUSED_KT"
+  # Verify-row routing control (dsv41/verify_route.py, ALL default OFF; both TP ranks must see identical values):
+  #   DSV41_ROUTE_LOG=1            record per-layer expert ids / weights of the decode+verify MoE calls (mlx-lm moe.py)
+  #   EXO_DSV41_ROUTE_STATS=N      log the routing statistics (distinct experts per layer, weight mass of the lowest ranks) every N verify rounds
+  #   EXO_DSV41_VERIFY_SHADOW=a+b  diagnostic ('+' separates variants, shell-safe; e.g. k=4+k=4,norenorm+rows=6/4/3/3): score reduced-expert variants on the real verify rows each round (full-reject rollback after each; ~1+n extra forwards per round)
+  #   DSV41_VERIFY_CUT=<spec>      the REAL cut (e.g. k=4): the speculative verify forward evaluates fewer experts per row. QUALITY-GATED, lossy.
+  [ -n "${DSV41_ROUTE_LOG:-}" ] && EXO_ENV="$EXO_ENV DSV41_ROUTE_LOG=$DSV41_ROUTE_LOG"
+  [ -n "${EXO_DSV41_ROUTE_STATS:-}" ] && EXO_ENV="$EXO_ENV EXO_DSV41_ROUTE_STATS=$EXO_DSV41_ROUTE_STATS"
+  [ -n "${EXO_DSV41_VERIFY_SHADOW:-}" ] && EXO_ENV="$EXO_ENV EXO_DSV41_VERIFY_SHADOW=$EXO_DSV41_VERIFY_SHADOW"
+  [ -n "${DSV41_VERIFY_CUT:-}" ] && EXO_ENV="$EXO_ENV DSV41_VERIFY_CUT=$DSV41_VERIFY_CUT"
   [ -n "${DSV41_CACHE_INITIAL_CAPACITY:-}" ] && EXO_ENV="$EXO_ENV DSV41_CACHE_INITIAL_CAPACITY=$DSV41_CACHE_INITIAL_CAPACITY"
   [ -n "${DSV41_INDEXER_TILE_MB:-}" ] && EXO_ENV="$EXO_ENV DSV41_INDEXER_TILE_MB=$DSV41_INDEXER_TILE_MB"
   [ -n "${DSV41_INDEXER_TILE:-}" ] && EXO_ENV="$EXO_ENV DSV41_INDEXER_TILE=$DSV41_INDEXER_TILE"

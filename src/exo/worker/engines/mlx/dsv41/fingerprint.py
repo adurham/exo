@@ -119,6 +119,7 @@ KV_ALLOWLIST: frozenset[str] = frozenset(
         "exo.worker.engines.mlx.dsv41.session",  # owns Conversation + the cache wrapper park serializes
         "exo.worker.engines.mlx.dsv41.park",  # the park/restore codec itself (file layout, zero-fill)
         "exo.worker.engines.mlx.dsv41.rounds",  # request gating + the decode step that grows KV
+        "exo.worker.engines.mlx.dsv41.verify_route",  # verify-row routing control: which experts the verify forward evaluates (default OFF; DSV41_VERIFY_CUT)
         "exo.worker.engines.mlx.dsv41.load",  # TP geometry + build wiring (rank/world, layer subset)
         "exo.worker.engines.mlx.dsv41.builder",  # installs the prefill patch + engine wiring
         "exo.worker.engines.mlx.dsv41.engram",  # engram token map -> engram_ids history (KV-affecting)
