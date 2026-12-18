@@ -346,6 +346,22 @@ class _GammaAB:
         return None
 
 
+_DOT_AT = int(os.environ.get("EXO_DSV41_DOT_AT", "0") or 0)
+_DOT_SEQ = [0]
+
+
+def _dot_maybe(tag: str, engine: Any, *arrays: mx.array) -> None:
+    """EXO_DSV41_DOT_AT=N (diagnostic, default off): on the Nth decode round write the LAZY graph of the draft / the verify to /tmp/dsv41_<tag>_rank<R>.dot before it is
+    evaluated -- a kernel-launch census (primitive types and counts) of one round."""
+    if not _DOT_AT or _DOT_SEQ[0] != _DOT_AT:
+        return
+    try:
+        mx.export_to_dot("/tmp/dsv41_%s_rank%s.dot" % (tag, getattr(engine, "device_rank", "x")), *arrays)
+        logger.info("[DOT] wrote /tmp/dsv41_%s_rank%s.dot" % (tag, getattr(engine, "device_rank", "x")))
+    except Exception:
+        logger.warning("[DOT] export failed", exc_info=True)
+
+
 def _spec_policy(gamma: int) -> Any:
     """Adaptive gamma policy for the speculative round (see ``spec.GammaPolicy``).
 
@@ -684,6 +700,9 @@ def _one_round(
     if isinstance(drafted, tuple):
         drafted = drafted[0]
     drafted = drafted.astype(mx.int32)
+    if _DOT_AT:
+        _DOT_SEQ[0] += 1
+        _dot_maybe("draft", engine, drafted)
     verify_in = mx.concatenate(
         [anchor.reshape(1, 1), drafted.reshape(1, gamma)], axis=1
     )
@@ -722,6 +741,7 @@ def _one_round(
         else:
             logits, taps = model(verify_in, cache, return_taps=True, argmax=True)
             lp = None
+        _dot_maybe("verify", engine, logits)
         with span("round.eval"):
             mx.eval(logits)
     stashes = spec.stashes(cache)

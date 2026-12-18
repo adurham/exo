@@ -2862,6 +2862,8 @@ for NODE in "${NODES[@]}"; do
   [ -n "${EXO_DSV41_PLD_K:-}" ] && EXO_ENV="$EXO_ENV EXO_DSV41_PLD_K=$EXO_DSV41_PLD_K"
   # EXO_DSV41_GAP_PROFILE=N (diagnostic): log every N rounds the host time between rounds (loop top / after the round until the yield / inside the consumer).
   [ -n "${EXO_DSV41_GAP_PROFILE:-}" ] && EXO_ENV="$EXO_ENV EXO_DSV41_GAP_PROFILE=$EXO_DSV41_GAP_PROFILE"
+  # EXO_DSV41_DOT_AT=N (diagnostic): on the Nth decode round write the lazy draft / verify graphs to /tmp/dsv41_{draft,verify}_rank<R>.dot (kernel-launch census).
+  [ -n "${EXO_DSV41_DOT_AT:-}" ] && EXO_ENV="$EXO_ENV EXO_DSV41_DOT_AT=$EXO_DSV41_DOT_AT"
   [ -n "${DSV41_VERIFY_CUT:-}" ] && EXO_ENV="$EXO_ENV DSV41_VERIFY_CUT=$DSV41_VERIFY_CUT"
   # EXL3_MOE_DEDUP=1 (LOSSLESS, default OFF): the gate+up MoE decode kernel decodes each expert trellis once for all verify rows that chose it (bit-identical outputs;
   # ~3 ms/round at 491K where 24 slots/layer hit ~16.7 distinct experts). _PARTS a|b|ab (default a; b is slower), _ROWS = max rows sharing one decode (default 4).
@@ -2965,6 +2967,9 @@ for NODE in "${NODES[@]}"; do
   # would make both A/B arms run the default. Audited: no stale value in
   # repo/shell.
   [ -n "${DSV41_INDEXER_QSPLIT:-}" ] && EXO_ENV="$EXO_ENV DSV41_INDEXER_QSPLIT=$DSV41_INDEXER_QSPLIT"
+  # DSV41_INDEXER_QSPLIT_DECODE=1: the same query-row split for decode / verify forwards (2..16 rows): each TP rank projects, scores and top-ks ceil(n/2) of the verify rows and one
+  # small int32 all_sum per index layer rebuilds the full selection (both ranks used to run the identical indexer for every row). Bit-identical rows (tests/test_dsv41_indexer_decode_split.py).
+  [ -n "${DSV41_INDEXER_QSPLIT_DECODE:-}" ] && EXO_ENV="$EXO_ENV DSV41_INDEXER_QSPLIT_DECODE=$DSV41_INDEXER_QSPLIT_DECODE"
   # DSV41_NEXT18_CAPTURE*: the next18 real-tensor capture hook (R1 ship precondition
   # A2 / R2 hard gate). bench/next18_capture.py auto-installs its Indexer.__call__
   # wrapper only when DSV41_NEXT18_CAPTURE names an output path; the three vars are
