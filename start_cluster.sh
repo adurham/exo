@@ -2829,6 +2829,12 @@ for NODE in "${NODES[@]}"; do
   # instead of the whole pool and masking afterwards (~60% of the indexer's depth-proportional cost at 500K). _MIN_NB (default 65536) = the smallest pool that gathers.
   [ -n "${DSV41_INDEXER_CAND_GATHER:-}" ] && EXO_ENV="$EXO_ENV DSV41_INDEXER_CAND_GATHER=$DSV41_INDEXER_CAND_GATHER"
   [ -n "${DSV41_INDEXER_CAND_GATHER_MIN_NB:-}" ] && EXO_ENV="$EXO_ENV DSV41_INDEXER_CAND_GATHER_MIN_NB=$DSV41_INDEXER_CAND_GATHER_MIN_NB"
+  # DSV41_INDEXER_FUSED_SCORE=1: ONE Metal kernel for the decode/verify score pass (bf16 keys read once, simdgroup MMA, fp32 accumulate) instead of key-cast + einsum + relu*w + head
+  # sum with an fp32 [rows*heads, pool] intermediate (~1.7 GB of traffic per 500K-entry layer); also bypasses the tiled route and its host fences. _MIN_NB (default 32768) = smallest pool,
+  # _KT (default 4) = key tiles per simdgroup.
+  [ -n "${DSV41_INDEXER_FUSED_SCORE:-}" ] && EXO_ENV="$EXO_ENV DSV41_INDEXER_FUSED_SCORE=$DSV41_INDEXER_FUSED_SCORE"
+  [ -n "${DSV41_INDEXER_FUSED_MIN_NB:-}" ] && EXO_ENV="$EXO_ENV DSV41_INDEXER_FUSED_MIN_NB=$DSV41_INDEXER_FUSED_MIN_NB"
+  [ -n "${DSV41_INDEXER_FUSED_KT:-}" ] && EXO_ENV="$EXO_ENV DSV41_INDEXER_FUSED_KT=$DSV41_INDEXER_FUSED_KT"
   [ -n "${DSV41_CACHE_INITIAL_CAPACITY:-}" ] && EXO_ENV="$EXO_ENV DSV41_CACHE_INITIAL_CAPACITY=$DSV41_CACHE_INITIAL_CAPACITY"
   [ -n "${DSV41_INDEXER_TILE_MB:-}" ] && EXO_ENV="$EXO_ENV DSV41_INDEXER_TILE_MB=$DSV41_INDEXER_TILE_MB"
   [ -n "${DSV41_INDEXER_TILE:-}" ] && EXO_ENV="$EXO_ENV DSV41_INDEXER_TILE=$DSV41_INDEXER_TILE"

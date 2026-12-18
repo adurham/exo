@@ -143,6 +143,7 @@ KV_ALLOWLIST: frozenset[str] = frozenset(
         "mlx_lm.models.deepseek_v41.compressor",  # compressed-KV latents + carry state
         "mlx_lm.models.deepseek_v41.indexer",  # index top-k keys
         "mlx_lm.models.deepseek_v41.indexer_hierarchical",  # hierarchical index path
+        "mlx_lm.models.deepseek_v41.indexer_fused",  # fused small-n index scoring kernel (selects the attended rows)
         "mlx_lm.models.deepseek_v41.hyper_connections",  # hyper-connection mixing in the block
         "mlx_lm.models.deepseek_v41.hc_fused",  # fused hyper-connection kernels
         "mlx_lm.models.deepseek_v41.mtp",  # MTP/DSpark draft head
