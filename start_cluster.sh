@@ -83,6 +83,14 @@ EXO_UV_FROZEN_FLAG=""
 # DSV41_DENSE / DSV41_DENSE_POLICY; DSV41_DENSE=exl3 (the non-dense build)
 # leaves the policy unset. The policy is read at mlx-lm import (exl3_build.py).
 : "${DSV41_DENSE:=affine6}"
+# 2026-12-17 deep-decode fixes, default ON (set =0 to restore the old behaviour). All three keep the selected positions / cache bytes identical (371K prose output bit-identical):
+#   DSV41_SNAP_ZERO_LATENTS   the speculative rollback no longer pins the comp_kv/index_k pools with a lazy snapshot (that forced a pool-sized COPY every round, ~ capacity; the 350K+ cliff:
+#                             371K round p50 896 -> 125 ms)
+#   DSV41_INDEXER_CAND_GATHER consumer index layers 24..36 score only layer 20's candidate blocks at decode (-16 ms/round @500K)
+#   DSV41_INDEXER_FUSED_SCORE one Metal kernel for the decode/verify score pass (-3.4 ms per 500K-entry layer; no [rows*heads, pool] fp32 transient)
+: "${DSV41_SNAP_ZERO_LATENTS:=1}"
+: "${DSV41_INDEXER_CAND_GATHER:=1}"
+: "${DSV41_INDEXER_FUSED_SCORE:=1}"
 if [ "${DSV41_DENSE}" != "exl3" ]; then
   : "${DSV41_DENSE_POLICY:=layers.*.ffn.shared_experts.*=q8g64}"
 fi
