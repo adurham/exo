@@ -2986,6 +2986,12 @@ for NODE in "${NODES[@]}"; do
   # EXO_DSV41_PRE_ROUND_CLEAR (default ON, =0 disables): timed mx.clear_cache() right before round 1 -- releases the post-prefill allocator cache with the GPU idle (7-8 ms) instead of
   # piecemeal inside the first decode round (613-1290 ms -> 160-390 ms at 491K). EXO_DSV41_CACHE_LIMIT_MB=<n>: mx.set_cache_limit at load (default off).
   [ -n "${EXO_DSV41_PRE_ROUND_CLEAR:-}" ] && EXO_ENV="$EXO_ENV EXO_DSV41_PRE_ROUND_CLEAR=$EXO_DSV41_PRE_ROUND_CLEAR"
+  # Metal residency sets are DISABLED in this MLX fork unless MLX_RESIDENCY_SETS=1 (Apple's IOGPUMetalResidencySet aborted inside add/removeAllocation in long decodes, 2026-06). Pass the knobs
+  # through for A/B (diagnostic, default off): MLX_RESIDENCY_SET_MAX_PCT (per-set size, % of the recommended working set, default 5), MLX_RESIDENCY_DEBUG, MLX_METAL_RESIDENCY_REFRESH_INTERVAL_MS.
+  [ -n "${MLX_RESIDENCY_SETS:-}" ] && EXO_ENV="$EXO_ENV MLX_RESIDENCY_SETS=$MLX_RESIDENCY_SETS"
+  [ -n "${MLX_RESIDENCY_SET_MAX_PCT:-}" ] && EXO_ENV="$EXO_ENV MLX_RESIDENCY_SET_MAX_PCT=$MLX_RESIDENCY_SET_MAX_PCT"
+  [ -n "${MLX_RESIDENCY_DEBUG:-}" ] && EXO_ENV="$EXO_ENV MLX_RESIDENCY_DEBUG=$MLX_RESIDENCY_DEBUG"
+  [ -n "${MLX_METAL_RESIDENCY_REFRESH_INTERVAL_MS:-}" ] && EXO_ENV="$EXO_ENV MLX_METAL_RESIDENCY_REFRESH_INTERVAL_MS=$MLX_METAL_RESIDENCY_REFRESH_INTERVAL_MS"
   # JACCL transport traces (diagnostic, default off): JACCL_TRACE_CALLS=1 [+ JACCL_TRACE_TIMING=1] writes /tmp/jaccl_trace_rank_<r>_color0_pid<pid>.log on each Studio (call_id, op, bytes,
   # in-transport us per collective); JACCL_POLL_INSTRUMENT=1 prints one stderr line per all_reduce poll loop slower than JACCL_POLL_INSTRUMENT_THRESHOLD_US (default 100000).
   [ -n "${JACCL_TRACE_CALLS:-}" ] && EXO_ENV="$EXO_ENV JACCL_TRACE_CALLS=$JACCL_TRACE_CALLS"
