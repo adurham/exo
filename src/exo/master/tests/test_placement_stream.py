@@ -9,13 +9,14 @@ import pytest
 from exo.master.placement import placement_storage
 from exo.shared.types.memory import Memory
 
-CARD = SimpleNamespace(engine="dsv41", storage_size=Memory.from_gb(196.5))
+CARD = SimpleNamespace(engine="dsv41", storage_size=Memory.from_gb(196.5), n_layers=40)
 
 
 @pytest.fixture(autouse=True)
 def _clean_env(monkeypatch):
     monkeypatch.delenv("EXO_DSV41_STREAM_SLOTS", raising=False)
     monkeypatch.delenv("EXO_DSV41_STREAM_FIXED_GB", raising=False)
+    monkeypatch.delenv("EXO_DSV41_LAYERS", raising=False)
 
 
 def test_a_resident_lane_needs_the_whole_checkpoint():
@@ -56,4 +57,48 @@ def test_unusable_values_mean_streaming_is_off(monkeypatch, raw):
 def test_other_engines_are_untouched(monkeypatch):
     monkeypatch.setenv("EXO_DSV41_STREAM_SLOTS", "188")
     other = SimpleNamespace(engine=None, storage_size=Memory.from_gb(60))
+    assert placement_storage(other).in_bytes == other.storage_size.in_bytes
+
+
+def test_a_layer_subset_needs_its_share_of_the_weights_plus_a_fixed_part(monkeypatch):
+    monkeypatch.setenv("EXO_DSV41_LAYERS", ",".join(str(i) for i in range(16)))
+    assert placement_storage(CARD).in_gb == pytest.approx(
+        196.5 * 16 / 40 + 12.0, abs=0.01
+    )
+    monkeypatch.setenv("EXO_DSV41_LAYERS", "0,1,2,3")
+    assert placement_storage(CARD).in_gb == pytest.approx(
+        196.5 * 4 / 40 + 12.0, abs=0.01
+    )
+
+
+def test_duplicates_in_the_subset_count_once(monkeypatch):
+    monkeypatch.setenv("EXO_DSV41_LAYERS", "3,1,3")
+    assert placement_storage(CARD).in_gb == pytest.approx(
+        196.5 * 2 / 40 + 12.0, abs=0.01
+    )
+
+
+def test_the_whole_stack_or_more_is_the_checkpoint(monkeypatch):
+    monkeypatch.setenv("EXO_DSV41_LAYERS", ",".join(str(i) for i in range(40)))
+    assert placement_storage(CARD).in_bytes == CARD.storage_size.in_bytes
+
+
+@pytest.mark.parametrize("raw", ["", "abc", "1,,x"])
+def test_unusable_layer_lists_mean_the_whole_stack(monkeypatch, raw):
+    monkeypatch.setenv("EXO_DSV41_LAYERS", raw)
+    assert placement_storage(CARD).in_bytes == CARD.storage_size.in_bytes
+
+
+def test_a_subset_of_a_streaming_lane_shrinks_both(monkeypatch):
+    monkeypatch.setenv("EXO_DSV41_STREAM_SLOTS", "100")
+    monkeypatch.setenv("EXO_DSV41_LAYERS", ",".join(str(i) for i in range(20)))
+    streaming = 2 * (22.0 + 100 * 0.2485)
+    assert placement_storage(CARD).in_gb == pytest.approx(
+        streaming * 20 / 40 + 12.0, abs=0.01
+    )
+
+
+def test_a_subset_ignores_other_engines(monkeypatch):
+    monkeypatch.setenv("EXO_DSV41_LAYERS", "0,1")
+    other = SimpleNamespace(engine=None, storage_size=Memory.from_gb(60), n_layers=40)
     assert placement_storage(other).in_bytes == other.storage_size.in_bytes

@@ -135,20 +135,41 @@ _DSV41_STREAM_FIXED_GB = 22.0
 _DSV41_STREAM_GB_PER_SLOT = 0.2485
 
 
+#: A DSv4.1 lane built from a LAYER SUBSET (``EXO_DSV41_LAYERS``, the engine's harness path: structurally incomplete, wiring/latency experiments only) holds only that share of
+#: the weights, plus embeddings, head and working set (~6 GiB per rank).
+_DSV41_SUBSET_FIXED_GB = 12.0
+
+
+def _dsv41_subset_layers() -> int:
+    """How many layers ``EXO_DSV41_LAYERS`` asks for (0 = unset or unusable, i.e. the whole stack)."""
+    raw = os.environ.get("EXO_DSV41_LAYERS", "").strip()
+    try:
+        return len({int(x) for x in raw.split(",") if x.strip()}) if raw else 0
+    except ValueError:
+        return 0
+
+
 def placement_storage(model_card: ModelCard) -> Memory:
-    """What placement must find free for ``model_card``: its ``storage_size`` (the whole checkpoint) except for a streaming DSv4.1 lane."""
-    raw = os.environ.get("EXO_DSV41_STREAM_SLOTS", "").strip()
-    if (
-        getattr(model_card, "engine", None) != "dsv41"
-        or not raw.isdigit()
-        or int(raw) <= 0
-    ):
+    """What placement must find free for ``model_card``: its ``storage_size`` (the whole checkpoint) except for a streaming DSv4.1 lane (pool + fixed part) or a layer-subset one."""
+    if getattr(model_card, "engine", None) != "dsv41":
         return model_card.storage_size
-    fixed = float(os.environ.get("EXO_DSV41_STREAM_FIXED_GB", _DSV41_STREAM_FIXED_GB))
-    per_rank = fixed + int(raw) * _DSV41_STREAM_GB_PER_SLOT
-    return Memory.from_gb(
-        min(model_card.storage_size.in_gb, 2 * per_rank)
-    )  # two tensor-parallel ranks
+    need = model_card.storage_size
+    raw = os.environ.get("EXO_DSV41_STREAM_SLOTS", "").strip()
+    if raw.isdigit() and int(raw) > 0:
+        fixed = float(
+            os.environ.get("EXO_DSV41_STREAM_FIXED_GB", _DSV41_STREAM_FIXED_GB)
+        )
+        per_rank = fixed + int(raw) * _DSV41_STREAM_GB_PER_SLOT
+        need = Memory.from_gb(
+            min(need.in_gb, 2 * per_rank)
+        )  # two tensor-parallel ranks
+    subset = _dsv41_subset_layers()
+    n_layers = int(getattr(model_card, "n_layers", 0) or 0)
+    if subset and n_layers and subset < n_layers:
+        need = Memory.from_gb(
+            min(need.in_gb, need.in_gb * subset / n_layers + _DSV41_SUBSET_FIXED_GB)
+        )
+    return need
 
 
 def _not_enough_memory(
