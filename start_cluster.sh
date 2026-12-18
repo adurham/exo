@@ -2867,6 +2867,7 @@ for NODE in "${NODES[@]}"; do
   [ -n "${EXO_DSV41_DOT_AT:-}" ] && EXO_ENV="$EXO_ENV EXO_DSV41_DOT_AT=$EXO_DSV41_DOT_AT"
   [ -n "${EXO_DSV41_DOT_LAYER_AT:-}" ] && EXO_ENV="$EXO_ENV EXO_DSV41_DOT_LAYER_AT=$EXO_DSV41_DOT_LAYER_AT"
   [ -n "${EXO_DSV41_DOT_LAYERS:-}" ] && EXO_ENV="$EXO_ENV EXO_DSV41_DOT_LAYERS=$EXO_DSV41_DOT_LAYERS"
+  [ -n "${DSV41_DUMMY_LAUNCH:-}" ] && EXO_ENV="$EXO_ENV DSV41_DUMMY_LAUNCH=$DSV41_DUMMY_LAUNCH"   # PROFILING ONLY: K dependent no-op adds per layer (marginal cost of one small launch)
   [ -n "${DSV41_VERIFY_CUT:-}" ] && EXO_ENV="$EXO_ENV DSV41_VERIFY_CUT=$DSV41_VERIFY_CUT"
   # EXL3_MOE_DEDUP=1 (LOSSLESS, default OFF): the gate+up MoE decode kernel decodes each expert trellis once for all verify rows that chose it (bit-identical outputs;
   # ~3 ms/round at 491K where 24 slots/layer hit ~16.7 distinct experts). _PARTS a|b|ab (default a; b is slower), _ROWS = max rows sharing one decode (default 4).
