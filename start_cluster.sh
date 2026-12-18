@@ -91,6 +91,9 @@ EXO_UV_FROZEN_FLAG=""
 : "${DSV41_SNAP_ZERO_LATENTS:=1}"
 : "${DSV41_INDEXER_CAND_GATHER:=1}"
 : "${DSV41_INDEXER_FUSED_SCORE:=1}"
+# EXL3_MOE_DEDUP: gate+up MoE decode shares one trellis decode across the verify rows that chose the same expert. LOSSLESS (bit-identical outputs: 3 GPU tests + the
+# 491K code / prose / agent probes hash-identical in the engine); round p50 111.0 -> 107.0 ms at 491K. =0 restores the stock kernels.
+: "${EXL3_MOE_DEDUP:=1}"
 if [ "${DSV41_DENSE}" != "exl3" ]; then
   : "${DSV41_DENSE_POLICY:=layers.*.ffn.shared_experts.*=q8g64}"
 fi
