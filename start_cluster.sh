@@ -2818,6 +2818,12 @@ for NODE in "${NODES[@]}"; do
   # engine; =0 restores the old min(512,cap) rule byte-for-byte (67/67),
   # so a rollback is an env flip at relaunch.
   [ -n "${DSV41_INDEXER_SMALLN_WIDE_TILE:-}" ] && EXO_ENV="$EXO_ENV DSV41_INDEXER_SMALLN_WIDE_TILE=$DSV41_INDEXER_SMALLN_WIDE_TILE"
+  # DSV41_INDEXER_TILE_MB (default 128) / _TILE / _TILE_MIN_NB: the untiled-vs-tiled ROUTE of the decode/verify indexer. A verify round (4 rows) is untiled while its fp32
+  # [rows, 32 heads, pool] transient fits the budget, i.e. pool <= ~254K entries (L <= 254K tokens on the ratio-1 layers 20/24/28/32/36); above it the call is tiled with a
+  # blocking host mx.eval per tile. NOTE the hierarchical (prefill) exact-pass budget DEFAULTS to this variable: pin DSV41_INDEXER_HIER_EXACT_MB=128 when raising it.
+  [ -n "${DSV41_INDEXER_TILE_MB:-}" ] && EXO_ENV="$EXO_ENV DSV41_INDEXER_TILE_MB=$DSV41_INDEXER_TILE_MB"
+  [ -n "${DSV41_INDEXER_TILE:-}" ] && EXO_ENV="$EXO_ENV DSV41_INDEXER_TILE=$DSV41_INDEXER_TILE"
+  [ -n "${DSV41_INDEXER_TILE_MIN_NB:-}" ] && EXO_ENV="$EXO_ENV DSV41_INDEXER_TILE_MIN_NB=$DSV41_INDEXER_TILE_MIN_NB"
   # EXO_LOOP_DETECT*: the degeneration loop-guard ported into the dsv41 engine
   # (batch_generate.py detectors imported verbatim; knobs read at import).
   # Context: a turn that falls into an exact token-cycle repeats forever under
