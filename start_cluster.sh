@@ -2974,6 +2974,11 @@ for NODE in "${NODES[@]}"; do
   # DSV41_INDEXER_QSPLIT_DECODE=1: the same query-row split for decode / verify forwards (2..16 rows): each TP rank projects, scores and top-ks ceil(n/2) of the verify rows and one
   # small int32 all_sum per index layer rebuilds the full selection (both ranks used to run the identical indexer for every row). Bit-identical rows (tests/test_dsv41_indexer_decode_split.py).
   [ -n "${DSV41_INDEXER_QSPLIT_DECODE:-}" ] && EXO_ENV="$EXO_ENV DSV41_INDEXER_QSPLIT_DECODE=$DSV41_INDEXER_QSPLIT_DECODE"
+  # DSV41_SPARSE_FUSED_DECODE=1: decode / verify sparse attention as two fused Metal kernels (logits; softmax+PV) instead of gather + where + 2 tiny GEMMs + ~8 softmax kernels
+  # (89 vs 145 us per layer chained on the Studio; 99.86 % of output elements bit-identical, rest 1 bf16 ulp). DSV41_SPARSE_DECODE_COLSPLIT / DSV41_POS_MEMO: bit-identical, default on.
+  [ -n "${DSV41_SPARSE_FUSED_DECODE:-}" ] && EXO_ENV="$EXO_ENV DSV41_SPARSE_FUSED_DECODE=$DSV41_SPARSE_FUSED_DECODE"
+  [ -n "${DSV41_SPARSE_DECODE_COLSPLIT:-}" ] && EXO_ENV="$EXO_ENV DSV41_SPARSE_DECODE_COLSPLIT=$DSV41_SPARSE_DECODE_COLSPLIT"
+  [ -n "${DSV41_POS_MEMO:-}" ] && EXO_ENV="$EXO_ENV DSV41_POS_MEMO=$DSV41_POS_MEMO"
   # DSV41_NEXT18_CAPTURE*: the next18 real-tensor capture hook (R1 ship precondition
   # A2 / R2 hard gate). bench/next18_capture.py auto-installs its Indexer.__call__
   # wrapper only when DSV41_NEXT18_CAPTURE names an output path; the three vars are
