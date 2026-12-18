@@ -2200,7 +2200,12 @@ class Dsv41Engine(Engine):
             # still carries the whole prefill (minutes), which reads as a giant
             # "decode" cost and buries the very shape being measured.
             try:
-                _span_hook.stats.snapshot_and_reset()
+                if os.environ.get("EXO_PROFILER_PREFILL_DUMP"):
+                    # Diagnostic: print what the accumulator holds (this turn's delta prefill, plus the tail of the previous turn's last partial decode window) instead of discarding it.
+                    logger.info("[PROFILER prefill] span breakdown accumulated since the previous reset (this turn's prefill)")
+                    _span_hook.dump(reset=True)
+                else:
+                    _span_hook.stats.snapshot_and_reset()
             except Exception:
                 pass
         rounds_done = 0
