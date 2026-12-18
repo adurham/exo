@@ -2986,6 +2986,7 @@ for NODE in "${NODES[@]}"; do
   # EXO_DSV41_PRE_ROUND_CLEAR (default ON, =0 disables): timed mx.clear_cache() right before round 1 -- releases the post-prefill allocator cache with the GPU idle (7-8 ms) instead of
   # piecemeal inside the first decode round (613-1290 ms -> 160-390 ms at 491K). EXO_DSV41_CACHE_LIMIT_MB=<n>: mx.set_cache_limit at load (default off).
   [ -n "${EXO_DSV41_PRE_ROUND_CLEAR:-}" ] && EXO_ENV="$EXO_ENV EXO_DSV41_PRE_ROUND_CLEAR=$EXO_DSV41_PRE_ROUND_CLEAR"
+  [ -n "${EXO_DSV41_PRE_ROUND_SYNC:-}" ] && EXO_ENV="$EXO_ENV EXO_DSV41_PRE_ROUND_SYNC=$EXO_DSV41_PRE_ROUND_SYNC"    # diagnostic: mx.synchronize() before round 1
   [ -n "${EXO_DSV41_CACHE_LIMIT_MB:-}" ] && EXO_ENV="$EXO_ENV EXO_DSV41_CACHE_LIMIT_MB=$EXO_DSV41_CACHE_LIMIT_MB"
   [ -n "${DSV41_SEG_MB:-}" ] && EXO_ENV="$EXO_ENV DSV41_SEG_MB=$DSV41_SEG_MB"      # DSV41_DONATION_PROBE=layers: report segments whose evaluation needed at least this many MB of transient
   # EXO_PROFILER_PREFILL_DUMP=1 (with EXO_PROFILER=spans): print the span breakdown of each turn's prefill at decode start instead of discarding it.

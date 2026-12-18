@@ -2180,6 +2180,13 @@ class Dsv41Engine(Engine):
         # cache and (active + cache) sits at the allocator's gc limit (0.95 x the recommended working set); round 1's first cache misses then release that cache one buffer at a
         # time WHILE command buffers are in flight (~5 GB of wired memory leaves inside the round), and the round takes 613-1290 ms instead of 92. Releasing the same cache
         # here, with the GPU idle, takes 7-8 ms and the first round drops to 160-390 ms. Numerics untouched (only unused cached buffers are freed).
+        # EXO_DSV41_PRE_ROUND_SYNC=1 (diagnostic, default off): mx.synchronize() first, so the prefill's last command buffers (and their completion handlers, which keep the
+        # arrays they read alive) are finished before round 1's first pool write -- tests whether the old pool buffers are still referenced by in-flight work (a second owner
+        # makes that write copy the whole pool).
+        if os.environ.get("EXO_DSV41_PRE_ROUND_SYNC", "").strip().lower() in ("1", "true", "on", "yes"):
+            _ts = time.perf_counter()
+            mx.synchronize()
+            logger.info(f"[PRESYNC] mx.synchronize() before round 1: {(time.perf_counter() - _ts) * 1e3:.1f} ms")
         if os.environ.get("EXO_DSV41_PRE_ROUND_CLEAR", "1").strip().lower() not in ("", "0", "false", "off", "no"):
             _a0, _c0, _t0 = mx.get_active_memory(), mx.get_cache_memory(), time.perf_counter()
             mx.clear_cache()
