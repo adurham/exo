@@ -2983,7 +2983,8 @@ for NODE in "${NODES[@]}"; do
   [ -n "${DSV41_DONATION_PROBE:-}" ] && EXO_ENV="$EXO_ENV DSV41_DONATION_PROBE=$DSV41_DONATION_PROBE"
   # DSV41_ROLLBACK_LATENTS=skip: the speculative rollback does not write the rejected rows back into the comp_kv / index_k pools (unobservable: rows above compress_len are rewritten before any read).
   [ -n "${DSV41_ROLLBACK_LATENTS:-}" ] && EXO_ENV="$EXO_ENV DSV41_ROLLBACK_LATENTS=$DSV41_ROLLBACK_LATENTS"
-  # EXO_DSV41_PRE_ROUND_CLEAR=1: timed mx.clear_cache() right before round 1 (diagnostic). EXO_DSV41_CACHE_LIMIT_MB=<n>: mx.set_cache_limit at load (default off).
+  # EXO_DSV41_PRE_ROUND_CLEAR (default ON, =0 disables): timed mx.clear_cache() right before round 1 -- releases the post-prefill allocator cache with the GPU idle (7-8 ms) instead of
+  # piecemeal inside the first decode round (613-1290 ms -> 160-390 ms at 491K). EXO_DSV41_CACHE_LIMIT_MB=<n>: mx.set_cache_limit at load (default off).
   [ -n "${EXO_DSV41_PRE_ROUND_CLEAR:-}" ] && EXO_ENV="$EXO_ENV EXO_DSV41_PRE_ROUND_CLEAR=$EXO_DSV41_PRE_ROUND_CLEAR"
   [ -n "${EXO_DSV41_CACHE_LIMIT_MB:-}" ] && EXO_ENV="$EXO_ENV EXO_DSV41_CACHE_LIMIT_MB=$EXO_DSV41_CACHE_LIMIT_MB"
   [ -n "${DSV41_SEG_MB:-}" ] && EXO_ENV="$EXO_ENV DSV41_SEG_MB=$DSV41_SEG_MB"      # DSV41_DONATION_PROBE=layers: report segments whose evaluation needed at least this many MB of transient

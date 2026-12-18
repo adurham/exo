@@ -2176,10 +2176,11 @@ class Dsv41Engine(Engine):
                 )
             except Exception as _exc:  # pragma: no cover - diagnostic only
                 logger.warning(f"[REWIRE] failed: {_exc!r}")
-        # Allocator-cache release BEFORE round 1 (EXO_DSV41_PRE_ROUND_CLEAR=1, diagnostic, default off): the stalled first round after a delta prefill coincides with MLX's
-        # (active + cache) sitting at its gc limit (0.95 x the recommended working set) and ~5 GB of wired memory being released inside the round. Do that release here, timed,
-        # so its cost shows up on its own line instead of inside round 1.
-        if os.environ.get("EXO_DSV41_PRE_ROUND_CLEAR"):
+        # Allocator-cache release BEFORE round 1 (EXO_DSV41_PRE_ROUND_CLEAR, default ON; =0 disables). At depth a delta prefill leaves 3.7-5.4 GB of prefill-sized buffers in MLX's
+        # cache and (active + cache) sits at the allocator's gc limit (0.95 x the recommended working set); round 1's first cache misses then release that cache one buffer at a
+        # time WHILE command buffers are in flight (~5 GB of wired memory leaves inside the round), and the round takes 613-1290 ms instead of 92. Releasing the same cache
+        # here, with the GPU idle, takes 7-8 ms and the first round drops to 160-390 ms. Numerics untouched (only unused cached buffers are freed).
+        if os.environ.get("EXO_DSV41_PRE_ROUND_CLEAR", "1").strip().lower() not in ("", "0", "false", "off", "no"):
             _a0, _c0, _t0 = mx.get_active_memory(), mx.get_cache_memory(), time.perf_counter()
             mx.clear_cache()
             logger.info(
