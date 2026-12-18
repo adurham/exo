@@ -2266,6 +2266,10 @@ class Dsv41Engine(Engine):
                 )
             except Exception:
                 pass
+        if os.environ.get("DSV41_DONATION_PROBE") == "who":
+            from mlx_lm.models.deepseek_v41 import donation_probe as _dp  # diagnostic: who else holds a big array (a second owner makes the first pool write COPY the pool)
+
+            _dp.who("decode start (prefill done, before round 1)")
         policy = (
             _spec_policy(self.gamma)
             if (head is not None and self.adaptive_gamma)
