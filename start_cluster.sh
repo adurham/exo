@@ -3010,6 +3010,9 @@ for NODE in "${NODES[@]}"; do
   [ -n "${EXO_DSV41_SHUTDOWN_PARK:-}" ] && EXO_ENV="$EXO_ENV EXO_DSV41_SHUTDOWN_PARK=$EXO_DSV41_SHUTDOWN_PARK"
   [ -n "${EXO_DSV41_SHUTDOWN_DRAIN_S:-}" ] && EXO_ENV="$EXO_ENV EXO_DSV41_SHUTDOWN_DRAIN_S=$EXO_DSV41_SHUTDOWN_DRAIN_S"
   [ -n "${EXO_DSV41_SHUTDOWN_PARK_S:-}" ] && EXO_ENV="$EXO_ENV EXO_DSV41_SHUTDOWN_PARK_S=$EXO_DSV41_SHUTDOWN_PARK_S"
+  # EXO_DSV41_PARK_ALLOW_STALE=1: restore a parked session even though the build fingerprint differs (the KV-affecting sources changed). ONLY for A/B runs whose change is KV-neutral
+  # (an env-gated speed change that leaves the cache bytes alone): it lets a 370K session survive a restart instead of costing a 25-minute re-prefill.
+  [ -n "${EXO_DSV41_PARK_ALLOW_STALE:-}" ] && EXO_ENV="$EXO_ENV EXO_DSV41_PARK_ALLOW_STALE=$EXO_DSV41_PARK_ALLOW_STALE"
   [ -n "${EXO_DSV41_SHUTDOWN_EXIT_MARGIN_S:-}" ] && EXO_ENV="$EXO_ENV EXO_DSV41_SHUTDOWN_EXIT_MARGIN_S=$EXO_DSV41_SHUTDOWN_EXIT_MARGIN_S"
   # next27-ringfix GATE knobs. BOTH default OFF: with neither set, a launch is
   # byte-identical to next26. They are forwarded so the deploy gate procedures
