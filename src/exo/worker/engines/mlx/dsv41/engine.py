@@ -59,6 +59,7 @@ from dataclasses import dataclass, field
 from typing import Any, BinaryIO
 
 import mlx.core as mx
+import numpy as np
 
 from exo.api.types import (
     FinishReason,
@@ -2277,6 +2278,16 @@ class Dsv41Engine(Engine):
         # disabled path does no extra work and logs nothing).
         ban_stats: BanTurnStats | None = BanTurnStats() if ban.enabled else None
         history: list[int] = [int(anchor)]
+        # Prompt-lookup SHADOW (EXO_DSV41_PLD_SHADOW=1, dsv41/pld.py): host-only; proposes copy drafts from (prompt + produced) each round and scores them against what the model went on to
+        # produce, paired with the DSpark acceptance of the same round. No effect on tokens; off (None) unless the env is set, and never with the ban (it trims ``history``).
+        pld_shadow = None
+        if os.environ.get("EXO_DSV41_PLD_SHADOW") and not ban.enabled:
+            try:
+                from exo.worker.engines.mlx.dsv41.pld import PldShadow
+
+                pld_shadow = PldShadow(np.asarray(session.cache.tokens), history, k=int(os.environ.get("EXO_DSV41_PLD_K", "3")))  # pyright: ignore[reportOptionalMemberAccess, reportAny]
+            except Exception:
+                logger.warning("[DSV41] prompt-lookup shadow could not start", exc_info=True)
         # The anchor is fed to the limiter by the caller (_generate) before the
         # first round, so it can ALREADY have latched a force (a budget small enough
         # to be spent by the anchor itself): honour it on the very first round.
@@ -2286,6 +2297,8 @@ class Dsv41Engine(Engine):
                 active = self._active
                 self._check_cancel(active.task.task_id if active is not None else None)
                 lps: list[Any] = []
+                if pld_shadow is not None:
+                    pld_shadow.propose(history)
                 committed, _round_ms, _accepted, _gamma = _one_round(
                     self,
                     model=self.loaded.model,
@@ -2367,6 +2380,8 @@ class Dsv41Engine(Engine):
                 # window -- older ids can never be reached by the ban -- so the list
                 # does not grow with the whole turn.
                 history.extend(batch)
+                if pld_shadow is not None:
+                    pld_shadow.observe(history, int(_accepted))
                 if ban.enabled:
                     keep = int(ban.window) + int(ban.n)
                     if keep > 0 and len(history) > 2 * keep:

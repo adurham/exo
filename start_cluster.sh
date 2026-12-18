@@ -2857,6 +2857,9 @@ for NODE in "${NODES[@]}"; do
   # EXO_DSV41_GAMMA_FIXED=N pins the draft length; EXO_DSV41_GAMMA_AB="3,4:16" rotates it in blocks of 16 rounds inside one run (profiling; default: the adaptive policy).
   [ -n "${EXO_DSV41_GAMMA_FIXED:-}" ] && EXO_ENV="$EXO_ENV EXO_DSV41_GAMMA_FIXED=$EXO_DSV41_GAMMA_FIXED"
   [ -n "${EXO_DSV41_GAMMA_AB:-}" ] && EXO_ENV="$EXO_ENV EXO_DSV41_GAMMA_AB=$EXO_DSV41_GAMMA_AB"
+  # EXO_DSV41_PLD_SHADOW=1: host-only prompt-lookup shadow (logs [PLDSHADOW] per round: copy-draft acceptance paired with the DSpark acceptance of the same round); EXO_DSV41_PLD_K=3.
+  [ -n "${EXO_DSV41_PLD_SHADOW:-}" ] && EXO_ENV="$EXO_ENV EXO_DSV41_PLD_SHADOW=$EXO_DSV41_PLD_SHADOW"
+  [ -n "${EXO_DSV41_PLD_K:-}" ] && EXO_ENV="$EXO_ENV EXO_DSV41_PLD_K=$EXO_DSV41_PLD_K"
   [ -n "${DSV41_VERIFY_CUT:-}" ] && EXO_ENV="$EXO_ENV DSV41_VERIFY_CUT=$DSV41_VERIFY_CUT"
   # EXL3_MOE_DEDUP=1 (LOSSLESS, default OFF): the gate+up MoE decode kernel decodes each expert trellis once for all verify rows that chose it (bit-identical outputs;
   # ~3 ms/round at 491K where 24 slots/layer hit ~16.7 distinct experts). _PARTS a|b|ab (default a; b is slower), _ROWS = max rows sharing one decode (default 4).
