@@ -62,9 +62,10 @@ SHADOW_VARIANTS = (("a", 3, 65536), ("b", 2, 65536), ("c", 3, 0), ("d", 4, 0))
 class PldShadow:
     """Paired evaluation of prompt-lookup proposals against the DSpark drafts, round by round."""
 
-    def __init__(self, base: np.ndarray, history: Sequence[int], k: int = 3) -> None:
+    def __init__(self, base: np.ndarray, history: Sequence[int], k: int = 3, log=None) -> None:
         self.lookup = PromptLookup(base)
         self.k = k
+        self._log = log if log is not None else logger.info      # the runner passes its own (loguru) logger; the stdlib one is not surfaced there
         self._seen = 0
         self._sync(history)
         self.pending: list[tuple[int, int, dict[str, list[int] | None]]] = []
@@ -105,7 +106,7 @@ class PldShadow:
                         res[name] = a
                 line = "[PLDSHADOW] r=%d dsp=%d %s" % (r, self._dsp.get(r, -1), " ".join("%s=%d" % (k_, v) for k_, v in res.items()))
                 self.rows.append((r, self._dsp.get(r, -1), res))
-                logger.info(line)
+                self._log(line)
             else:
                 keep.append((r, l0, props))
         self.pending = keep

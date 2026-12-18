@@ -2285,7 +2285,7 @@ class Dsv41Engine(Engine):
             try:
                 from exo.worker.engines.mlx.dsv41.pld import PldShadow
 
-                pld_shadow = PldShadow(np.asarray(session.cache.tokens), history, k=int(os.environ.get("EXO_DSV41_PLD_K", "3")))  # pyright: ignore[reportOptionalMemberAccess, reportAny]
+                pld_shadow = PldShadow(np.asarray(session.cache.tokens), history, k=int(os.environ.get("EXO_DSV41_PLD_K", "3")), log=logger.info)  # pyright: ignore[reportOptionalMemberAccess, reportAny]
             except Exception:
                 logger.warning("[DSV41] prompt-lookup shadow could not start", exc_info=True)
         # The anchor is fed to the limiter by the caller (_generate) before the
