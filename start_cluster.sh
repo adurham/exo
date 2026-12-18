@@ -2986,6 +2986,8 @@ for NODE in "${NODES[@]}"; do
   # EXO_DSV41_PRE_ROUND_CLEAR (default ON, =0 disables): timed mx.clear_cache() right before round 1 -- releases the post-prefill allocator cache with the GPU idle (7-8 ms) instead of
   # piecemeal inside the first decode round (613-1290 ms -> 160-390 ms at 491K). EXO_DSV41_CACHE_LIMIT_MB=<n>: mx.set_cache_limit at load (default off).
   [ -n "${EXO_DSV41_PRE_ROUND_CLEAR:-}" ] && EXO_ENV="$EXO_ENV EXO_DSV41_PRE_ROUND_CLEAR=$EXO_DSV41_PRE_ROUND_CLEAR"
+  # EXO_PREFILL_FENCE_EVERY=<K> (engine default 2): eval fence every K layers of a multi-row (prefill) forward; fences are bit-identical, they only trade peak memory against pipeline bubbles.
+  [ -n "${EXO_PREFILL_FENCE_EVERY:-}" ] && EXO_ENV="$EXO_ENV EXO_PREFILL_FENCE_EVERY=$EXO_PREFILL_FENCE_EVERY"
   # EXO_DSV41_RESIDENCY_PIN=1 (default OFF): pin the model weights in ONE Metal residency set and freeze it after warmup. Measured at 491K: the first decode round after a delta prefill drops from
   # ~315 ms to ~40 ms over steady (the weights' GPU residency otherwise lapses across the prefill and is re-established layer by layer in round 1) at zero steady-state cost, output shas identical.
   # It turns on three things, each still overridable: MLX_RESIDENCY_SETS=1, MLX_RESIDENCY_SET_MAX_PCT=100 (one set; 20 sets cost +3.5 ms per round in per-commit work) and
