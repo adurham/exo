@@ -396,6 +396,7 @@ def engine_prefill(
     done = 0
     nchunks = 0
     last_taps = None
+    _prefill_mem_every = max(0, _read_int_env("EXO_DSV41_PREFILL_MEM", 0))
     fence_prev = getattr(model, "_fence_every", None)
     hook_prev = getattr(model, "_fence_hook", None)  # pyright: ignore[reportAny]
     model._fence_every = _fence_eff
@@ -445,6 +446,12 @@ def engine_prefill(
                 out = handle
             done = stop
             nchunks += 1
+            if _prefill_mem_every and nchunks % _prefill_mem_every == 0:
+                # EXO_DSV41_PREFILL_MEM=N: the allocator's own view every N chunks (never vmmap the live runner: it stalls the peer's collective)
+                logger.info(
+                    f"[PREFILLMEM] chunk={nchunks} rows={done}/{total} off={int(cache.offset)} step={step} t={time.perf_counter() - t0:.1f}s "
+                    f"active={mx.get_active_memory() / 2**30:.2f} cache={mx.get_cache_memory() / 2**30:.2f} peak={mx.get_peak_memory() / 2**30:.2f} GiB"
+                )
             if progress is not None:
                 progress(nchunks, done, time.perf_counter() - t0)
     finally:
