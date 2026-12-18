@@ -2981,6 +2981,7 @@ for NODE in "${NODES[@]}"; do
   [ -n "${DSV41_POS_MEMO:-}" ] && EXO_ENV="$EXO_ENV DSV41_POS_MEMO=$DSV41_POS_MEMO"
   # DSV41_DONATION_PROBE=1 (diagnostic): force every comp_kv / index_k pool write to evaluate and log whether it donated the pool buffer or copied the whole pool ([DONATION] lines on the runner's stderr).
   [ -n "${DSV41_DONATION_PROBE:-}" ] && EXO_ENV="$EXO_ENV DSV41_DONATION_PROBE=$DSV41_DONATION_PROBE"
+  [ -n "${DSV41_SEG_MB:-}" ] && EXO_ENV="$EXO_ENV DSV41_SEG_MB=$DSV41_SEG_MB"      # DSV41_DONATION_PROBE=layers: report segments whose evaluation needed at least this many MB of transient
   # EXO_PROFILER_PREFILL_DUMP=1 (with EXO_PROFILER=spans): print the span breakdown of each turn's prefill at decode start instead of discarding it.
   [ -n "${EXO_PROFILER_PREFILL_DUMP:-}" ] && EXO_ENV="$EXO_ENV EXO_PROFILER_PREFILL_DUMP=$EXO_PROFILER_PREFILL_DUMP"
   # DSV41_NEXT18_CAPTURE*: the next18 real-tensor capture hook (R1 ship precondition
