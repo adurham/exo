@@ -925,6 +925,19 @@ class Dsv41Engine(Engine):
             f"peak={mx.get_peak_memory() / 1e9:.1f} GB"
         )
         mx.clear_cache()
+        # Residency freeze (EXO_DSV41_RESIDENCY_FREEZE=1, needs MLX_RESIDENCY_SETS=1; default off). With residency sets on, every weight buffer is in a standing set (kept resident across the
+        # prefill/decode boundary: the first decode round after a delta prefill drops from ~300 ms to ~40 ms over steady), but every later fresh allocation also pays an insert + commit
+        # (+5.5 ms per steady round) and exposes Apple's IOGPUMetalResidencySet abort (docs/iogpu-residency-set-abort.md: addAllocation near capacity during dense allocation). ResidencySets::insert
+        # skips any buffer that would push the wired total past `capacity_` (the wired limit), so lowering the limit to the current active bytes after load freezes the sets: the weights stay
+        # pinned, later buffers are tracked but never added (no commit, no abort exposure).
+        if os.environ.get("EXO_DSV41_RESIDENCY_FREEZE", "").strip().lower() in ("1", "true", "on", "yes"):
+            try:
+                _active = int(mx.get_active_memory())
+                _margin = int(float(os.environ.get("EXO_DSV41_RESIDENCY_FREEZE_MARGIN_MB", "0")) * (1 << 20))
+                _prev = int(mx.set_wired_limit(_active + _margin))
+                logger.info(f"[RESFREEZE] wired limit {_prev / 1e9:.2f} -> {(_active + _margin) / 1e9:.2f} GB (active {_active / 1e9:.2f} GB, margin {_margin >> 20} MiB)")
+            except Exception as _exc:  # pragma: no cover - diagnostic only
+                logger.warning(f"[RESFREEZE] failed: {_exc!r}")
 
     def submit(self, task: GenerationTask) -> None:
         assert isinstance(task, TextGeneration)
