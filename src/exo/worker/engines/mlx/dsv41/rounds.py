@@ -70,6 +70,18 @@ _ROUND_SEQ = 0
 _DECODE_ROUND_SEQ = 0
 
 
+def newbuf_mark(tag: str) -> None:
+    """Append a phase marker to the allocator's fresh-buffer log (``MLX_LOG_NEW_BUFFER_PATH``): the C++ side writes one ``<bytes>`` line per ``newBuffer``; markers (``P`` prefill returned,
+    ``R <n> <ms>`` end of decode round n) let the analysis attribute every fresh buffer to prefill / first round / steady rounds. No-op unless that env var is set."""
+    path = os.environ.get("MLX_LOG_NEW_BUFFER_PATH")
+    if path:
+        try:
+            with open(path, "a") as f:
+                f.write(tag + "\n")
+        except OSError:
+            pass
+
+
 def _gpu_time_ns() -> int:
     """``mx.metal.gpu_time_ns()`` (cumulative GPU-busy ns; needs MLX_GPU_TIME=1); 0 when the counter is off or the build lacks it."""
     try:
@@ -906,6 +918,7 @@ def _one_round(
                 + (f" gpu_ms={(_gpu_time_ns() - _gpu0_ns) / 1e6:.1f}" if os.environ.get("MLX_GPU_TIME") else "")
                 + f" cache0={_pool0 / 1e9:.2f}"
             )
+            newbuf_mark("R %d %.1f" % (_ROUND_SEQ, _round_ms))
         except Exception:
             pass
     # Per-round CROSS-RANK BARRIER series (EXO_DSV41_ALLSUM_WAIT=1): every rank

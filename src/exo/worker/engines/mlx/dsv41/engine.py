@@ -131,6 +131,7 @@ from exo.worker.engines.mlx.dsv41.rounds import (
     _final_response,
     _mid_response,
     _one_round,
+    newbuf_mark,
     _queue_of,
     _refuse_unsupported,
     _row_logprobs,
@@ -2071,6 +2072,7 @@ class Dsv41Engine(Engine):
                 self.loaded.model, embeddings, 0, image_span_end, token_types
             ):
                 turn = session.prefill(tokens, chunk_plan=plan)
+        newbuf_mark("P")   # prefill returned (fresh-buffer log phase marker; no-op unless MLX_LOG_NEW_BUFFER_PATH is set)
         if turn.reused_tokens:  # pyright: ignore[reportAny]
             logger.info(f"[DSV41] turn reuse: {turn}")
             if turn.prefill_tokens > 256:  # pyright: ignore[reportAny]
