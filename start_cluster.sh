@@ -2825,6 +2825,10 @@ for NODE in "${NODES[@]}"; do
   # in-place pool write donates the pool buffer instead of copying the whole pool (capacity rows) every round. DSV41_CACHE_INITIAL_CAPACITY=N: start the pools at N rows
   # (measurement knob: a 30K context with the pools at the size a 500K one has).
   [ -n "${DSV41_SNAP_ZERO_LATENTS:-}" ] && EXO_ENV="$EXO_ENV DSV41_SNAP_ZERO_LATENTS=$DSV41_SNAP_ZERO_LATENTS"
+  # DSV41_INDEXER_CAND_GATHER=1: at decode/verify (n <= 16) the consumer index layers 24/28/32/36 score ONLY the candidate blocks layer 20 selected (2048 blocks of 8 = 16,384 positions)
+  # instead of the whole pool and masking afterwards (~60% of the indexer's depth-proportional cost at 500K). _MIN_NB (default 65536) = the smallest pool that gathers.
+  [ -n "${DSV41_INDEXER_CAND_GATHER:-}" ] && EXO_ENV="$EXO_ENV DSV41_INDEXER_CAND_GATHER=$DSV41_INDEXER_CAND_GATHER"
+  [ -n "${DSV41_INDEXER_CAND_GATHER_MIN_NB:-}" ] && EXO_ENV="$EXO_ENV DSV41_INDEXER_CAND_GATHER_MIN_NB=$DSV41_INDEXER_CAND_GATHER_MIN_NB"
   [ -n "${DSV41_CACHE_INITIAL_CAPACITY:-}" ] && EXO_ENV="$EXO_ENV DSV41_CACHE_INITIAL_CAPACITY=$DSV41_CACHE_INITIAL_CAPACITY"
   [ -n "${DSV41_INDEXER_TILE_MB:-}" ] && EXO_ENV="$EXO_ENV DSV41_INDEXER_TILE_MB=$DSV41_INDEXER_TILE_MB"
   [ -n "${DSV41_INDEXER_TILE:-}" ] && EXO_ENV="$EXO_ENV DSV41_INDEXER_TILE=$DSV41_INDEXER_TILE"
