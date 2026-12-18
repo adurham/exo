@@ -151,6 +151,13 @@ def load_dsv41(
         )
 
     set_wired_limit_for_model(model_card.storage_size)
+    # MLX allocator cache limit (EXO_DSV41_CACHE_LIMIT_MB=<n>, default off = MLX's own, i.e. effectively unbounded below the gc limit): at depth the post-prefill cache is
+    # 3.7-5.3 GB of prefill-sized buffers that decode never reuses, and the allocator releases them inside the first decode round. A small limit makes free() release them as
+    # the prefill goes instead.
+    _cache_mb = os.environ.get("EXO_DSV41_CACHE_LIMIT_MB", "").strip()
+    if _cache_mb:
+        _prev = mx.set_cache_limit(int(float(_cache_mb) * (1 << 20)))
+        logger.info(f"[DSV41] mlx cache limit set to {_cache_mb} MiB (was {_prev / 1e9:.2f} GB)")
     started = time.perf_counter()
     logger.info(
         f"[DSV41] loading EXL3 checkpoint {path} "

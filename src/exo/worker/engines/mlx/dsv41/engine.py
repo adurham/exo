@@ -2176,6 +2176,16 @@ class Dsv41Engine(Engine):
                 )
             except Exception as _exc:  # pragma: no cover - diagnostic only
                 logger.warning(f"[REWIRE] failed: {_exc!r}")
+        # Allocator-cache release BEFORE round 1 (EXO_DSV41_PRE_ROUND_CLEAR=1, diagnostic, default off): the stalled first round after a delta prefill coincides with MLX's
+        # (active + cache) sitting at its gc limit (0.95 x the recommended working set) and ~5 GB of wired memory being released inside the round. Do that release here, timed,
+        # so its cost shows up on its own line instead of inside round 1.
+        if os.environ.get("EXO_DSV41_PRE_ROUND_CLEAR"):
+            _a0, _c0, _t0 = mx.get_active_memory(), mx.get_cache_memory(), time.perf_counter()
+            mx.clear_cache()
+            logger.info(
+                f"[PRECLEAR] mx.clear_cache() before round 1: {(time.perf_counter() - _t0) * 1e3:.0f} ms, "
+                f"cache {_c0 / 1e9:.2f} -> {mx.get_cache_memory() / 1e9:.2f} GB, active {_a0 / 1e9:.2f} GB"
+            )
         # ── DECODE-SCOPED SPAN PROFILING (EXO_PROFILER=spans) ──────────────────
         # The model-side span hook is reset/dumped around PREFILL only
         # (generate.py prefill), so a decode-time regression has no
