@@ -397,6 +397,10 @@ def engine_prefill(
     nchunks = 0
     last_taps = None
     _prefill_mem_every = max(0, _read_int_env("EXO_DSV41_PREFILL_MEM", 0))
+    try:
+        _gpu0_ns = int(mx.metal.gpu_time_ns())          # MLX_GPU_TIME=1: GPU-busy time of the prefill (wall - gpu = host / allocator / driver wait)
+    except Exception:  # noqa: BLE001
+        _gpu0_ns = 0
     fence_prev = getattr(model, "_fence_every", None)
     hook_prev = getattr(model, "_fence_hook", None)  # pyright: ignore[reportAny]
     model._fence_every = _fence_eff
@@ -450,6 +454,7 @@ def engine_prefill(
                 # EXO_DSV41_PREFILL_MEM=N: the allocator's own view every N chunks (never vmmap the live runner: it stalls the peer's collective)
                 logger.info(
                     f"[PREFILLMEM] chunk={nchunks} rows={done}/{total} off={int(cache.offset)} step={step} t={time.perf_counter() - t0:.1f}s "
+                    f"gpu={(int(mx.metal.gpu_time_ns()) - _gpu0_ns) / 1e9 if _gpu0_ns else 0.0:.1f}s "
                     f"active={mx.get_active_memory() / 2**30:.2f} cache={mx.get_cache_memory() / 2**30:.2f} peak={mx.get_peak_memory() / 2**30:.2f} GiB"
                 )
             if progress is not None:
