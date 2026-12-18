@@ -22,6 +22,7 @@ import contextlib
 import json
 import os
 import re
+import time
 from typing import Any
 
 import mlx.core as mx
@@ -225,18 +226,21 @@ def run_shadow(model: Any, cache: Any, verify_in: Any, snapshot: Any, position: 
     moe = _moe()
     moe.route_log_drain()
 
-    def forward(policy: Any) -> Any:
+    def forward(policy: Any) -> tuple[Any, float]:
+        t0 = time.perf_counter()
         with moe.route_scope(policy):
             lg = model(verify_in, cache, argmax=False)                  # [1, rows, V] fp32, full vocab on every rank
         mx.eval(lg)
+        dt = (time.perf_counter() - t0) * 1e3                           # wall of the whole forward (graph build overlapped with GPU execution, as in a round)
         st = spec.stashes(cache)
         spec.rollback(cache, snapshot, position, st)
         moe.route_log_drain()
-        return lg[0].astype(mx.float32)
+        return lg[0].astype(mx.float32), dt
 
-    rec: dict[str, Any] = {"full": forward(None), "variants": {}}
+    full, t_full = forward(None)
+    rec: dict[str, Any] = {"full": full, "variants": {}, "t_full": t_full, "t": {}}
     for name, pol in policies:
-        rec["variants"][name] = forward(pol)
+        rec["variants"][name], rec["t"][name] = forward(pol)
     return rec
 
 
@@ -258,7 +262,8 @@ def digest(rec: dict[str, Any], penalties: Any = None) -> dict[str, Any]:
         ids, *_ = argmax_after_ban_detailed(lg, penalties)
         return np.array(ids)
 
-    out: dict[str, Any] = {"ids_full": pick(full), "p1": np.array(p1), "margin": np.array(margin), "variants": {}}
+    out: dict[str, Any] = {"ids_full": pick(full), "p1": np.array(p1), "margin": np.array(margin), "variants": {},
+                           "t_full": rec.get("t_full"), "t": dict(rec.get("t") or {})}
     for name, lg in rec["variants"].items():
         ids_v = pick(lg)
         choice = mx.take_along_axis(full, mx.array(ids_v)[:, None], axis=-1)[:, 0]
@@ -275,21 +280,30 @@ class ShadowStats:
         self.rounds = 0
         self.control_bad = 0                                            # control vs real argmax disagreements (must stay 0)
         self.control_rows = 0
+        self.t_full_sum = 0.0                                           # wall ms of the full-routing shadow forward (the in-situ reference for the ablations)
+        self.t_full_n = 0
         self.v: dict[str, dict[str, float]] = {}
         self.flip_lines = 0
 
     def _slot(self, name: str) -> dict[str, float]:
         return self.v.setdefault(name, {"rows": 0, "agree": 0, "flips": 0, "conf_flips": 0, "tie_flips": 0, "gap_sum": 0.0, "gap_conf_sum": 0.0,
-                                        "tok_full": 0, "tok_var": 0, "false_acc": 0, "false_rej": 0, "rounds": 0, "committed_same": 0})
+                                        "tok_full": 0, "tok_var": 0, "false_acc": 0, "false_rej": 0, "rounds": 0, "committed_same": 0, "t_sum": 0.0, "t_n": 0})
 
     def observe(self, rec: dict[str, Any], draft: list[int], target: list[int], accepted: int, off: int) -> None:
         self.rounds += 1
+        if rec.get("t_full") is not None:
+            self.t_full_sum += float(rec["t_full"])
+            self.t_full_n += 1
         ids_full, p1, margin = rec["ids_full"], rec["p1"], rec["margin"]
         n_commit = min(accepted + 1, len(target))
         self.control_rows += n_commit
         self.control_bad += int(sum(int(ids_full[i]) != int(target[i]) for i in range(n_commit)))
         for name, (ids_v, gap) in rec["variants"].items():
             d = self._slot(name)
+            tv = (rec.get("t") or {}).get(name)
+            if tv is not None:
+                d["t_sum"] += float(tv)
+                d["t_n"] += 1
             d["rounds"] += 1
             d["rows"] += n_commit
             same = True
@@ -320,7 +334,8 @@ class ShadowStats:
             d["false_rej"] += max(0, accepted - acc_v)
 
     def summary(self, off: int) -> dict[str, Any]:
-        out: dict[str, Any] = {"off": off, "rounds": self.rounds, "control_bad": self.control_bad, "control_rows": self.control_rows, "variants": {}}
+        out: dict[str, Any] = {"off": off, "rounds": self.rounds, "control_bad": self.control_bad, "control_rows": self.control_rows, "variants": {},
+                               "t_full_ms": round(self.t_full_sum / max(self.t_full_n, 1), 2), "t_full_sum": round(self.t_full_sum, 2), "t_full_n": self.t_full_n}
         for name, d in self.v.items():
             rows = max(d["rows"], 1)
             out["variants"][name] = {
@@ -331,6 +346,7 @@ class ShadowStats:
                 "tok_per_round_var": round(d["tok_var"] / max(d["rounds"], 1), 3),
                 "false_acc": int(d["false_acc"]), "false_rej": int(d["false_rej"]),
                 "rounds_all_same": round(d["committed_same"] / max(d["rounds"], 1), 4),
+                "t_ms": round(d["t_sum"] / max(d["t_n"], 1), 2),
                 "raw": {k: (round(v, 4) if isinstance(v, float) else int(v)) for k, v in d.items()},
             }
         return out

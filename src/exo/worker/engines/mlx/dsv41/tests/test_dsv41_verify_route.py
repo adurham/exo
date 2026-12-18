@@ -88,6 +88,12 @@ def test_shadow_stats_agreement_flips_and_acceptance() -> None:
     assert flip["tok_per_round_var"] == 2.0 and flip["tok_per_round_full"] == 3.0
     assert flip["false_rej"] == 1 and flip["false_acc"] == 0
     assert flip["rounds_all_same"] == 0.0 and same["rounds_all_same"] == 1.0
+    # forward-time profiling: cumulative sums feed the report's window means
+    rec["t_full"], rec["t"] = 110.0, {"same": 100.0, "flip": 90.0}
+    st.observe(rec, draft, target, accepted, off=101)
+    s2 = st.summary(101)
+    assert s2["t_full_ms"] == 110.0 and s2["t_full_n"] == 1
+    assert s2["variants"]["same"]["t_ms"] == 100.0 and s2["variants"]["flip"]["raw"]["t_n"] == 1
 
 
 def test_shadow_stats_false_accept_and_control_mismatch() -> None:
@@ -174,7 +180,9 @@ def test_run_shadow_restores_the_cache_and_scores_variants() -> None:
     assert model.calls == [None, "k=3,mask", "k=5,mask"]
     assert moe.route_log_drain() == []
     assert tuple(raw["full"].shape) == (ROWS, V) and set(raw["variants"]) == {"k=3", "k=5"}
+    assert raw["t_full"] > 0 and set(raw["t"]) == {"k=3", "k=5"} and all(v > 0 for v in raw["t"].values())       # in-situ forward wall times (profiling)
     rec = vr.digest(raw)
+    assert rec["t_full"] == raw["t_full"] and rec["t"] == raw["t"]
     # control argmax: the row's top token; p1 / margin come from the full logits
     assert [int(t) for t in rec["ids_full"]] == [(position + r) % V for r in range(ROWS)]
     assert float(rec["p1"][0]) == pytest.approx(float(np.exp(6.0) / (np.exp(6.0) + np.exp(2.0) + (V - 2))), rel=1e-4)
