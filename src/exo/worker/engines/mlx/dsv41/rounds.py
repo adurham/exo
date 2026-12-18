@@ -597,6 +597,7 @@ def _one_round(
     """
     started = time.perf_counter()
     _gpu0_ns = _gpu_time_ns() if os.environ.get("EXO_DSV41_ROUND_MEM") else 0
+    _pool0 = mx.get_cache_memory() if os.environ.get("EXO_DSV41_ROUND_MEM") else 0     # allocator pool at round START (the line's cache= is the END value)
     # Per-round all_sum wait window (EXO_DSV41_ALLSUM_WAIT=1): opens here so
     # every collective this round takes is host-timed; emit_round closes it.
     # No-op unless the instrument is installed.
@@ -903,6 +904,7 @@ def _one_round(
                 f"committed={len(committed)} accepted={accepted} g={gamma}"
                 # GPU-busy time of this round (MLX_GPU_TIME=1): wall - gpu is host / allocator / OS wait, the number that tells a stalled round from a slow one.
                 + (f" gpu_ms={(_gpu_time_ns() - _gpu0_ns) / 1e6:.1f}" if os.environ.get("MLX_GPU_TIME") else "")
+                + f" cache0={_pool0 / 1e9:.2f}"
             )
         except Exception:
             pass
