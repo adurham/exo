@@ -167,12 +167,14 @@ def test_run_shadow_restores_the_cache_and_scores_variants() -> None:
     cache.ensure_capacity(position + ROWS)
     snapshot = spec.snap(cache, position, ROWS)
     policies = [("k=3", moe.RoutePolicy.parse("k=3,mask")), ("k=5", moe.RoutePolicy.parse("k=5,mask"))]
-    rec = vr.run_shadow(model, cache, verify_in, snapshot, position, policies)
+    raw = vr.run_shadow(model, cache, verify_in, snapshot, position, policies)
     # cache back to exactly the pre-verify state, scope closed, one forward per variant + the control
     assert _cache_bytes(cache) == before
     assert moe._ACTIVE_POLICY is None
     assert model.calls == [None, "k=3,mask", "k=5,mask"]
     assert moe.route_log_drain() == []
+    assert tuple(raw["full"].shape) == (ROWS, V) and set(raw["variants"]) == {"k=3", "k=5"}
+    rec = vr.digest(raw)
     # control argmax: the row's top token; p1 / margin come from the full logits
     assert [int(t) for t in rec["ids_full"]] == [(position + r) % V for r in range(ROWS)]
     assert float(rec["p1"][0]) == pytest.approx(float(np.exp(6.0) / (np.exp(6.0) + np.exp(2.0) + (V - 2))), rel=1e-4)
@@ -183,7 +185,7 @@ def test_run_shadow_restores_the_cache_and_scores_variants() -> None:
     assert int(ids3[2]) == (position + 2 + 1) % V and int(ids3[0]) == int(rec["ids_full"][0])
     assert float(gap3[2]) == pytest.approx(6.0 - 2.0)                            # full logit lost: top 6.0 vs runner-up 2.0
     # a second shadow run on the SAME snapshot (the production rollback follows) is still exact
-    rec2 = vr.run_shadow(model, cache, verify_in, snapshot, position, policies)
+    rec2 = vr.digest(vr.run_shadow(model, cache, verify_in, snapshot, position, policies))
     assert _cache_bytes(cache) == before
     assert [int(t) for t in rec2["ids_full"]] == [int(t) for t in rec["ids_full"]]
     # and the real round's own rollback to a committed prefix still works after the shadow runs
@@ -238,3 +240,22 @@ def test_bad_specs_fail_loudly_not_silently(_fresh_env) -> None:
     _fresh_env.setenv(vr.ENV_CUT, "k=0")
     with pytest.raises(ValueError):
         vr.cut_policy()
+
+def test_digest_applies_the_production_ban_masks_to_control_and_variants() -> None:
+    """With ban sets, every argmax (control and variants) is the MASKED argmax -- what the engine's ban path would commit."""
+    lg_full = np.zeros((ROWS, V), dtype=np.float32)
+    lg_var = np.zeros((ROWS, V), dtype=np.float32)
+    for r in range(ROWS):
+        lg_full[r, r] = 6.0
+        lg_full[r, r + 4] = 2.0
+        lg_var[r, r] = 6.0
+        lg_var[r, r + 4] = 2.0
+    lg_var[2, 2], lg_var[2, 9] = 1.0, 6.0                              # the variant moves row 2 to token 9
+    rec = {"full": mx.array(lg_full), "variants": {"v": mx.array(lg_var)}}
+    plain = vr.digest(rec)
+    assert [int(t) for t in plain["ids_full"]] == [0, 1, 2, 3] and [int(t) for t in plain["variants"]["v"][0]] == [0, 1, 9, 3]
+    banned = vr.digest(rec, [set(), {1}, {2}, set()])                  # row 1: ban its top token (-> runner-up 5); row 2: ban token 2
+    assert [int(t) for t in banned["ids_full"]] == [0, 5, 6, 3]        # row 2 full: token 2 banned -> runner-up 6
+    assert [int(t) for t in banned["variants"]["v"][0]] == [0, 5, 9, 3]
+    # gap = the FULL model's logit lost by the variant's choice (unmasked full logits): row 2: 6.0 - logit_full[9] (=0)
+    assert float(banned["variants"]["v"][1][2]) == pytest.approx(6.0)

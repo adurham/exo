@@ -215,9 +215,10 @@ def begin_real() -> None:
 def run_shadow(model: Any, cache: Any, verify_in: Any, snapshot: Any, position: int, policies: list[tuple[str, Any]]) -> dict[str, Any]:
     """Run the control and every variant on the verify rows, rolling the cache back after each.
 
-    Returns the raw record for :func:`observe_shadow`. The cache, the draft window and the compressor carries
-    are exactly as before the call (``spec.rollback`` to ``position`` = a full reject, the same snapshot every
-    time: its saved rows are values, never views of a buffer a later forward writes).
+    Returns ``{"full": [rows, V] fp32, "variants": {name: [rows, V] fp32}}`` (evaluated full-vocab logits; scoring is :func:`digest`,
+    after the real round knows its draft and its ban masks). The cache, the draft window and the compressor carries are exactly as
+    before the call (``spec.rollback`` to ``position`` = a full reject, the same snapshot every time: its saved rows are values,
+    never views of a buffer a later forward writes).
     """
     from mlx_lm.models.deepseek_v41 import spec
 
@@ -231,24 +232,40 @@ def run_shadow(model: Any, cache: Any, verify_in: Any, snapshot: Any, position: 
         st = spec.stashes(cache)
         spec.rollback(cache, snapshot, position, st)
         moe.route_log_drain()
-        return lg
+        return lg[0].astype(mx.float32)
 
-    lg_full = forward(None)
-    full = lg_full[0].astype(mx.float32)                                # [rows, V]
+    rec: dict[str, Any] = {"full": forward(None), "variants": {}}
+    for name, pol in policies:
+        rec["variants"][name] = forward(pol)
+    return rec
+
+
+def digest(rec: dict[str, Any], penalties: Any = None) -> dict[str, Any]:
+    """Host-side scoring inputs from :func:`run_shadow` logits: per row the full model's argmax, top-1 probability and top-1/top-2 logit margin, and per variant
+    its argmax and the full-model logit lost by taking it (``gap``). ``penalties`` (the real round's per-row ban sets, or None) is applied to every argmax exactly
+    as the production ban path applies it, so a variant is scored against what the engine would really have committed."""
+    full = rec["full"]
     top2 = mx.sort(mx.topk(full, 2, axis=-1), axis=-1)                  # ascending: [:, 0] runner-up, [:, 1] max
     p1 = mx.exp(top2[:, 1] - mx.logsumexp(full, axis=-1))
     margin = top2[:, 1] - top2[:, 0]
-    ids_full = mx.argmax(full, axis=-1)
-    mx.eval(ids_full, p1, margin)
-    rec: dict[str, Any] = {"ids_full": np.array(ids_full), "p1": np.array(p1), "margin": np.array(margin), "variants": {}}
-    for name, pol in policies:
-        lg = forward(pol)
-        ids_v = mx.argmax(lg[0].astype(mx.float32), axis=-1)
-        choice = mx.take_along_axis(full, ids_v[:, None], axis=-1)[:, 0]
+    mx.eval(p1, margin)
+
+    def pick(lg: Any) -> np.ndarray:
+        if penalties is None:
+            return np.array(mx.argmax(lg, axis=-1))
+        from exo.worker.engines.mlx.dsv41.no_repeat import argmax_after_ban_detailed
+
+        ids, *_ = argmax_after_ban_detailed(lg, penalties)
+        return np.array(ids)
+
+    out: dict[str, Any] = {"ids_full": pick(full), "p1": np.array(p1), "margin": np.array(margin), "variants": {}}
+    for name, lg in rec["variants"].items():
+        ids_v = pick(lg)
+        choice = mx.take_along_axis(full, mx.array(ids_v)[:, None], axis=-1)[:, 0]
         gap = top2[:, 1] - choice                                       # full-model logit lost by taking the variant's token
-        mx.eval(ids_v, gap)
-        rec["variants"][name] = (np.array(ids_v), np.array(gap))
-    return rec
+        mx.eval(gap)
+        out["variants"][name] = (ids_v, np.array(gap))
+    return out
 
 
 class ShadowStats:
@@ -314,6 +331,7 @@ class ShadowStats:
                 "tok_per_round_var": round(d["tok_var"] / max(d["rounds"], 1), 3),
                 "false_acc": int(d["false_acc"]), "false_rej": int(d["false_rej"]),
                 "rounds_all_same": round(d["committed_same"] / max(d["rounds"], 1), 4),
+                "raw": {k: (round(v, 4) if isinstance(v, float) else int(v)) for k, v in d.items()},
             }
         return out
 
@@ -322,10 +340,10 @@ _shadow_stats = ShadowStats()
 _SHADOW_LOG_EVERY = 8
 
 
-def observe_shadow(rec: dict[str, Any], draft: list[int], target: list[int], accepted: int, off: int) -> None:
+def observe_shadow(rec: dict[str, Any], draft: list[int], target: list[int], accepted: int, off: int, penalties: Any = None) -> None:
     """Score the shadow record against the real round's outcome; log the cumulative summary every few rounds."""
     try:
-        _shadow_stats.observe(rec, draft, target, accepted, off)
+        _shadow_stats.observe(digest(rec, penalties), draft, target, accepted, off)
         if _shadow_stats.rounds % _SHADOW_LOG_EVERY == 0:
             logger.info("[SHADOW] " + json.dumps(_shadow_stats.summary(off), separators=(",", ":")))
     except Exception as exc:  # noqa: BLE001 - diagnostics never break a round

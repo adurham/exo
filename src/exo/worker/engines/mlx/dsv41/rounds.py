@@ -678,7 +678,7 @@ def _one_round(
     # Verify-row routing control (dsv41/verify_route.py; every piece default OFF). SHADOW: score reduced-expert
     # variants on THESE verify rows (full-reject rollback after each), then run the real full-routing verify below.
     shadow_rec = None
-    if verify_route.shadow_enabled() and ban_policy is None and not sampling_on and not logprobs:
+    if verify_route.shadow_enabled() and not sampling_on:
         shadow_rec = verify_route.run_shadow(model, cache, verify_in, snapshot, position,
                                              verify_route.shadow_policies())
     else:
@@ -771,7 +771,9 @@ def _one_round(
     if not sampling_on:
         committed = draft[:accepted] + [target[min(accepted, len(target) - 1)]]
     if shadow_rec is not None:
-        verify_route.observe_shadow(shadow_rec, draft, target, accepted, position)
+        verify_route.observe_shadow(
+            shadow_rec, draft, target, accepted, position,
+            ban_policy.penalties_per_row(history or [], draft) if ban_policy is not None else None)
     verify_route.observe_route(position)
     if limiter is not None:
         # Reasoning-budget cut: admit only up to the threshold. A SHORTER batch
