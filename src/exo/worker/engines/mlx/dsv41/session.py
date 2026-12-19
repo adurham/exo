@@ -51,6 +51,11 @@ import numpy as np
 from exo.worker.engines.mlx.dsv41.errors import Dsv41UnsupportedFeature
 from exo.worker.runner.bootstrap import logger
 
+try:                                                        # DSV41_COMPILE_TRACE=1 (mlx_lm/compile_trace.py): per-chunk mx.compile retrace cost on the [PREFILLMEM] line
+    from mlx_lm import compile_trace as _compile_trace
+except Exception:  # noqa: BLE001
+    _compile_trace = None
+
 if TYPE_CHECKING:  # pragma: no cover - typing only (park imports this module)
     from exo.worker.engines.mlx.dsv41.park import ParkedStore
 
@@ -489,6 +494,7 @@ def engine_prefill(
             _dsv41_subprof.set_hook(layer_prof.split)
     try:
         while done < total:
+            _ct_prev = _compile_trace.snapshot() if _compile_trace is not None and _compile_trace.ACTIVE else None   # DSV41_COMPILE_TRACE=1: mx.compile retraces of this chunk
             offset: int = int(cache.offset)
             if threshold is not None:
                 step = long_step if offset >= threshold else base
@@ -538,6 +544,7 @@ def engine_prefill(
                     f"[PREFILLMEM] chunk={nchunks} rows={done}/{total} off={int(cache.offset)} step={step} t={time.perf_counter() - t0:.1f}s "
                     f"gpu={(int(mx.metal.gpu_time_ns()) - _gpu0_ns) / 1e9 if _gpu0_ns else 0.0:.1f}s "
                     f"active={mx.get_active_memory() / 2**30:.2f} cache={mx.get_cache_memory() / 2**30:.2f} peak={mx.get_peak_memory() / 2**30:.2f} GiB"
+                    + (f" {_compile_trace.line(_ct_prev)}" if _ct_prev is not None else "")
                 )
             if progress is not None:
                 progress(nchunks, done, time.perf_counter() - t0)

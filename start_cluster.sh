@@ -3103,6 +3103,8 @@ for NODE in "${NODES[@]}"; do
   [ -n "${DSV41_ENGRAM_PF_LOG:-}" ] && EXO_ENV="$EXO_ENV DSV41_ENGRAM_PF_LOG=$DSV41_ENGRAM_PF_LOG"
   # DSV41_ENGRAM_NOCACHE=1: F_NOCACHE on the engram table fds (no 16 KB page-in per 2 KB row read, no page-cache pollution); default off.
   [ -n "${DSV41_ENGRAM_NOCACHE:-}" ] && EXO_ENV="$EXO_ENV DSV41_ENGRAM_NOCACHE=$DSV41_ENGRAM_NOCACHE"
+  # DSV41_ENGRAM_CGATHER=1: the prefill engram row read runs each slice's pread loop in C (GIL released; built once into ~/.cache/dsv41 with the host's cc, Python loop on any failure). Default off.
+  [ -n "${DSV41_ENGRAM_CGATHER:-}" ] && EXO_ENV="$EXO_ENV DSV41_ENGRAM_CGATHER=$DSV41_ENGRAM_CGATHER"
   # DSV41_ATTN_ALLSUM_SPLIT=P: a prefill attention output (>= DSV41_ATTN_ALLSUM_SPLIT_MIN_ROWS rows) is projected and all-summed in P row chunks so the CPU-stream collective of chunk i overlaps the GPU projection of chunk
   # i+1 (bit-identical, default off = 1). EXL3_MM_SEG=v19f is forwarded by the EXL3 block above.
   [ -n "${DSV41_ATTN_ALLSUM_SPLIT:-}" ] && EXO_ENV="$EXO_ENV DSV41_ATTN_ALLSUM_SPLIT=$DSV41_ATTN_ALLSUM_SPLIT"
@@ -3115,6 +3117,8 @@ for NODE in "${NODES[@]}"; do
   [ -n "${DSV41_PREFILL_ASYNC_COLLECTIVES:-}" ] && EXO_ENV="$EXO_ENV DSV41_PREFILL_ASYNC_COLLECTIVES=$DSV41_PREFILL_ASYNC_COLLECTIVES"
   [ -n "${DSV41_PREFILL_ASYNC_AFTER:-}" ] && EXO_ENV="$EXO_ENV DSV41_PREFILL_ASYNC_AFTER=$DSV41_PREFILL_ASYNC_AFTER"
   [ -n "${DSV41_PREFILL_ASYNC_MIN_ROWS:-}" ] && EXO_ENV="$EXO_ENV DSV41_PREFILL_ASYNC_MIN_ROWS=$DSV41_PREFILL_ASYNC_MIN_ROWS"
+  # DSV41_COMPILE_TRACE=1: wrap mx.compile (mlx_lm/compile_trace.py) and print the retrace cost of every prefill chunk on the [PREFILLMEM] line (diagnostic; a NEW row count retraces every shape-keyed compiled function).
+  [ -n "${DSV41_COMPILE_TRACE:-}" ] && EXO_ENV="$EXO_ENV DSV41_COMPILE_TRACE=$DSV41_COMPILE_TRACE"
   # Gathered exact kernels (mlx-lm indexer_exact_kernel.py, default off, validated on a Studio by depth/idx_exact_bench.py first): DSV41_HIER_EXACT_KERNEL=1 = the exact re-score of every index layer in one dispatch,
   # DSV41_HIER_CAND_KERNEL=1 = a consumer layer scores all of its 16,384 candidate columns exactly in one dispatch (the candidate source also publishes its block ids).
   [ -n "${DSV41_HIER_EXACT_KERNEL:-}" ] && EXO_ENV="$EXO_ENV DSV41_HIER_EXACT_KERNEL=$DSV41_HIER_EXACT_KERNEL"
