@@ -3101,6 +3101,19 @@ for NODE in "${NODES[@]}"; do
   [ -n "${DSV41_ENGRAM_SLICES:-}" ] && EXO_ENV="$EXO_ENV DSV41_ENGRAM_SLICES=$DSV41_ENGRAM_SLICES"
   [ -n "${DSV41_ENGRAM_ADVISE_PREFILL:-}" ] && EXO_ENV="$EXO_ENV DSV41_ENGRAM_ADVISE_PREFILL=$DSV41_ENGRAM_ADVISE_PREFILL"
   [ -n "${DSV41_ENGRAM_PF_LOG:-}" ] && EXO_ENV="$EXO_ENV DSV41_ENGRAM_PF_LOG=$DSV41_ENGRAM_PF_LOG"
+  # DSV41_ENGRAM_NOCACHE=1: F_NOCACHE on the engram table fds (no 16 KB page-in per 2 KB row read, no page-cache pollution); default off.
+  [ -n "${DSV41_ENGRAM_NOCACHE:-}" ] && EXO_ENV="$EXO_ENV DSV41_ENGRAM_NOCACHE=$DSV41_ENGRAM_NOCACHE"
+  # DSV41_ATTN_ALLSUM_SPLIT=P: a prefill attention output (>= DSV41_ATTN_ALLSUM_SPLIT_MIN_ROWS rows) is projected and all-summed in P row chunks so the CPU-stream collective of chunk i overlaps the GPU projection of chunk
+  # i+1 (bit-identical, default off = 1). EXL3_MM_SEG=v19f is forwarded by the EXL3 block above.
+  [ -n "${DSV41_ATTN_ALLSUM_SPLIT:-}" ] && EXO_ENV="$EXO_ENV DSV41_ATTN_ALLSUM_SPLIT=$DSV41_ATTN_ALLSUM_SPLIT"
+  [ -n "${DSV41_ATTN_ALLSUM_SPLIT_MIN_ROWS:-}" ] && EXO_ENV="$EXO_ENV DSV41_ATTN_ALLSUM_SPLIT_MIN_ROWS=$DSV41_ATTN_ALLSUM_SPLIT_MIN_ROWS"
+  # DSV41_MOE_ALLSUM_SPLIT=P: the prefill FFN tail (sharded shared expert add + all_sum) in P row chunks, the collective of chunk i overlapping the shared-expert GEMMs of chunk i+1 (bit-identical, default off).
+  [ -n "${DSV41_MOE_ALLSUM_SPLIT:-}" ] && EXO_ENV="$EXO_ENV DSV41_MOE_ALLSUM_SPLIT=$DSV41_MOE_ALLSUM_SPLIT"
+  [ -n "${DSV41_MOE_ALLSUM_SPLIT_MIN_ROWS:-}" ] && EXO_ENV="$EXO_ENV DSV41_MOE_ALLSUM_SPLIT_MIN_ROWS=$DSV41_MOE_ALLSUM_SPLIT_MIN_ROWS"
+  # Gathered exact kernels (mlx-lm indexer_exact_kernel.py, default off, validated on a Studio by depth/idx_exact_bench.py first): DSV41_HIER_EXACT_KERNEL=1 = the exact re-score of every index layer in one dispatch,
+  # DSV41_HIER_CAND_KERNEL=1 = a consumer layer scores all of its 16,384 candidate columns exactly in one dispatch (the candidate source also publishes its block ids).
+  [ -n "${DSV41_HIER_EXACT_KERNEL:-}" ] && EXO_ENV="$EXO_ENV DSV41_HIER_EXACT_KERNEL=$DSV41_HIER_EXACT_KERNEL"
+  [ -n "${DSV41_HIER_CAND_KERNEL:-}" ] && EXO_ENV="$EXO_ENV DSV41_HIER_CAND_KERNEL=$DSV41_HIER_CAND_KERNEL"
   # DSV41_ASYNC_EVAL: mlx-lm's mx.async_eval pipelining in the v41 forward
   # (read at import; default 1). Forwarded for the prefill-bubble A/B.
   # Audited: no stale value.
