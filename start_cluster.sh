@@ -3139,6 +3139,10 @@ for NODE in "${NODES[@]}"; do
   [ -n "${DSV41_TOPK_KERNEL:-}" ] && EXO_ENV="$EXO_ENV DSV41_TOPK_KERNEL=$DSV41_TOPK_KERNEL"
   # DSV41_SPARSE_PREFILL_KERNEL=1: prefill sparse attention in two MMA kernels (mlx_lm sparse_prefill.py: gather into threadgroup memory, no [rows,640,512] gather tensor, no per-tile fences) instead of the tiled MLX path. Default off.
   [ -n "${DSV41_SPARSE_PREFILL_KERNEL:-}" ] && EXO_ENV="$EXO_ENV DSV41_SPARSE_PREFILL_KERNEL=$DSV41_SPARSE_PREFILL_KERNEL"
+  # DSV41_MOE_COMBINE_KERNEL=1: the MoE tail's top-k combine (sum_k fp32(y_k) * w_k) in one kernel (mlx_lm moe_combine.py; bit-identical, 4.4x faster than the three-kernel chain). Default off.
+  [ -n "${DSV41_MOE_COMBINE_KERNEL:-}" ] && EXO_ENV="$EXO_ENV DSV41_MOE_COMBINE_KERNEL=$DSV41_MOE_COMBINE_KERNEL"
+  # DSV41_HIER_FUSED_BM=1: the fused coarse-score kernel also masks invisible keys and reduces each 8-key tile to its max in its epilogue (no [rows, nb] fp32 matrix; bit-identical block maxima). Needs DSV41_HIER_FUSED_COARSE=1. Default off.
+  [ -n "${DSV41_HIER_FUSED_BM:-}" ] && EXO_ENV="$EXO_ENV DSV41_HIER_FUSED_BM=$DSV41_HIER_FUSED_BM"
   # Gathered exact kernels (mlx-lm indexer_exact_kernel.py, default off, validated on a Studio by depth/idx_exact_bench.py first): DSV41_HIER_EXACT_KERNEL=1 = the exact re-score of every index layer in one dispatch,
   # DSV41_HIER_CAND_KERNEL=1 = a consumer layer scores all of its 16,384 candidate columns exactly in one dispatch (the candidate source also publishes its block ids).
   [ -n "${DSV41_HIER_EXACT_KERNEL:-}" ] && EXO_ENV="$EXO_ENV DSV41_HIER_EXACT_KERNEL=$DSV41_HIER_EXACT_KERNEL"
