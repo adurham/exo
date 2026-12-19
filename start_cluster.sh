@@ -3089,6 +3089,12 @@ for NODE in "${NODES[@]}"; do
   # DSV41_ENGRAM_CHAIN_PREFILL=1 (bit-identical; default off until the lane A/B): a PREFILL forward reads only the first engram table at its top and the next one right after the first is consumed. The all-at-once
   # shape makes layer 1 wait ~0.39 s for ~175K preads shared by both tables (layer profile: L01 attention half wall 479 ms, GPU 91 ms); the second table is not needed until layer 14.
   [ -n "${DSV41_ENGRAM_CHAIN_PREFILL:-}" ] && EXO_ENV="$EXO_ENV DSV41_ENGRAM_CHAIN_PREFILL=$DSV41_ENGRAM_CHAIN_PREFILL"
+  # DSV41_DUMP_INDEXER_DIR=<dir on each Studio> (diagnostic, default off): the first deep source-layer indexer calls write their real q/k/w and the production selection to <dir>/src*.npz for offline
+  # recall / kernel experiments (see mlx-lm indexer_hierarchical._maybe_dump); _MIN_ROWS / _MIN_KEYS / _MAX_CALLS bound which calls are captured.
+  [ -n "${DSV41_DUMP_INDEXER_DIR:-}" ] && EXO_ENV="$EXO_ENV DSV41_DUMP_INDEXER_DIR=$DSV41_DUMP_INDEXER_DIR"
+  [ -n "${DSV41_DUMP_INDEXER_MIN_ROWS:-}" ] && EXO_ENV="$EXO_ENV DSV41_DUMP_INDEXER_MIN_ROWS=$DSV41_DUMP_INDEXER_MIN_ROWS"
+  [ -n "${DSV41_DUMP_INDEXER_MIN_KEYS:-}" ] && EXO_ENV="$EXO_ENV DSV41_DUMP_INDEXER_MIN_KEYS=$DSV41_DUMP_INDEXER_MIN_KEYS"
+  [ -n "${DSV41_DUMP_INDEXER_MAX_CALLS:-}" ] && EXO_ENV="$EXO_ENV DSV41_DUMP_INDEXER_MAX_CALLS=$DSV41_DUMP_INDEXER_MAX_CALLS"
   # DSV41_ASYNC_EVAL: mlx-lm's mx.async_eval pipelining in the v41 forward
   # (read at import; default 1). Forwarded for the prefill-bubble A/B.
   # Audited: no stale value.
