@@ -2879,11 +2879,11 @@ for NODE in "${NODES[@]}"; do
   [ -n "${EXL3_MOE_DEDUP:-}" ] && EXO_ENV="$EXO_ENV EXL3_MOE_DEDUP=$EXL3_MOE_DEDUP"
   [ -n "${EXL3_MOE_DEDUP_PARTS:-}" ] && EXO_ENV="$EXO_ENV EXL3_MOE_DEDUP_PARTS=$EXL3_MOE_DEDUP_PARTS"
   [ -n "${EXL3_MOE_DEDUP_ROWS:-}" ] && EXO_ENV="$EXO_ENV EXL3_MOE_DEDUP_ROWS=$EXL3_MOE_DEDUP_ROWS"
-  # EXO_DSV41_PREFILL_FAST=1 (default OFF until the quality battery A/B passes): the delta-prefill bundle measured on the two-Studio lane at 491K (1773-1876 row deltas: 8.74 s -> ~7.1 s, 209 -> ~257 tok/s):
+  # EXO_DSV41_PREFILL_FAST (default ON since the 120K quality battery A/B passed 2026-12-19: needles 6/6, tools 10/10, identical single pre-existing prose DIRTY in both arms; set 0 for the old baseline): the delta-prefill bundle measured on the two-Studio lane at 491K (1773-1876 row deltas: 8.74 s -> ~7.1 s, 209 -> ~257 tok/s):
   # the fused indexer coarse score + the two one-dispatch indexer kernels (-1.2 s; selections equal the exact fp32 oracle on real dumps but the output text is NOT bit-identical), the 64-deep MoE GEMM stage
   # (EXL3_MM_SEG=v27, bit-identical, -4.7% of the expert GEMMs), the C engram row gather with 128 pool workers (bit-identical, removes the layer-1 engram stall) and the radix top-k kernel.
   # Every knob stays overridable (set it before the launch to win over the bundle).
-  if [ "${EXO_DSV41_PREFILL_FAST:-0}" = "1" ]; then
+  if [ "${EXO_DSV41_PREFILL_FAST:-1}" = "1" ]; then
     : "${DSV41_HIER_FUSED_COARSE:=1}"
     : "${DSV41_HIER_EXACT_KERNEL:=1}"
     : "${DSV41_HIER_CAND_KERNEL:=1}"

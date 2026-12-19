@@ -1985,7 +1985,8 @@ def apply_chat_template(
             )
 
     prompt = render_chat_template(tokenizer, messages, task_params)
-    logger.debug(prompt)
+    # The full prompt used to be logged here: at a 491K-token context that is 1.5 MB of text formatted and written (twice) per request, ~30 ms on the request's critical path and ~3 MB of log per turn.
+    logger.debug(f"chat template rendered: {len(prompt)} chars; head={prompt[:200]!r} tail={prompt[-200:]!r}")
 
     return prompt
 

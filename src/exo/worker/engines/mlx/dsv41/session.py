@@ -474,6 +474,8 @@ def engine_prefill(
     nchunks = 0
     last_taps = None
     _prefill_mem_every = max(0, _read_int_env("EXO_DSV41_PREFILL_MEM", 0))
+    _ph = [0.0] * 8                              # wall/gpu seconds: model(), mx.eval(handle), taps_cb, progress (logged as [PREFILLPHASES] when EXO_DSV41_PREFILL_MEM is on)
+    _gn = lambda: int(mx.metal.gpu_time_ns()) if _prefill_mem_every else 0  # noqa: E731
     try:
         _gpu0_ns = int(mx.metal.gpu_time_ns())          # MLX_GPU_TIME=1: GPU-busy time of the prefill (wall - gpu = host / allocator / driver wait)
     except Exception:  # noqa: BLE001
@@ -517,6 +519,7 @@ def engine_prefill(
             stop = min(done + step, total)
             piece = ids_mx[:, done:stop]
             last = stop == total
+            _t0, _g0 = time.perf_counter(), _gn()
             res = model(
                 piece,
                 cache,
@@ -524,16 +527,25 @@ def engine_prefill(
                 return_taps=want_taps,
                 argmax=argmax if last else False,
             )
+            _t1, _g1 = time.perf_counter(), _gn()
             handle, taps = res if isinstance(res, tuple) else (res, None)
             if taps is not None and taps_out is not None:
                 taps_out.append(taps)
                 last_taps = taps
             mx.eval(handle, *(taps.values() if taps else []))
+            _t2, _g2 = time.perf_counter(), _gn()
             if taps_cb is not None and taps is not None:
                 # Per-chunk draft feed: BEFORE the caller's progress point (and
                 # therefore before any checkpoint it drives), so the draft window
                 # sits at the same row as the body cache at that boundary.
                 taps_cb(taps)
+            _t3, _g3 = time.perf_counter(), _gn()
+            _ph[0] += _t1 - _t0
+            _ph[1] += (_g1 - _g0) / 1e9
+            _ph[2] += _t2 - _t1
+            _ph[3] += (_g2 - _g1) / 1e9
+            _ph[4] += _t3 - _t2
+            _ph[5] += (_g3 - _g2) / 1e9
             if last:
                 out = handle
             done = stop
@@ -547,10 +559,18 @@ def engine_prefill(
                     + (f" {_compile_trace.line(_ct_prev)}" if _ct_prev is not None else "")
                 )
             if progress is not None:
+                _t4, _g4 = time.perf_counter(), _gn()
                 progress(nchunks, done, time.perf_counter() - t0)
+                _ph[6] += time.perf_counter() - _t4
+                _ph[7] += (_gn() - _g4) / 1e9
     finally:
         model._fence_every = fence_prev if fence_prev is not None else 0
         model._fence_hook = hook_prev
+    if _prefill_mem_every:
+        logger.info(
+            f"[PREFILLPHASES] rows={total} total={time.perf_counter() - t0:.2f}s | model() wall={_ph[0]:.2f}s gpu={_ph[1]:.2f}s | mx.eval(handle) wall={_ph[2]:.2f}s gpu={_ph[3]:.2f}s | "
+            f"taps_cb (draft feed + checkpoint) wall={_ph[4]:.2f}s gpu={_ph[5]:.2f}s | progress wall={_ph[6]:.2f}s gpu={_ph[7]:.2f}s"
+        )
     if layer_prof is not None:
         if _prof_mode in ("split", "split2"):
             from mlx_lm.models.deepseek_v41 import model as _dsv41_model
