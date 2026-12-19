@@ -286,6 +286,7 @@ class _LayerProf:
         self.model = model
         self.inner = inner
         self.rows: list[tuple[int, float, float]] = []
+        self.split_rows: list[tuple[int, str, float, float]] = []
         self.t = time.perf_counter()
         self.g = self._gpu()
 
@@ -302,6 +303,12 @@ class _LayerProf:
         self.t, self.g = t, g
         if self.inner is not None:
             self.inner()
+
+    def split(self, layer: int, part: str) -> None:
+        """Called by the model right after the attention / FFN half of ``layer`` was evaluated (EXO_PREFILL_LAYER_PROF=split)."""
+        t, g = time.perf_counter(), self._gpu()
+        self.split_rows.append((layer, part, t - self.t, (g - self.g) / 1e9))
+        self.t, self.g = t, g
 
     def _kind(self, layer_id: int) -> str:
         try:
@@ -327,6 +334,15 @@ class _LayerProf:
         lines = [
             f"[LAYERPROF] rows={rows} fences={len(self.rows)} prefill wall={wall_s:.2f}s gpu={gpu_s:.2f}s | inside fences wall={fw:.2f}s gpu={fg:.2f}s | outside (embed/head/tail) wall={wall_s - fw:.2f}s gpu={gpu_s - fg:.2f}s"
         ]
+        if self.split_rows:
+            sp: dict[tuple[int, str], list[float]] = {}
+            for layer, part, wall, gpu in self.split_rows:
+                a = sp.setdefault((layer, part), [0.0, 0.0, 0.0])
+                a[0] += wall
+                a[1] += gpu
+                a[2] += 1
+            for (layer, part), (w, g, n) in sorted(sp.items(), key=lambda kv: (kv[0][0], kv[0][1] != "attn")):
+                lines.append(f"[LAYERPROF] L{layer:02d}.{part} {self._kind(layer):<16} n={int(n)} wall={w * 1000:8.1f} ms gpu={g * 1000:8.1f} ms gap={(w - g) * 1000:7.1f} ms ({100 * g / max(w, 1e-9):4.0f}% busy)")
         for layer in sorted(agg):
             w, g, n = agg[layer]
             lines.append(f"[LAYERPROF] L{layer:02d} {self._kind(layer):<16} n={int(n)} wall={w * 1000:8.1f} ms gpu={g * 1000:8.1f} ms gap={(w - g) * 1000:7.1f} ms ({100 * g / max(w, 1e-9):4.0f}% busy)")
@@ -460,8 +476,13 @@ def engine_prefill(
     fence_prev = getattr(model, "_fence_every", None)
     hook_prev = getattr(model, "_fence_hook", None)  # pyright: ignore[reportAny]
     model._fence_every = _fence_eff
-    layer_prof = _LayerProf(model, fence_hook) if (_fence_eff > 0 and os.environ.get("EXO_PREFILL_LAYER_PROF", "") in ("1", "true", "on")) else None
+    _prof_mode = os.environ.get("EXO_PREFILL_LAYER_PROF", "")
+    layer_prof = _LayerProf(model, fence_hook) if (_fence_eff > 0 and _prof_mode in ("1", "true", "on", "split")) else None
     model._fence_hook = layer_prof if layer_prof is not None else fence_hook
+    if layer_prof is not None and _prof_mode == "split":
+        from mlx_lm.models.deepseek_v41 import model as _dsv41_model
+
+        _dsv41_model.set_split_hook(layer_prof.split)
     try:
         while done < total:
             offset: int = int(cache.offset)
@@ -520,6 +541,10 @@ def engine_prefill(
         model._fence_every = fence_prev if fence_prev is not None else 0
         model._fence_hook = hook_prev
     if layer_prof is not None:
+        if _prof_mode == "split":
+            from mlx_lm.models.deepseek_v41 import model as _dsv41_model
+
+            _dsv41_model.set_split_hook(None)
         layer_prof.report(total, time.perf_counter() - t0, (int(mx.metal.gpu_time_ns()) - _gpu0_ns) / 1e9 if _gpu0_ns else 0.0)
     if getattr(model, "_fence_hook_failed", False):  # pyright: ignore[reportAny]
         # The model-side wrapper latches this after a hook bug (it disables the

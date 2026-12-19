@@ -85,14 +85,15 @@ from exo.shared.types.worker.runner_response import (
 from exo.utils.channels import MpReceiver, MpSender
 from exo.worker.disaggregated.server import PrefillRequest
 from exo.worker.engines.base import Engine
-from exo.worker.engines.mlx.cache import encode_prompt
 from exo.worker.engines.mlx.constants import MAX_TOKENS
 from exo.worker.engines.mlx.dsv41 import (
     collective_wait,
+    gpu_prewarm,
     kv_remat,
     kv_touch,
     memory_levers,
     opsbuf,
+    prompt_encoding,
     sync_cadence,
 )
 from exo.worker.engines.mlx.dsv41.agreement import RankAgreement
@@ -1103,6 +1104,8 @@ class Dsv41Engine(Engine):
                 # §G3 step 1: a shutdown is armed; do not start a new turn.
                 return
             task = self._agreement.queue.popleft()
+            # Ramp the GPU clock while the CPU renders and tokenizes this request's prompt (EXO_DSV41_PREWARM_MS, default 150; 0 = off): see gpu_prewarm.py.
+            gpu_prewarm.PREWARM.kick()
             try:
                 self._active = self._start(task)
             except Dsv41InvalidRequest as e:
@@ -1459,11 +1462,19 @@ class Dsv41Engine(Engine):
                 f"{prompt_len} tokens, span(s)={image_spans(image_inputs)}"
             )
         else:
-            prompt_tokens = encode_prompt(tokenizer, prompt)
-            prompt_len = int(prompt_tokens.shape[0])
-            # .tolist() converts in one call; iterating an mx.array and int()-ing
-            # each element costs ~0.17 s per 16K prompt (identical list).
-            tokens_list = [int(t) for t in prompt_tokens.tolist()]
+            # Incremental tokenization (EXO_DSV41_INC_TOKENIZE, default on): the conversation is encoded in segments that end at the chat markers, and only the segments that are new since the
+            # previous request are tokenized (0.45 s -> ~0.04 s for a 491K-token prompt); the ids equal ``tokenizer.encode(prompt, add_special_tokens=False)`` -- see prompt_encoding.py.
+            _tok_t0 = time.perf_counter()
+            _ids = prompt_encoding.encode_text(tokenizer, prompt)
+            prompt_tokens = mx.array(_ids)
+            prompt_len = int(_ids.shape[0])
+            # one tolist() call; iterating an mx.array and int()-ing each element costs ~0.17 s per 16K prompt (identical list).
+            tokens_list = _ids.tolist()
+            _segs, _hits, _chars = prompt_encoding.last_stats()
+            logger.info(
+                f"[DSV41] tokenize: {prompt_len} tokens in {(time.perf_counter() - _tok_t0) * 1e3:.0f} ms "
+                f"({_segs} segments, {_hits} cached, {_chars} chars encoded, incremental={'on' if prompt_encoding.enabled() else 'off'})"
+            )
         if prompt_len == 0:
             raise ValueError("DSV4.1: empty prompt after chat templating")
         if params.max_output_tokens is None:
