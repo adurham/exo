@@ -31,9 +31,23 @@ def residency_freeze_requested() -> bool:
     return os.environ.get("EXO_DSV41_RESIDENCY_FREEZE", "").strip().lower() in _ON
 
 
+def residency_freeze_point() -> str:
+    """Where the freeze happens: ``load`` (default; right after the weights are evaluated, so ONLY weights are in the set) or ``warmup`` (after the warmup generation, which also pins the ~4 GB of
+    warmup-session buffers: when those are freed later the set's headroom reopens and later allocations get inserted again). ``EXO_DSV41_RESIDENCY_FREEZE_AT``."""
+    raw = os.environ.get("EXO_DSV41_RESIDENCY_FREEZE_AT", "load").strip().lower()
+    return "warmup" if raw == "warmup" else "load"
+
+
 def residency_sets_enabled() -> bool:
     """MLX's own gate: residency sets exist only when ``MLX_RESIDENCY_SETS=1`` (this fork disables them otherwise)."""
     return os.environ.get("MLX_RESIDENCY_SETS", "") == "1"
+
+
+def freeze_residency_at(site: str, mx_mod: Any, log: Callable[[str], None] | None = None) -> tuple[int, int] | None:
+    """``freeze_residency`` when ``site`` ("load" or "warmup") is the configured freeze point, else a no-op (each site calls this; only one acts)."""
+    if site != residency_freeze_point():
+        return None
+    return freeze_residency(mx_mod, log)
 
 
 def freeze_residency(mx_mod: Any, log: Callable[[str], None] | None = None) -> tuple[int, int] | None:

@@ -41,6 +41,7 @@ from exo.worker.engines.mlx.dsv41.expert_stream import (
     streamed_experts,
 )
 from exo.worker.engines.mlx.utils_mlx import get_tokenizer, set_wired_limit_for_model
+from exo.worker.engines.mlx.dsv41 import memory_levers
 from exo.worker.runner.bootstrap import logger
 
 #: Build only these layers (comma-separated) instead of the full stack. The
@@ -212,6 +213,8 @@ def load_dsv41(
         f"[DSV41] body loaded in {load_seconds:.1f}s: {', '.join(notes)}; "
         f"active={mx.get_active_memory() / 1e9:.1f} GB"
     )
+    # Residency pin (EXO_DSV41_RESIDENCY_FREEZE=1 with MLX_RESIDENCY_SETS=1; default off): freeze the set NOW, while only the weights exist -- see memory_levers.py.
+    memory_levers.freeze_residency_at("load", mx, logger.info)
     return Dsv41Loaded(
         model=model,
         tokenizer=tokenizer,

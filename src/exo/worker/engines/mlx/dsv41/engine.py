@@ -927,7 +927,7 @@ class Dsv41Engine(Engine):
         )
         mx.clear_cache()
         # Residency freeze (EXO_DSV41_RESIDENCY_FREEZE=1 with MLX_RESIDENCY_SETS=1; default off): keep the weights pinned in their residency set and stop the set growing -- see memory_levers.py.
-        memory_levers.freeze_residency(mx, logger.info)
+        memory_levers.freeze_residency_at("warmup", mx, logger.info)
 
     def submit(self, task: GenerationTask) -> None:
         assert isinstance(task, TextGeneration)

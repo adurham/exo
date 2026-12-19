@@ -83,3 +83,26 @@ def test_freeze_never_raises(monkeypatch: pytest.MonkeyPatch) -> None:
     msgs: list[str] = []
     assert ml.freeze_residency(_FakeMx(1, fail=True), msgs.append) is None
     assert msgs and "failed" in msgs[0]
+
+
+def test_freeze_point_defaults_to_load_and_only_the_configured_site_acts(monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setenv("EXO_DSV41_RESIDENCY_FREEZE", "1")
+    monkeypatch.setenv("MLX_RESIDENCY_SETS", "1")
+    monkeypatch.delenv("EXO_DSV41_RESIDENCY_FREEZE_AT", raising=False)
+    assert ml.residency_freeze_point() == "load"
+    fake = _FakeMx(105_700_000_000)
+    assert ml.freeze_residency_at("warmup", fake) is None and fake.calls == []        # the warmup call-site stands down
+    assert ml.freeze_residency_at("load", fake) == (125_830_000_000, 105_700_000_000)
+    assert fake.calls == [105_700_000_000]
+
+
+def test_freeze_point_can_be_the_warmup_and_junk_falls_back_to_load(monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setenv("EXO_DSV41_RESIDENCY_FREEZE", "1")
+    monkeypatch.setenv("MLX_RESIDENCY_SETS", "1")
+    monkeypatch.setenv("EXO_DSV41_RESIDENCY_FREEZE_AT", "warmup")
+    assert ml.residency_freeze_point() == "warmup"
+    fake = _FakeMx(109_840_000_000)
+    assert ml.freeze_residency_at("load", fake) is None and fake.calls == []
+    assert ml.freeze_residency_at("warmup", fake) == (125_830_000_000, 109_840_000_000)
+    monkeypatch.setenv("EXO_DSV41_RESIDENCY_FREEZE_AT", "later")
+    assert ml.residency_freeze_point() == "load"

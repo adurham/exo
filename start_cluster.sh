@@ -3001,6 +3001,7 @@ for NODE in "${NODES[@]}"; do
   # Metal residency sets are DISABLED in this MLX fork unless MLX_RESIDENCY_SETS=1 (Apple's IOGPUMetalResidencySet aborted inside add/removeAllocation in long decodes, 2026-06). Pass the knobs
   # through for A/B (diagnostic, default off): MLX_RESIDENCY_SET_MAX_PCT (per-set size, % of the recommended working set, default 5), MLX_RESIDENCY_DEBUG, MLX_METAL_RESIDENCY_REFRESH_INTERVAL_MS.
   [ -n "${EXO_DSV41_RESIDENCY_FREEZE:-}" ] && EXO_ENV="$EXO_ENV EXO_DSV41_RESIDENCY_FREEZE=$EXO_DSV41_RESIDENCY_FREEZE"    # with MLX_RESIDENCY_SETS=1: after warmup lower the wired limit to the active bytes (freezes the sets)
+  [ -n "${EXO_DSV41_RESIDENCY_FREEZE_AT:-}" ] && EXO_ENV="$EXO_ENV EXO_DSV41_RESIDENCY_FREEZE_AT=$EXO_DSV41_RESIDENCY_FREEZE_AT"    # load (default: pin only the weights) | warmup
   [ -n "${EXO_DSV41_RESIDENCY_FREEZE_MARGIN_MB:-}" ] && EXO_ENV="$EXO_ENV EXO_DSV41_RESIDENCY_FREEZE_MARGIN_MB=$EXO_DSV41_RESIDENCY_FREEZE_MARGIN_MB"
   [ -n "${MLX_RESIDENCY_SETS:-}" ] && EXO_ENV="$EXO_ENV MLX_RESIDENCY_SETS=$MLX_RESIDENCY_SETS"
   [ -n "${MLX_RESIDENCY_SET_MAX_PCT:-}" ] && EXO_ENV="$EXO_ENV MLX_RESIDENCY_SET_MAX_PCT=$MLX_RESIDENCY_SET_MAX_PCT"
