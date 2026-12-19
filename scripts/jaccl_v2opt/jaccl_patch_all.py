@@ -197,6 +197,8 @@ text = once(text, "      zero_recv_buffer(rb);\n      pool_connections_[peer].po
       pool_connections_[peer].post_recv(
           rb, make_wr_id(0, POOL_RECV_WR, buff, peer));
       return progress;''', "v2 consume_pool zero")
+# the ENTER log line (first 8 calls of the process) also reports the active MLX_JACCL_V2_OPT, so a runner log shows whether the patched library is the one loaded
+text = once(text, '"num_chunks=%d small=%d\\n",\n          rank_, call_id, (long long)total_bytes, sz, num_chunks, small ? 1 : 0);', '"num_chunks=%d small=%d opt=%d\\n",\n          rank_, call_id, (long long)total_bytes, sz, num_chunks, small ? 1 : 0, jaccl_v2_opt());', "ENTER log opt")
 # final reduce + phase stamps
 text = once(text, "    reduce_op(reinterpret_cast<T*>(asm_data), out_ptr, size);", '''    const uint64_t _ph2 = mach_absolute_time();
     if (jaccl_v2_opt() & 4) {

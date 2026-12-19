@@ -11,6 +11,7 @@ from anyio import (
     move_on_after,
     sleep_forever,
 )
+import zstandard
 from exo_rs import (
     FromSwarm,
     NetworkingHandle,
@@ -25,6 +26,34 @@ from exo.utils.task_group import TaskGroup
 
 from .connection_message import ConnectionMessage
 from .topics import CONNECTION_MESSAGES, PublishPolicy, TypedTopic
+
+
+# Wire compression of large topic payloads. A 491K-token agent turn is a ~2.7 MB TextGeneration command (the conversation text appears twice: ``input`` and ``chat_template_messages``) that the master
+# publishes to every node over the Tailscale-addressed zenoh link, which moves ~15 MB/s: ~190 ms before the second rank even sees the request, and the ranks start the prefill together. zstd level 9 (long
+# window, so the duplicated half costs almost nothing) makes it ~8x smaller for ~12 ms of CPU. Messages are JSON, so a leading NUL marks a compressed one; anything else is read as before.
+# EXO_ROUTER_COMPRESS_MIN_BYTES=0 turns it off -- on EVERY node (a node that does not know the format drops the message as unreadable).
+_COMPRESS_MIN_BYTES = int(os.environ.get("EXO_ROUTER_COMPRESS_MIN_BYTES", str(256 * 1024)))
+_ZMAGIC = b"\x00ZS1"
+_ZCOMPRESSOR = zstandard.ZstdCompressor(level=9)
+_ZDECOMPRESSOR = zstandard.ZstdDecompressor()
+
+
+def wire_pack(data: bytes) -> bytes:
+    """Compress a large serialized message for the network; small ones (and ones that do not shrink) stay as they are."""
+    if _COMPRESS_MIN_BYTES <= 0 or len(data) < _COMPRESS_MIN_BYTES:
+        return data
+    packed = _ZMAGIC + _ZCOMPRESSOR.compress(data)
+    return packed if len(packed) < len(data) else data
+
+
+def wire_unpack(data: bytes) -> bytes:
+    """Inverse of :func:`wire_pack`; raises ``ValueError`` for a compressed message that cannot be decompressed."""
+    if data[: len(_ZMAGIC)] != _ZMAGIC:
+        return data
+    try:
+        return _ZDECOMPRESSOR.decompress(data[len(_ZMAGIC) :])
+    except zstandard.ZstdError as error:
+        raise ValueError(f"corrupt compressed message: {error}") from error
 
 
 # A significant current limitation of the TopicRouter is that it is not capable
@@ -90,7 +119,7 @@ class TopicRouter[T: FrozenModel]:
         if not self.senders:
             return
         try:
-            item = self.topic.deserialize(data)
+            item = self.topic.deserialize(wire_unpack(data))
         except ValueError as error:
             # A message this node can't read (from a buggy or different version of exo) is
             # dropped: letting the error out would stop the node's whole receive loop
@@ -106,7 +135,7 @@ class TopicRouter[T: FrozenModel]:
     async def _send_out(self, item: T):
         logger.trace(f"TopicRouter {self.topic.topic} sending {item}")
         await self.networking_sender.send(
-            (str(self.topic.topic), self.topic.serialize(item))
+            (str(self.topic.topic), wire_pack(self.topic.serialize(item)))
         )
 
 

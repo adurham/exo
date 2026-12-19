@@ -2081,6 +2081,8 @@ for NODE in "${NODES[@]}"; do
   : "${MLX_JACCL_RELIABLE_INFLIGHT:=8}"
   [ -n "${MLX_JACCL_RELIABLE_INFLIGHT:-}" ] && EXO_ENV="$EXO_ENV MLX_JACCL_RELIABLE_INFLIGHT=$MLX_JACCL_RELIABLE_INFLIGHT"
   # MLX_JACCL_V2_OPT: bitmask (default 0 = unchanged) of the reliable_all_reduce_v2 CPU-traffic optimizations of the rebuilt libjaccl: 1 persistent assembly buffer, 2 header-only re-arm zeroing, 4 multi-threaded bulk copy / reduce.
+  # With the delta-prefill bundle on, the patched libjaccl (scripts/jaccl_v2opt/install.sh) runs with MLX_JACCL_V2_OPT=7 (the stock library ignores the variable).
+  if [ "${EXO_DSV41_PREFILL_FAST:-1}" = "1" ]; then : "${MLX_JACCL_V2_OPT:=7}"; fi
   [ -n "${MLX_JACCL_V2_OPT:-}" ] && EXO_ENV="$EXO_ENV MLX_JACCL_V2_OPT=$MLX_JACCL_V2_OPT"
   # MLX_JACCL_DATA_RECV_POOL: gates the standing pre-posted recv pool on the
   # data QP (Sections 52/64). The C++ reads it via std::getenv and its own
@@ -2884,6 +2886,8 @@ for NODE in "${NODES[@]}"; do
   # EXO_DSV41_PREFILL_FAST (default ON since the 120K quality battery A/B passed 2026-12-19: needles 6/6, tools 10/10, identical single pre-existing prose DIRTY in both arms; set 0 for the old baseline): the delta-prefill bundle measured on the two-Studio lane at 491K (1773-1876 row deltas: 8.74 s -> ~7.1 s, 209 -> ~257 tok/s):
   # the fused indexer coarse score + the two one-dispatch indexer kernels (-1.2 s; selections equal the exact fp32 oracle on real dumps but the output text is NOT bit-identical), the 64-deep MoE GEMM stage
   # (EXL3_MM_SEG=v27, bit-identical, -4.7% of the expert GEMMs), the C engram row gather with 128 pool workers (bit-identical, removes the layer-1 engram stall) and the radix top-k kernel.
+  # Since the sparse-attention work (2026-12-19): the fused prefill sparse-attention kernels (DSV41_SPARSE_PREFILL_KERNEL, fp32 summation order differs: 120K battery REVIEW, no hard failure), the fused MoE
+  # top-k combine (bit-identical), the fused coarse-score block-max epilogue (bit-identical) and MLX_JACCL_V2_OPT=7 (bit-identical, needs the patched libjaccl).
   # Every knob stays overridable (set it before the launch to win over the bundle).
   if [ "${EXO_DSV41_PREFILL_FAST:-1}" = "1" ]; then
     : "${DSV41_HIER_FUSED_COARSE:=1}"
@@ -2894,6 +2898,9 @@ for NODE in "${NODES[@]}"; do
     : "${DSV41_ENGRAM_POOL_WORKERS:=128}"
     : "${DSV41_ENGRAM_SLICES:=128}"
     : "${DSV41_TOPK_KERNEL:=1}"
+    : "${DSV41_SPARSE_PREFILL_KERNEL:=1}"
+    : "${DSV41_MOE_COMBINE_KERNEL:=1}"
+    : "${DSV41_HIER_FUSED_BM:=1}"
   fi
   # EXL3 PREFILL kernels (A/B knobs, engine defaults unchanged): EXL3_MM_SEG=v19c|v19d|v19e picks the segmented MoE GEMM variant (v19e hoists the A-fragment loads ahead of the mma chain),
   # EXL3_MM_MAX_ROWS the gather_mm crossover, EXL3_FUSED_ROW_LIMIT the row count up to which a dense EXL3Linear runs the fused trellis GEMM instead of decode_full + matmul.
