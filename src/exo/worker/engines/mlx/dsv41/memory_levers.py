@@ -66,6 +66,12 @@ def freeze_clear_enabled() -> bool:
     return os.environ.get("EXO_DSV41_RESIDENCY_FREEZE_CLEAR", "").strip().lower() in _ON
 
 
+def freeze_diag_enabled() -> bool:
+    """``EXO_DSV41_RESIDENCY_FREEZE_DIAG``: default OFF. Adds the model's parameter bytes to the freeze log (they cover only the ~3 GB of registered parameters, not the trellis weights, so the number
+    is of little use) and keeps ``model.parameters()`` out of the load path unless asked: the pin runs that executed it were slower."""
+    return os.environ.get("EXO_DSV41_RESIDENCY_FREEZE_DIAG", "").strip().lower() in _ON
+
+
 def param_bytes(model: Any) -> int | None:
     """Bytes of the model's parameter arrays (diagnostic for the freeze log: active bytes far above this mean non-weight buffers are in the set); ``None`` if it cannot be computed."""
     try:
