@@ -3095,6 +3095,12 @@ for NODE in "${NODES[@]}"; do
   [ -n "${DSV41_DUMP_INDEXER_MIN_ROWS:-}" ] && EXO_ENV="$EXO_ENV DSV41_DUMP_INDEXER_MIN_ROWS=$DSV41_DUMP_INDEXER_MIN_ROWS"
   [ -n "${DSV41_DUMP_INDEXER_MIN_KEYS:-}" ] && EXO_ENV="$EXO_ENV DSV41_DUMP_INDEXER_MIN_KEYS=$DSV41_DUMP_INDEXER_MIN_KEYS"
   [ -n "${DSV41_DUMP_INDEXER_MAX_CALLS:-}" ] && EXO_ENV="$EXO_ENV DSV41_DUMP_INDEXER_MAX_CALLS=$DSV41_DUMP_INDEXER_MAX_CALLS"
+  # Engram table reads (mlx-lm exl3_build.LazyEngramTable): a deep prefill lookup waits ~0.4 s at layer 1 for ~88K small SSD preads. POOL_WORKERS / SLICES deepen the read queue, ADVISE_PREFILL=1 asks the kernel for
+  # every row up front, PF_LOG=1 prints one "[ENGRAM-PF] ... wait_ms= age_ms= read_ms=" line per prefill lookup (all default off / unchanged).
+  [ -n "${DSV41_ENGRAM_POOL_WORKERS:-}" ] && EXO_ENV="$EXO_ENV DSV41_ENGRAM_POOL_WORKERS=$DSV41_ENGRAM_POOL_WORKERS"
+  [ -n "${DSV41_ENGRAM_SLICES:-}" ] && EXO_ENV="$EXO_ENV DSV41_ENGRAM_SLICES=$DSV41_ENGRAM_SLICES"
+  [ -n "${DSV41_ENGRAM_ADVISE_PREFILL:-}" ] && EXO_ENV="$EXO_ENV DSV41_ENGRAM_ADVISE_PREFILL=$DSV41_ENGRAM_ADVISE_PREFILL"
+  [ -n "${DSV41_ENGRAM_PF_LOG:-}" ] && EXO_ENV="$EXO_ENV DSV41_ENGRAM_PF_LOG=$DSV41_ENGRAM_PF_LOG"
   # DSV41_ASYNC_EVAL: mlx-lm's mx.async_eval pipelining in the v41 forward
   # (read at import; default 1). Forwarded for the prefill-bubble A/B.
   # Audited: no stale value.
