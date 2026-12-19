@@ -3075,6 +3075,12 @@ for NODE in "${NODES[@]}"; do
   [ -n "${DSV41_SPARSE_PREFILL_CHUNK:-}" ] && EXO_ENV="$EXO_ENV DSV41_SPARSE_PREFILL_CHUNK=$DSV41_SPARSE_PREFILL_CHUNK"
   [ -n "${DSV41_SPARSE_COLSPLIT:-}" ] && EXO_ENV="$EXO_ENV DSV41_SPARSE_COLSPLIT=$DSV41_SPARSE_COLSPLIT"
   [ -n "${DSV41_SPARSE_ASYNC_FENCE:-}" ] && EXO_ENV="$EXO_ENV DSV41_SPARSE_ASYNC_FENCE=$DSV41_SPARSE_ASYNC_FENCE"
+  # Lagged strip evaluation (mlx-lm lagged_eval.py; default 0 = the old blocking mx.eval per strip): DSV41_LAG_COARSE / DSV41_LAG_CAND / DSV41_LAG_EXACT pipeline the indexer's coarse, consumer-coarse and
+  # exact re-score loops, DSV41_SPARSE_LAG the sparse-attention query-tile fence (unset = legacy). Depth N keeps the next N strips queued while the host waits; N+1 strips' transients are alive. Bit-identical.
+  [ -n "${DSV41_LAG_COARSE:-}" ] && EXO_ENV="$EXO_ENV DSV41_LAG_COARSE=$DSV41_LAG_COARSE"
+  [ -n "${DSV41_LAG_CAND:-}" ] && EXO_ENV="$EXO_ENV DSV41_LAG_CAND=$DSV41_LAG_CAND"
+  [ -n "${DSV41_LAG_EXACT:-}" ] && EXO_ENV="$EXO_ENV DSV41_LAG_EXACT=$DSV41_LAG_EXACT"
+  [ -n "${DSV41_SPARSE_LAG:-}" ] && EXO_ENV="$EXO_ENV DSV41_SPARSE_LAG=$DSV41_SPARSE_LAG"
   # DSV41_ASYNC_EVAL: mlx-lm's mx.async_eval pipelining in the v41 forward
   # (read at import; default 1). Forwarded for the prefill-bubble A/B.
   # Audited: no stale value.
