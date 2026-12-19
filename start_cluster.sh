@@ -2879,6 +2879,11 @@ for NODE in "${NODES[@]}"; do
   [ -n "${EXL3_MOE_DEDUP:-}" ] && EXO_ENV="$EXO_ENV EXL3_MOE_DEDUP=$EXL3_MOE_DEDUP"
   [ -n "${EXL3_MOE_DEDUP_PARTS:-}" ] && EXO_ENV="$EXO_ENV EXL3_MOE_DEDUP_PARTS=$EXL3_MOE_DEDUP_PARTS"
   [ -n "${EXL3_MOE_DEDUP_ROWS:-}" ] && EXO_ENV="$EXO_ENV EXL3_MOE_DEDUP_ROWS=$EXL3_MOE_DEDUP_ROWS"
+  # EXL3 PREFILL kernels (A/B knobs, engine defaults unchanged): EXL3_MM_SEG=v19c|v19d|v19e picks the segmented MoE GEMM variant (v19e hoists the A-fragment loads ahead of the mma chain),
+  # EXL3_MM_MAX_ROWS the gather_mm crossover, EXL3_FUSED_ROW_LIMIT the row count up to which a dense EXL3Linear runs the fused trellis GEMM instead of decode_full + matmul.
+  [ -n "${EXL3_MM_SEG:-}" ] && EXO_ENV="$EXO_ENV EXL3_MM_SEG=$EXL3_MM_SEG"
+  [ -n "${EXL3_MM_MAX_ROWS:-}" ] && EXO_ENV="$EXO_ENV EXL3_MM_MAX_ROWS=$EXL3_MM_MAX_ROWS"
+  [ -n "${EXL3_FUSED_ROW_LIMIT:-}" ] && EXO_ENV="$EXO_ENV EXL3_FUSED_ROW_LIMIT=$EXL3_FUSED_ROW_LIMIT"
   # DSV41_ENGRAM_STATS=N (diagnostic, default off): log every N engram lookups per table how long the layer waited for the prefetched row read.
   [ -n "${DSV41_ENGRAM_STATS:-}" ] && EXO_ENV="$EXO_ENV DSV41_ENGRAM_STATS=$DSV41_ENGRAM_STATS"
   [ -n "${DSV41_ENGRAM_AB:-}" ] && EXO_ENV="$EXO_ENV DSV41_ENGRAM_AB=$DSV41_ENGRAM_AB"
