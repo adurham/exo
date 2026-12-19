@@ -62,6 +62,20 @@ async def fetch_image_url(url: str) -> Base64Image:
         return Base64Image(base64.b64encode(data).decode("ascii"))
 
 
+def normalize_reasoning_pad(reasoning: str | None) -> str | None:
+    """A whitespace-only ``reasoning_content`` is the model's EMPTY reasoning.
+
+    Some clients (Hermes among them: 18K of its 174K stored assistant turns) send a single space as ``reasoning_content`` on turns where the model produced no reasoning, for providers that
+    insist on the field. The DeepSeek-V4 template renders an assistant turn after the last user message as ``<reasoning></think>``, so the pad turns the model's generated ``</think>`` into
+    ``" </think>"``: the re-rendered conversation no longer matches the tokens the engine generated (and cached) at that turn, and the session cache must roll back to its previous checkpoint
+    and re-prefill from there -- up to 2047 rows of old context (~7 s at 491K) for a turn that added a handful of tokens. Treating the pad as the empty string renders exactly what was generated.
+    Real reasoning (anything with a non-whitespace character) and ``None`` are untouched.
+    """
+    if reasoning is not None and reasoning != "" and not reasoning.strip():
+        return ""
+    return reasoning
+
+
 async def chat_request_to_text_generation(
     request: ChatCompletionRequest,
 ) -> TextGenerationTaskParams:
@@ -173,12 +187,14 @@ async def chat_request_to_text_generation(
                     "content": multimodal_content,
                 }
                 if msg.reasoning_content is not None:
-                    multimodal_msg["reasoning_content"] = msg.reasoning_content
+                    multimodal_msg["reasoning_content"] = normalize_reasoning_pad(msg.reasoning_content)
                 chat_template_messages.append(multimodal_msg)
                 continue
             msg_copy = msg.model_copy(update={"content": content})
 
             dumped: dict[str, Any] = msg_copy.model_dump(exclude_none=True)
+            if "reasoning_content" in dumped:
+                dumped["reasoning_content"] = normalize_reasoning_pad(dumped["reasoning_content"])
             chat_template_messages.append(dumped)
 
     resolved_effort, resolved_thinking = resolve_reasoning_params(

@@ -91,6 +91,8 @@ EXO_UV_FROZEN_FLAG=""
 : "${DSV41_SNAP_ZERO_LATENTS:=1}"
 : "${DSV41_INDEXER_CAND_GATHER:=1}"
 : "${DSV41_INDEXER_FUSED_SCORE:=1}"
+: "${DSV41_INDEXER_QSPLIT:=1}"           # PREFILL: each TP rank scores/top-ks half of the chunk's query rows, one small padded int32 all_sum per index layer rebuilds the selection: 3 probes x 2 shas identical, a 1.8K-row delta at 491K prefills in 8.6 s instead of 11.5
+: "${DSV41_INDEXER_QSPLIT_UNEVEN:=1}"    # ... for ODD row counts too (rank 0 takes ceil(n/2)); without it the split depended on the parity of the delta
 : "${DSV41_INDEXER_QSPLIT_DECODE:=1}"   # each TP rank indexes ceil(n/2) of the verify rows + one small all_sum per index layer: bit-identical, round p50 -2.7 ms @491K
 # EXL3_MOE_DEDUP: gate+up MoE decode shares one trellis decode across the verify rows that chose the same expert. LOSSLESS (bit-identical outputs: 3 GPU tests + the
 # 491K code / prose / agent probes hash-identical in the engine); round p50 111.0 -> 107.0 ms at 491K. =0 restores the stock kernels.
@@ -2143,6 +2145,9 @@ for NODE in "${NODES[@]}"; do
   EXO_ENV="$EXO_ENV EXO_BATCHED_PREFILL_RENDEZVOUS_MS=$EXO_BATCHED_PREFILL_RENDEZVOUS_MS"
   [ -n "$EXO_PROFILER" ] && EXO_ENV="$EXO_ENV EXO_PROFILER=$EXO_PROFILER"
   [ -n "$EXO_PROFILER_SYNC_SPANS" ] && EXO_ENV="$EXO_ENV EXO_PROFILER_SYNC_SPANS=$EXO_PROFILER_SYNC_SPANS"
+  # EXO_PROFILER_DECODE_EVERY=N (engine default 32): dump + reset the decode span table every N rounds; EXO_PROFILER_PREFILL_DUMP=1: dump the span table accumulated by the turn's prefill at round 1 (attribution runs only).
+  [ -n "${EXO_PROFILER_DECODE_EVERY:-}" ] && EXO_ENV="$EXO_ENV EXO_PROFILER_DECODE_EVERY=$EXO_PROFILER_DECODE_EVERY"
+  [ -n "${EXO_PROFILER_PREFILL_DUMP:-}" ] && EXO_ENV="$EXO_ENV EXO_PROFILER_PREFILL_DUMP=$EXO_PROFILER_PREFILL_DUMP"
   [ -n "${EXO_DSV41_CACHE_PROFILE:-}" ] && EXO_ENV="$EXO_ENV EXO_DSV41_CACHE_PROFILE=$EXO_DSV41_CACHE_PROFILE"
   [ -n "${EXO_DSV41_PREFILL_TAPS_LIST:-}" ] && EXO_ENV="$EXO_ENV EXO_DSV41_PREFILL_TAPS_LIST=$EXO_DSV41_PREFILL_TAPS_LIST"
   [ -n "${EXO_DSV41_BALLAST_GB:-}" ] && EXO_ENV="$EXO_ENV EXO_DSV41_BALLAST_GB=$EXO_DSV41_BALLAST_GB"
