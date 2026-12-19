@@ -8,11 +8,21 @@ from exo.worker.engines.mlx.dsv41 import memory_levers as ml
 
 
 class _FakeMx:
-    def __init__(self, active: int, limit: int = 125_830_000_000, fail: bool = False) -> None:
-        self.active, self.limit, self.fail, self.calls = active, limit, fail, []
+    def __init__(self, active: int, limit: int = 125_830_000_000, fail: bool = False, cache: int = 0) -> None:
+        self.active, self.limit, self.fail, self.calls, self.cache, self.cleared, self.synced = active, limit, fail, [], cache, 0, 0
 
     def get_active_memory(self) -> int:
         return self.active
+
+    def get_cache_memory(self) -> int:
+        return self.cache
+
+    def synchronize(self) -> None:
+        self.synced += 1
+
+    def clear_cache(self) -> None:
+        self.cleared += 1
+        self.cache = 0
 
     def set_wired_limit(self, n: int) -> int:
         if self.fail:
@@ -106,3 +116,33 @@ def test_freeze_point_can_be_the_warmup_and_junk_falls_back_to_load(monkeypatch:
     assert ml.freeze_residency_at("warmup", fake) == (125_830_000_000, 109_840_000_000)
     monkeypatch.setenv("EXO_DSV41_RESIDENCY_FREEZE_AT", "later")
     assert ml.residency_freeze_point() == "load"
+
+
+def test_clear_before_freeze_is_opt_in_and_runs_before_the_active_bytes_are_read(monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setenv("EXO_DSV41_RESIDENCY_FREEZE", "1")
+    monkeypatch.setenv("MLX_RESIDENCY_SETS", "1")
+    monkeypatch.delenv("EXO_DSV41_RESIDENCY_FREEZE_CLEAR", raising=False)
+    plain = _FakeMx(100 << 30, cache=3 << 30)
+    assert ml.freeze_residency(plain) is not None and plain.cleared == 0 and plain.synced == 0
+    monkeypatch.setenv("EXO_DSV41_RESIDENCY_FREEZE_CLEAR", "1")
+    msgs: list[str] = []
+    clean = _FakeMx(100 << 30, cache=3 << 30)
+    assert ml.freeze_residency(clean, msgs.append) == (125_830_000_000, 100 << 30)
+    assert clean.cleared == 1 and clean.synced == 1 and clean.cache == 0
+    assert "clear=on" in msgs[0] and "cache 0.00 GB" in msgs[0]
+
+
+def test_the_freeze_log_reports_weights_bytes_when_known(monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setenv("EXO_DSV41_RESIDENCY_FREEZE", "1")
+    monkeypatch.setenv("MLX_RESIDENCY_SETS", "1")
+    monkeypatch.delenv("EXO_DSV41_RESIDENCY_FREEZE_CLEAR", raising=False)
+    msgs: list[str] = []
+    ml.freeze_residency(_FakeMx(105 << 30), msgs.append, weights_bytes=100 << 30)
+    assert "weights" in msgs[0] and "active-weights 5120 MiB" in msgs[0]
+    msgs.clear()
+    ml.freeze_residency(_FakeMx(105 << 30), msgs.append)
+    assert "weights" not in msgs[0]
+
+
+def test_param_bytes_never_raises() -> None:
+    assert ml.param_bytes(object()) is None

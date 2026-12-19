@@ -43,14 +43,30 @@ def residency_sets_enabled() -> bool:
     return os.environ.get("MLX_RESIDENCY_SETS", "") == "1"
 
 
-def freeze_residency_at(site: str, mx_mod: Any, log: Callable[[str], None] | None = None) -> tuple[int, int] | None:
+def freeze_residency_at(site: str, mx_mod: Any, log: Callable[[str], None] | None = None, weights_bytes: int | None = None) -> tuple[int, int] | None:
     """``freeze_residency`` when ``site`` ("load" or "warmup") is the configured freeze point, else a no-op (each site calls this; only one acts)."""
     if site != residency_freeze_point():
         return None
-    return freeze_residency(mx_mod, log)
+    return freeze_residency(mx_mod, log, weights_bytes)
 
 
-def freeze_residency(mx_mod: Any, log: Callable[[str], None] | None = None) -> tuple[int, int] | None:
+def freeze_clear_enabled() -> bool:
+    """``EXO_DSV41_RESIDENCY_FREEZE_CLEAR``: default OFF. Before reading the active bytes, run gc, synchronize and ``mx.clear_cache()`` so freed-but-cached buffers (which are still tracked by the
+    residency set) do not sit in the set when the limit lands; otherwise the set can start above its new capacity and MLX's shrink walk removes allocations in arbitrary order."""
+    return os.environ.get("EXO_DSV41_RESIDENCY_FREEZE_CLEAR", "").strip().lower() in _ON
+
+
+def param_bytes(model: Any) -> int | None:
+    """Bytes of the model's parameter arrays (diagnostic for the freeze log: active bytes far above this mean non-weight buffers are in the set); ``None`` if it cannot be computed."""
+    try:
+        from mlx.utils import tree_flatten  # pyright: ignore[reportMissingImports]
+
+        return sum(int(v.nbytes) for _, v in tree_flatten(model.parameters()) if hasattr(v, "nbytes"))
+    except Exception:  # noqa: BLE001 - diagnostic only
+        return None
+
+
+def freeze_residency(mx_mod: Any, log: Callable[[str], None] | None = None, weights_bytes: int | None = None) -> tuple[int, int] | None:
     """Lower MLX's wired limit to the current active bytes (+ ``EXO_DSV41_RESIDENCY_FREEZE_MARGIN_MB``) so the residency sets stop growing.
 
     Returns ``(previous_limit, new_limit)`` in bytes, or ``None`` when the lever is off, residency sets are not enabled (the call would be a no-op in MLX and the log line would lie), or the
@@ -63,12 +79,23 @@ def freeze_residency(mx_mod: Any, log: Callable[[str], None] | None = None) -> t
         say("[RESFREEZE] EXO_DSV41_RESIDENCY_FREEZE is set but MLX_RESIDENCY_SETS != 1: residency sets are disabled in this MLX build, nothing to freeze")
         return None
     try:
+        if freeze_clear_enabled():
+            import gc
+
+            gc.collect()
+            mx_mod.synchronize()
+            mx_mod.clear_cache()
         active = int(mx_mod.get_active_memory())
+        cache = int(mx_mod.get_cache_memory())
         margin = int(float(os.environ.get("EXO_DSV41_RESIDENCY_FREEZE_MARGIN_MB", "0")) * (1 << 20))
         new_limit = active + max(0, margin)
         prev = int(mx_mod.set_wired_limit(new_limit))
     except Exception as exc:  # noqa: BLE001 - diagnostic-grade lever, never fatal
         say(f"[RESFREEZE] failed: {exc!r}")
         return None
-    say(f"[RESFREEZE] wired limit {prev / 1e9:.2f} -> {new_limit / 1e9:.2f} GB (active {active / 1e9:.2f} GB, margin {max(0, margin) >> 20} MiB)")
+    w = f", weights {weights_bytes / 1e9:.2f} GB (active-weights {(active - weights_bytes) / 1048576:.0f} MiB)" if weights_bytes is not None else ""
+    say(
+        f"[RESFREEZE] wired limit {prev / 1e9:.2f} -> {new_limit / 1e9:.2f} GB (active {active / 1e9:.2f} GB, cache {cache / 1e9:.2f} GB, margin {max(0, margin) >> 20} MiB, "
+        f"clear={'on' if freeze_clear_enabled() else 'off'}{w})"
+    )
     return prev, new_limit

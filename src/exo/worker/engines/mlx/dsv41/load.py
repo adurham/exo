@@ -214,7 +214,7 @@ def load_dsv41(
         f"active={mx.get_active_memory() / 1e9:.1f} GB"
     )
     # Residency pin (EXO_DSV41_RESIDENCY_FREEZE=1 with MLX_RESIDENCY_SETS=1; default off): freeze the set NOW, while only the weights exist -- see memory_levers.py.
-    memory_levers.freeze_residency_at("load", mx, logger.info)
+    memory_levers.freeze_residency_at("load", mx, logger.info, weights_bytes=memory_levers.param_bytes(model) if memory_levers.residency_freeze_requested() else None)
     return Dsv41Loaded(
         model=model,
         tokenizer=tokenizer,
