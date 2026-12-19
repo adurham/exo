@@ -2080,6 +2080,8 @@ for NODE in "${NODES[@]}"; do
   # MUST-be-1 note predates the 2026-07-06 pipelining patch, mlx 452fbebf).
   : "${MLX_JACCL_RELIABLE_INFLIGHT:=8}"
   [ -n "${MLX_JACCL_RELIABLE_INFLIGHT:-}" ] && EXO_ENV="$EXO_ENV MLX_JACCL_RELIABLE_INFLIGHT=$MLX_JACCL_RELIABLE_INFLIGHT"
+  # MLX_JACCL_V2_OPT: bitmask (default 0 = unchanged) of the reliable_all_reduce_v2 CPU-traffic optimizations of the rebuilt libjaccl: 1 persistent assembly buffer, 2 header-only re-arm zeroing, 4 multi-threaded bulk copy / reduce.
+  [ -n "${MLX_JACCL_V2_OPT:-}" ] && EXO_ENV="$EXO_ENV MLX_JACCL_V2_OPT=$MLX_JACCL_V2_OPT"
   # MLX_JACCL_DATA_RECV_POOL: gates the standing pre-posted recv pool on the
   # data QP (Sections 52/64). The C++ reads it via std::getenv and its own
   # comment advertises "=0 to A/B against the old behaviour" -- but it was
