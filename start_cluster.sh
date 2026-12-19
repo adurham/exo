@@ -2971,6 +2971,10 @@ for NODE in "${NODES[@]}"; do
   # would make both A/B arms run the default. Audited: no stale value in
   # repo/shell.
   [ -n "${DSV41_INDEXER_QSPLIT:-}" ] && EXO_ENV="$EXO_ENV DSV41_INDEXER_QSPLIT=$DSV41_INDEXER_QSPLIT"
+  # DSV41_INDEXER_QSPLIT_UNEVEN=1: the prefill query split also engages for ODD row counts (rank 0 takes ceil(n/2)); without it a delta of 1773 rows runs the indexer replicated while 1826 is split.
+  [ -n "${DSV41_INDEXER_QSPLIT_UNEVEN:-}" ] && EXO_ENV="$EXO_ENV DSV41_INDEXER_QSPLIT_UNEVEN=$DSV41_INDEXER_QSPLIT_UNEVEN"
+  # EXO_PREFILL_LAYER_PROF=1 (profiling only; pair with EXO_PREFILL_FENCE_EVERY=1 and MLX_GPU_TIME=1): one [LAYERPROF] row per layer for every prefill (wall, GPU-busy, gap), see session.py _LayerProf.
+  [ -n "${EXO_PREFILL_LAYER_PROF:-}" ] && EXO_ENV="$EXO_ENV EXO_PREFILL_LAYER_PROF=$EXO_PREFILL_LAYER_PROF"
   # DSV41_INDEXER_QSPLIT_DECODE=1: the same query-row split for decode / verify forwards (2..16 rows): each TP rank projects, scores and top-ks ceil(n/2) of the verify rows and one
   # small int32 all_sum per index layer rebuilds the full selection (both ranks used to run the identical indexer for every row). Bit-identical rows (tests/test_dsv41_indexer_decode_split.py).
   [ -n "${DSV41_INDEXER_QSPLIT_DECODE:-}" ] && EXO_ENV="$EXO_ENV DSV41_INDEXER_QSPLIT_DECODE=$DSV41_INDEXER_QSPLIT_DECODE"

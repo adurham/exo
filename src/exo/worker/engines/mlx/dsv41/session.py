@@ -277,6 +277,62 @@ def _resolve_fence_every(fence_every: int | None) -> int:
     return max(0, int(fence_every))
 
 
+class _LayerProf:
+    """``EXO_PREFILL_LAYER_PROF=1`` (profiling only; run with ``EXO_PREFILL_FENCE_EVERY=1`` and ``MLX_GPU_TIME=1`` for one row per layer): wraps the model's fence hook and records, per fence, the wall time
+    since the previous fence and the GPU-busy time of the command buffers committed in between (``mx.metal.gpu_time_ns``). ``wall - gpu`` is the part a fence cannot hide: host graph building, allocator
+    and driver waits. The model sets ``_fence_layer`` before each call. Observation only: the inner (liveness) hook still runs and a failure here never reaches the forward."""
+
+    def __init__(self, model: Any, inner: Callable[[], None] | None) -> None:
+        self.model = model
+        self.inner = inner
+        self.rows: list[tuple[int, float, float]] = []
+        self.t = time.perf_counter()
+        self.g = self._gpu()
+
+    @staticmethod
+    def _gpu() -> int:
+        try:
+            return int(mx.metal.gpu_time_ns())
+        except Exception:  # noqa: BLE001
+            return 0
+
+    def __call__(self) -> None:
+        t, g = time.perf_counter(), self._gpu()
+        self.rows.append((int(getattr(self.model, "_fence_layer", -1)), t - self.t, (g - self.g) / 1e9))
+        self.t, self.g = t, g
+        if self.inner is not None:
+            self.inner()
+
+    def _kind(self, layer_id: int) -> str:
+        try:
+            lyr = self.model.layers[layer_id]
+            attn = getattr(lyr, "attn", None)
+            ratio = getattr(attn, "ratio", None)
+            parts = [f"ratio={ratio}" if ratio else "swa"]
+            if getattr(lyr, "engram", None) is not None:
+                parts.append("engram")
+            return " ".join(parts)
+        except Exception:  # noqa: BLE001
+            return "?"
+
+    def report(self, rows: int, wall_s: float, gpu_s: float) -> None:
+        agg: dict[int, list[float]] = {}
+        for layer, wall, gpu in self.rows:
+            a = agg.setdefault(layer, [0.0, 0.0, 0.0])
+            a[0] += wall
+            a[1] += gpu
+            a[2] += 1
+        fw = sum(a[0] for a in agg.values())
+        fg = sum(a[1] for a in agg.values())
+        lines = [
+            f"[LAYERPROF] rows={rows} fences={len(self.rows)} prefill wall={wall_s:.2f}s gpu={gpu_s:.2f}s | inside fences wall={fw:.2f}s gpu={fg:.2f}s | outside (embed/head/tail) wall={wall_s - fw:.2f}s gpu={gpu_s - fg:.2f}s"
+        ]
+        for layer in sorted(agg):
+            w, g, n = agg[layer]
+            lines.append(f"[LAYERPROF] L{layer:02d} {self._kind(layer):<16} n={int(n)} wall={w * 1000:8.1f} ms gpu={g * 1000:8.1f} ms gap={(w - g) * 1000:7.1f} ms ({100 * g / max(w, 1e-9):4.0f}% busy)")
+        logger.info("\n".join(lines))
+
+
 def engine_prefill(
     model: Any,
     ids: Any,
@@ -404,7 +460,8 @@ def engine_prefill(
     fence_prev = getattr(model, "_fence_every", None)
     hook_prev = getattr(model, "_fence_hook", None)  # pyright: ignore[reportAny]
     model._fence_every = _fence_eff
-    model._fence_hook = fence_hook
+    layer_prof = _LayerProf(model, fence_hook) if (_fence_eff > 0 and os.environ.get("EXO_PREFILL_LAYER_PROF", "") in ("1", "true", "on")) else None
+    model._fence_hook = layer_prof if layer_prof is not None else fence_hook
     try:
         while done < total:
             offset: int = int(cache.offset)
@@ -462,6 +519,8 @@ def engine_prefill(
     finally:
         model._fence_every = fence_prev if fence_prev is not None else 0
         model._fence_hook = hook_prev
+    if layer_prof is not None:
+        layer_prof.report(total, time.perf_counter() - t0, (int(mx.metal.gpu_time_ns()) - _gpu0_ns) / 1e9 if _gpu0_ns else 0.0)
     if getattr(model, "_fence_hook_failed", False):  # pyright: ignore[reportAny]
         # The model-side wrapper latches this after a hook bug (it disables the
         # hook and logs once at WARNING). Surface it at CRITICAL: from here on
