@@ -3086,6 +3086,9 @@ for NODE in "${NODES[@]}"; do
   # DSV41_HIER_FUSED_COARSE=1 (default off, NOT bit-identical): the indexer SOURCE layers' full-width coarse pass through the fused Metal score kernel (75 vs 148 ms per 123K keys per rank); DSV41_HIER_FUSED_ROWS (64) = rows per launch.
   [ -n "${DSV41_HIER_FUSED_COARSE:-}" ] && EXO_ENV="$EXO_ENV DSV41_HIER_FUSED_COARSE=$DSV41_HIER_FUSED_COARSE"
   [ -n "${DSV41_HIER_FUSED_ROWS:-}" ] && EXO_ENV="$EXO_ENV DSV41_HIER_FUSED_ROWS=$DSV41_HIER_FUSED_ROWS"
+  # DSV41_ENGRAM_CHAIN_PREFILL=1 (bit-identical; default off until the lane A/B): a PREFILL forward reads only the first engram table at its top and the next one right after the first is consumed. The all-at-once
+  # shape makes layer 1 wait ~0.39 s for ~175K preads shared by both tables (layer profile: L01 attention half wall 479 ms, GPU 91 ms); the second table is not needed until layer 14.
+  [ -n "${DSV41_ENGRAM_CHAIN_PREFILL:-}" ] && EXO_ENV="$EXO_ENV DSV41_ENGRAM_CHAIN_PREFILL=$DSV41_ENGRAM_CHAIN_PREFILL"
   # DSV41_ASYNC_EVAL: mlx-lm's mx.async_eval pipelining in the v41 forward
   # (read at import; default 1). Forwarded for the prefill-bubble A/B.
   # Audited: no stale value.
