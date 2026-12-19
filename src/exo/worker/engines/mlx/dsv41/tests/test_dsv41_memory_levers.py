@@ -146,3 +146,67 @@ def test_the_freeze_log_reports_weights_bytes_when_known(monkeypatch: pytest.Mon
 
 def test_param_bytes_never_raises() -> None:
     assert ml.param_bytes(object()) is None
+
+
+def test_freeze_mode_parsing(monkeypatch: pytest.MonkeyPatch) -> None:
+    for raw, want in (("", None), ("0", None), ("off", None), ("1", "limit"), ("true", "limit"), ("shim", "shim"), ("SHIM", "shim"), ("garbage", None)):
+        monkeypatch.setenv("EXO_DSV41_RESIDENCY_FREEZE", raw)
+        assert ml.freeze_mode() == want, raw
+        assert ml.residency_freeze_requested() is (want is not None)
+
+
+class _FakeLib:
+    def __init__(self, path: str) -> None:
+        self.path, self.frozen = path, False
+        self.rc_live = type("F", (), {"restype": None})()  # the code sets .restype on it, then calls it: replaced below
+
+    def rc_freeze(self) -> None:
+        self.frozen = True
+
+    def rc_is_frozen(self) -> int:
+        return int(self.frozen)
+
+
+def test_shim_freeze_calls_the_interposer_and_leaves_the_wired_limit_alone(monkeypatch: pytest.MonkeyPatch) -> None:
+    import ctypes
+
+    made: list[_FakeLib] = []
+
+    class Lib(_FakeLib):
+        def __init__(self, path: str) -> None:
+            super().__init__(path)
+            made.append(self)
+
+            class Live:
+                restype = None
+
+                def __call__(self_inner) -> int:  # noqa: N805
+                    return 17_000
+
+            self.rc_live = Live()
+
+    monkeypatch.setattr(ctypes, "CDLL", Lib)
+    monkeypatch.setenv("EXO_DSV41_RESIDENCY_FREEZE", "shim")
+    monkeypatch.setenv("MLX_RESIDENCY_SETS", "1")
+    monkeypatch.setenv("EXO_RESIDENCY_COUNTER", "/x/residency_counter.dylib")
+    monkeypatch.delenv("EXO_DSV41_RESIDENCY_FREEZE_CLEAR", raising=False)
+    msgs: list[str] = []
+    fake = _FakeMx(105 << 30, cache=1 << 30)
+    assert ml.freeze_residency(fake, msgs.append) == (0, 0)
+    assert made[0].path == "/x/residency_counter.dylib" and made[0].frozen
+    assert fake.calls == [] and fake.cleared == 0                      # MLX's wired limit untouched, cache untouched without the clear option
+    assert "shim" in msgs[0] and "17000 buffers" in msgs[0]
+    monkeypatch.setenv("EXO_DSV41_RESIDENCY_FREEZE_CLEAR", "1")
+    fake2 = _FakeMx(105 << 30, cache=1 << 30)
+    ml.freeze_residency(fake2, msgs.append)
+    assert fake2.cleared == 1 and fake2.synced == 1
+
+
+def test_shim_freeze_without_the_dylib_does_nothing(monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setenv("EXO_DSV41_RESIDENCY_FREEZE", "shim")
+    monkeypatch.setenv("MLX_RESIDENCY_SETS", "1")
+    monkeypatch.delenv("EXO_RESIDENCY_COUNTER", raising=False)
+    msgs: list[str] = []
+    fake = _FakeMx(1 << 30)
+    assert ml.freeze_residency(fake, msgs.append) is None and fake.calls == []
+    assert "EXO_RESIDENCY_COUNTER" in msgs[0]

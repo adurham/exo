@@ -26,9 +26,19 @@ def pre_round_clear_enabled() -> bool:
     return os.environ.get("EXO_DSV41_PRE_ROUND_CLEAR", "1").strip().lower() not in _OFF
 
 
+def freeze_mode() -> str | None:
+    """``EXO_DSV41_RESIDENCY_FREEZE``: unset/0 = off; 1 = ``limit`` (lower MLX's wired limit to the active bytes: caps the set but, measured, does NOT stop the add/remove/commit calls: a tracked buffer freed
+    after the freeze reopens headroom and later allocations are inserted again); ``shim`` = ask the injected interposer (tools/residency_counter, ``EXO_RESIDENCY_COUNTER=<dylib>``) to stop forwarding
+    MLX's later set calls to Apple at all (``rc_freeze``): the weights stay pinned and Apple's set is never touched again."""
+    v = os.environ.get("EXO_DSV41_RESIDENCY_FREEZE", "").strip().lower()
+    if v == "shim":
+        return "shim"
+    return "limit" if v in _ON else None
+
+
 def residency_freeze_requested() -> bool:
     """``EXO_DSV41_RESIDENCY_FREEZE``: default OFF."""
-    return os.environ.get("EXO_DSV41_RESIDENCY_FREEZE", "").strip().lower() in _ON
+    return freeze_mode() is not None
 
 
 def residency_freeze_point() -> str:
@@ -66,6 +76,37 @@ def param_bytes(model: Any) -> int | None:
         return None
 
 
+def _freeze_via_shim(mx_mod: Any, say: Callable[[str], None]) -> tuple[int, int] | None:
+    path = os.environ.get("EXO_RESIDENCY_COUNTER", "").strip()
+    if not path:
+        say("[RESFREEZE] EXO_DSV41_RESIDENCY_FREEZE=shim needs EXO_RESIDENCY_COUNTER (the interposer dylib, tools/residency_counter): nothing frozen")
+        return None
+    try:
+        import ctypes
+
+        lib = ctypes.CDLL(path)
+        lib.rc_live.restype = ctypes.c_long
+        if freeze_clear_enabled():
+            import gc
+
+            gc.collect()
+            mx_mod.synchronize()
+            mx_mod.clear_cache()
+        active = int(mx_mod.get_active_memory())
+        cache = int(mx_mod.get_cache_memory())
+        lib.rc_freeze()
+        frozen = bool(lib.rc_is_frozen())
+        live = int(lib.rc_live())
+    except Exception as exc:  # noqa: BLE001 - diagnostic-grade lever, never fatal
+        say(f"[RESFREEZE] shim freeze failed: {exc!r}")
+        return None
+    say(
+        f"[RESFREEZE] shim: residency set frozen in the interposer (frozen={frozen}, {live} buffers really in the set, active {active / 1e9:.2f} GB, cache {cache / 1e9:.2f} GB, "
+        f"clear={'on' if freeze_clear_enabled() else 'off'}); MLX's wired limit untouched, later set calls are swallowed"
+    )
+    return (0, 0)
+
+
 def freeze_residency(mx_mod: Any, log: Callable[[str], None] | None = None, weights_bytes: int | None = None) -> tuple[int, int] | None:
     """Lower MLX's wired limit to the current active bytes (+ ``EXO_DSV41_RESIDENCY_FREEZE_MARGIN_MB``) so the residency sets stop growing.
 
@@ -78,6 +119,8 @@ def freeze_residency(mx_mod: Any, log: Callable[[str], None] | None = None, weig
     if not residency_sets_enabled():
         say("[RESFREEZE] EXO_DSV41_RESIDENCY_FREEZE is set but MLX_RESIDENCY_SETS != 1: residency sets are disabled in this MLX build, nothing to freeze")
         return None
+    if freeze_mode() == "shim":
+        return _freeze_via_shim(mx_mod, say)
     try:
         if freeze_clear_enabled():
             import gc

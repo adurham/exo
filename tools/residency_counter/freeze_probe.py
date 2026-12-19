@@ -1,10 +1,12 @@
 #!/usr/bin/env python3
 """freeze_probe.py MODE -- small-scale test of the residency pin's premise, measured with residency_counter.dylib.
 
-MODE: nofreeze | freeze | freeze_clear
+MODE: nofreeze | freeze | freeze_clear | shim
   nofreeze      weights-like arrays, then churn; counts the add/remove calls an unfrozen set takes.
   freeze        same, but mx.set_wired_limit(mx.get_active_memory()) between them (what the pin did so far).
   freeze_clear  same, but mx.synchronize() + mx.clear_cache() first, so freed-but-cached buffers are not in the set when the limit lands.
+  shim          synchronize + clear_cache, then the interposer's own freeze: ctypes.CDLL(<the injected dylib>).rc_freeze(); MLX's capacity is left alone. The claim: fwd_* (calls forwarded to Apple
+                since the freeze) stay 0 while skip_* count what MLX would have sent.
 
 Run on a Mac Studio:
   MLX_RESIDENCY_SETS=1 MLX_RESIDENCY_SET_MAX_PCT=100 DYLD_INSERT_LIBRARIES=/path/residency_counter.dylib python freeze_probe.py freeze
@@ -18,14 +20,14 @@ import mlx.core as mx
 
 mode = sys.argv[1] if len(sys.argv) > 1 else "freeze"
 LOG = "/tmp/residency_counter_%d.log" % os.getpid()
-KEYS = ("add", "rm", "commit", "req", "end", "int_add", "int_rm", "int_commit")
+KEYS = ("add", "rm", "commit", "req", "end", "int_add", "int_rm", "int_commit", "skip_add", "skip_rm", "skip_commit", "fwd_add", "fwd_rm", "fwd_commit")
 
 
 def counters():
     time.sleep(6.5)  # the reporter wakes every 5 s
     last = [ln for ln in open(LOG).read().splitlines() if " add=" in ln][-1]
     d = dict(kv.split("=", 1) for kv in last.split() if "=" in kv)
-    return {k: int(d[k]) for k in KEYS}
+    return {k: int(d.get(k, 0)) for k in KEYS}
 
 
 def diff(a, b):
@@ -40,6 +42,14 @@ mx.eval(W)
 mx.synchronize()
 c0 = counters()
 info = ""
+if mode == "shim":
+    import ctypes
+
+    mx.synchronize()
+    mx.clear_cache()
+    lib = ctypes.CDLL(os.environ["DYLD_INSERT_LIBRARIES"])
+    lib.rc_freeze()
+    info = "shim freeze: rc_is_frozen=%d live=%d (MLX capacity untouched: %.2f GB)" % (lib.rc_is_frozen(), lib.rc_live(), mx.metal.device_info()["max_recommended_working_set_size"] / 1e9)
 if mode in ("freeze", "freeze_clear"):
     if mode == "freeze_clear":
         mx.synchronize()
