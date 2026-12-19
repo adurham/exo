@@ -477,12 +477,16 @@ def engine_prefill(
     hook_prev = getattr(model, "_fence_hook", None)  # pyright: ignore[reportAny]
     model._fence_every = _fence_eff
     _prof_mode = os.environ.get("EXO_PREFILL_LAYER_PROF", "")
-    layer_prof = _LayerProf(model, fence_hook) if (_fence_eff > 0 and _prof_mode in ("1", "true", "on", "split")) else None
+    layer_prof = _LayerProf(model, fence_hook) if (_fence_eff > 0 and _prof_mode in ("1", "true", "on", "split", "split2")) else None
     model._fence_hook = layer_prof if layer_prof is not None else fence_hook
-    if layer_prof is not None and _prof_mode == "split":
+    if layer_prof is not None and _prof_mode in ("split", "split2"):
         from mlx_lm.models.deepseek_v41 import model as _dsv41_model
 
         _dsv41_model.set_split_hook(layer_prof.split)
+        if _prof_mode == "split2":
+            from mlx_lm.models.deepseek_v41 import subprof as _dsv41_subprof
+
+            _dsv41_subprof.set_hook(layer_prof.split)
     try:
         while done < total:
             offset: int = int(cache.offset)
@@ -541,10 +545,14 @@ def engine_prefill(
         model._fence_every = fence_prev if fence_prev is not None else 0
         model._fence_hook = hook_prev
     if layer_prof is not None:
-        if _prof_mode == "split":
+        if _prof_mode in ("split", "split2"):
             from mlx_lm.models.deepseek_v41 import model as _dsv41_model
 
             _dsv41_model.set_split_hook(None)
+            if _prof_mode == "split2":
+                from mlx_lm.models.deepseek_v41 import subprof as _dsv41_subprof
+
+                _dsv41_subprof.set_hook(None)
         layer_prof.report(total, time.perf_counter() - t0, (int(mx.metal.gpu_time_ns()) - _gpu0_ns) / 1e9 if _gpu0_ns else 0.0)
     if getattr(model, "_fence_hook_failed", False):  # pyright: ignore[reportAny]
         # The model-side wrapper latches this after a hook bug (it disables the

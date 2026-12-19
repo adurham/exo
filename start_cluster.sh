@@ -3110,6 +3110,11 @@ for NODE in "${NODES[@]}"; do
   # DSV41_MOE_ALLSUM_SPLIT=P: the prefill FFN tail (sharded shared expert add + all_sum) in P row chunks, the collective of chunk i overlapping the shared-expert GEMMs of chunk i+1 (bit-identical, default off).
   [ -n "${DSV41_MOE_ALLSUM_SPLIT:-}" ] && EXO_ENV="$EXO_ENV DSV41_MOE_ALLSUM_SPLIT=$DSV41_MOE_ALLSUM_SPLIT"
   [ -n "${DSV41_MOE_ALLSUM_SPLIT_MIN_ROWS:-}" ] && EXO_ENV="$EXO_ENV DSV41_MOE_ALLSUM_SPLIT_MIN_ROWS=$DSV41_MOE_ALLSUM_SPLIT_MIN_ROWS"
+  # DSV41_PREFILL_ASYNC_COLLECTIVES=1: after DSV41_PREFILL_ASYNC_AFTER (6) deep (>= DSV41_PREFILL_ASYNC_MIN_ROWS = 512 rows) forwards, prefill forwards stop host-syncing every collective (the always-sync rule is for first-use JIT
+  # skew vs the Metal watchdog); default off.
+  [ -n "${DSV41_PREFILL_ASYNC_COLLECTIVES:-}" ] && EXO_ENV="$EXO_ENV DSV41_PREFILL_ASYNC_COLLECTIVES=$DSV41_PREFILL_ASYNC_COLLECTIVES"
+  [ -n "${DSV41_PREFILL_ASYNC_AFTER:-}" ] && EXO_ENV="$EXO_ENV DSV41_PREFILL_ASYNC_AFTER=$DSV41_PREFILL_ASYNC_AFTER"
+  [ -n "${DSV41_PREFILL_ASYNC_MIN_ROWS:-}" ] && EXO_ENV="$EXO_ENV DSV41_PREFILL_ASYNC_MIN_ROWS=$DSV41_PREFILL_ASYNC_MIN_ROWS"
   # Gathered exact kernels (mlx-lm indexer_exact_kernel.py, default off, validated on a Studio by depth/idx_exact_bench.py first): DSV41_HIER_EXACT_KERNEL=1 = the exact re-score of every index layer in one dispatch,
   # DSV41_HIER_CAND_KERNEL=1 = a consumer layer scores all of its 16,384 candidate columns exactly in one dispatch (the candidate source also publishes its block ids).
   [ -n "${DSV41_HIER_EXACT_KERNEL:-}" ] && EXO_ENV="$EXO_ENV DSV41_HIER_EXACT_KERNEL=$DSV41_HIER_EXACT_KERNEL"
