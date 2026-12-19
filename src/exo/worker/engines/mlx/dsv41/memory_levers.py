@@ -82,10 +82,22 @@ def param_bytes(model: Any) -> int | None:
         return None
 
 
+def interposer_path() -> str:
+    """The residency_counter dylib the process was started with: ``EXO_RESIDENCY_COUNTER`` if the launcher passed it, else the entry of ``DYLD_INSERT_LIBRARIES`` that names it (start_cluster.sh sets only
+    the latter for the runners), else ``""``."""
+    p = os.environ.get("EXO_RESIDENCY_COUNTER", "").strip()
+    if p:
+        return p
+    for entry in os.environ.get("DYLD_INSERT_LIBRARIES", "").split(":"):
+        if "residency_counter" in entry:
+            return entry.strip()
+    return ""
+
+
 def _freeze_via_shim(mx_mod: Any, say: Callable[[str], None]) -> tuple[int, int] | None:
-    path = os.environ.get("EXO_RESIDENCY_COUNTER", "").strip()
+    path = interposer_path()
     if not path:
-        say("[RESFREEZE] EXO_DSV41_RESIDENCY_FREEZE=shim needs EXO_RESIDENCY_COUNTER (the interposer dylib, tools/residency_counter): nothing frozen")
+        say("[RESFREEZE] EXO_DSV41_RESIDENCY_FREEZE=shim needs the interposer dylib (EXO_RESIDENCY_COUNTER or DYLD_INSERT_LIBRARIES naming residency_counter, tools/residency_counter): nothing frozen")
         return None
     try:
         import ctypes

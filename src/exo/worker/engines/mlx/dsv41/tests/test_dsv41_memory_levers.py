@@ -210,3 +210,13 @@ def test_shim_freeze_without_the_dylib_does_nothing(monkeypatch: pytest.MonkeyPa
     fake = _FakeMx(1 << 30)
     assert ml.freeze_residency(fake, msgs.append) is None and fake.calls == []
     assert "EXO_RESIDENCY_COUNTER" in msgs[0]
+
+
+def test_interposer_path_falls_back_to_dyld_insert_libraries(monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.delenv("EXO_RESIDENCY_COUNTER", raising=False)
+    monkeypatch.delenv("DYLD_INSERT_LIBRARIES", raising=False)
+    assert ml.interposer_path() == ""
+    monkeypatch.setenv("DYLD_INSERT_LIBRARIES", "/a/other.dylib:/x/residency_counter2.dylib")
+    assert ml.interposer_path() == "/x/residency_counter2.dylib"
+    monkeypatch.setenv("EXO_RESIDENCY_COUNTER", "/y/residency_counter.dylib")
+    assert ml.interposer_path() == "/y/residency_counter.dylib"

@@ -3722,7 +3722,7 @@ for NODE in "${NODES[@]}"; do
   [ -n "${EXO_CACHE_EVICT_TIMING_MS:-}" ] && EXO_ENV="$EXO_ENV EXO_CACHE_EVICT_TIMING_MS=$EXO_CACHE_EVICT_TIMING_MS"
   # EXO_RESIDENCY_COUNTER=<path to residency_counter.dylib> (diagnostic, default off; tools/residency_counter): injected into the runner's python with DYLD_INSERT_LIBRARIES, it counts every call into Apple's
   # IOGPUMetalResidencySet (add/removeAllocation, commit, ...) and appends the totals to /tmp/residency_counter_<pid>.log on the Studio. The residency pin's claim ("nothing is added after the freeze") is checked with it.
-  [ -n "${EXO_RESIDENCY_COUNTER:-}" ] && EXO_ENV="$EXO_ENV DYLD_INSERT_LIBRARIES=$EXO_RESIDENCY_COUNTER"
+  [ -n "${EXO_RESIDENCY_COUNTER:-}" ] && EXO_ENV="$EXO_ENV DYLD_INSERT_LIBRARIES=$EXO_RESIDENCY_COUNTER EXO_RESIDENCY_COUNTER=$EXO_RESIDENCY_COUNTER"
   [ -n "${EXO_DSV41_RESIDENCY_FREEZE_CLEAR:-}" ] && EXO_ENV="$EXO_ENV EXO_DSV41_RESIDENCY_FREEZE_CLEAR=$EXO_DSV41_RESIDENCY_FREEZE_CLEAR"
   [ -n "${EXO_PP_DSPARK_BATCHED_SNAPSHOT_EVAL:-}" ] && EXO_ENV="$EXO_ENV EXO_PP_DSPARK_BATCHED_SNAPSHOT_EVAL=$EXO_PP_DSPARK_BATCHED_SNAPSHOT_EVAL"
 
