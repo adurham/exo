@@ -3081,6 +3081,8 @@ for NODE in "${NODES[@]}"; do
   [ -n "${DSV41_LAG_CAND:-}" ] && EXO_ENV="$EXO_ENV DSV41_LAG_CAND=$DSV41_LAG_CAND"
   [ -n "${DSV41_LAG_EXACT:-}" ] && EXO_ENV="$EXO_ENV DSV41_LAG_EXACT=$DSV41_LAG_EXACT"
   [ -n "${DSV41_SPARSE_LAG:-}" ] && EXO_ENV="$EXO_ENV DSV41_SPARSE_LAG=$DSV41_SPARSE_LAG"
+  # DSV41_HIER_COMPILE=1: the coarse indexer's per-strip score expression under mx.compile (relu*w fused into one elementwise kernel; BIT-IDENTICAL, -21% on the coarse pass; default off until the lane A/B).
+  [ -n "${DSV41_HIER_COMPILE:-}" ] && EXO_ENV="$EXO_ENV DSV41_HIER_COMPILE=$DSV41_HIER_COMPILE"
   # DSV41_ASYNC_EVAL: mlx-lm's mx.async_eval pipelining in the v41 forward
   # (read at import; default 1). Forwarded for the prefill-bubble A/B.
   # Audited: no stale value.
