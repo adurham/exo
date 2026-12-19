@@ -4,6 +4,9 @@
     1  persistent assembly buffer (no malloc / page-fault / zero fill per call)
     2  zero only the receive header (64 B) of a re-armed pool slot instead of the whole chunk
     4  multi-threaded bulk copy (in -> out) and final reduction (GCD dispatch_apply, 4 parts, payloads >= 1 MiB)
+   16  DEBUG ONLY (never in production): poison the persistent assembly buffer (bit 1) and the re-armed receive frames beyond their 64-byte header (bit 2) with 0xFF (a NaN in bf16 / fp16 / fp32), so a byte
+       that is read without having been written in this call turns the result into NaN instead of silently reusing an older call's data (depth/jaccl_bench.py BENCH_VERIFY=1).
+  With bit 1 or 2 a chunk whose header length is not the length it must have is dropped like a lost one (review fix A, jaccl_v2_len_ok).
 
 Applied to a scratch copy (JACCL_ROOT) by jaccl_build.sh. The trace line keeps its old prefix (call_id op bytes transport_us=...) and appends pre_us / loop_us / red_us.
 """
@@ -75,6 +78,24 @@ inline int jaccl_v2_opt() {
     return e ? std::atoi(e) : 0;
   }();
   return v;
+}
+
+// Review fix A (2026-12-19). With bit 1 or 2 the assembly buffer is not zero-filled any more, so a chunk is accepted only when the length in its header is exactly the length that chunk must have (a full
+// chunk, or the remainder for the last one): a short chunk would otherwise leave stale bytes where the stock code left zeros. A rejected chunk is treated like a dropped one (status / retransmit).
+inline bool jaccl_v2_len_ok(int64_t got_len, int64_t chunk_bytes, int64_t remaining) {
+  if ((jaccl_v2_opt() & 3) == 0) {
+    return true;
+  }
+  const int64_t want = std::min<int64_t>(chunk_bytes, remaining);
+  if (got_len == want) {
+    return true;
+  }
+  static std::atomic<int> logged{0};
+  if (logged.fetch_add(1) < 16) {
+    std::fprintf(stderr, "[jaccl-v2] chunk length %lld, want %lld: dropped\n", (long long)got_len, (long long)want);
+    std::fflush(stderr);
+  }
+  return false;
 }
 
 struct JacclParCtx {
@@ -176,6 +197,9 @@ text = once(text, "    std::vector<char> asm_buf(total_bytes, 0);", '''    std::
         v2_asm_cap_ = static_cast<size_t>(total_bytes);
       }
       asm_data = v2_asm_.get();
+      if (jaccl_v2_opt() & 16) {
+        std::memset(asm_data, 0xFF, static_cast<size_t>(total_bytes));   // DEBUG ONLY: poison (see the header of jaccl_patch_all.py)
+      }
     } else {
       asm_buf_local.assign(total_bytes, 0);
       asm_data = asm_buf_local.data();
@@ -190,6 +214,9 @@ text = "\n".join(ls)
 text = once(text, "      int n = poll(pool_connections_, 16, wc);\n      bool progressed = false;\n", "      int n = poll(pool_connections_, 16, wc);\n      v2_polls_++;\n      if (n == 0) {\n        v2_empty_polls_++;\n      }\n      bool progressed = false;\n", "v2 poll counters")
 text = once(text, "      zero_recv_buffer(rb);\n      pool_connections_[peer].post_recv(\n          rb, make_wr_id(0, POOL_RECV_WR, buff, peer));\n      return progress;", '''      if (jaccl_v2_opt() & 2) {
         std::memset(rb.data<char>(), 0, std::min<size_t>(rb.size(), 64));
+        if ((jaccl_v2_opt() & 16) && rb.size() > 64) {
+          std::memset(rb.data<char>() + 64, 0xFF, rb.size() - 64);   // DEBUG ONLY: poison the rest of the frame
+        }
         JACCL_DMA_BARRIER();
       } else {
         zero_recv_buffer(rb);
@@ -199,6 +226,9 @@ text = once(text, "      zero_recv_buffer(rb);\n      pool_connections_[peer].po
       return progress;''', "v2 consume_pool zero")
 # the ENTER log line (first 8 calls of the process) also reports the active MLX_JACCL_V2_OPT, so a runner log shows whether the patched library is the one loaded
 text = once(text, '"num_chunks=%d small=%d\\n",\n          rank_, call_id, (long long)total_bytes, sz, num_chunks, small ? 1 : 0);', '"num_chunks=%d small=%d opt=%d\\n",\n          rank_, call_id, (long long)total_bytes, sz, num_chunks, small ? 1 : 0, jaccl_v2_opt());', "ENTER log opt")
+# review fix A: a chunk whose header length is not the length it must have is dropped (bits 1/2 only; jaccl_v2_len_ok)
+text = once(text, "          if (len > 0) {\n            std::memcpy(asm_data + off, bytes.data(), len);", "          if (len > 0 && jaccl_v2_len_ok(static_cast<int64_t>(bytes.size()), chunk_bytes, total_bytes - off)) {\n            std::memcpy(asm_data + off, bytes.data(), len);", "fix A stash")
+text = once(text, "          if (!got[hdr.seq] && len > 0 &&\n              hdr.len <= static_cast<uint32_t>(chunk_bytes)) {", "          if (!got[hdr.seq] && len > 0 &&\n              hdr.len <= static_cast<uint32_t>(chunk_bytes) &&\n              jaccl_v2_len_ok(static_cast<int64_t>(hdr.len), chunk_bytes, total_bytes - off)) {", "fix A data")
 # final reduce + phase stamps
 text = once(text, "    reduce_op(reinterpret_cast<T*>(asm_data), out_ptr, size);", '''    const uint64_t _ph2 = mach_absolute_time();
     if (jaccl_v2_opt() & 4) {
