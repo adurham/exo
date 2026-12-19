@@ -48,6 +48,23 @@ def _added_tokens(tokenizer: Any) -> set[str]:
     return set()
 
 
+def _split_after(pat: re.Pattern[str], text: str) -> list[str]:
+    """``text`` cut right AFTER every match of ``pat`` (the chat markers): non-empty pieces that join back to ``text``.
+
+    Equal to ``[s for s in re.compile("|".join("(?<=" + m + ")" ...)).split(text) if s]`` -- no marker is a prefix, suffix or overlap of another, so the matches never contend.
+    """
+    out: list[str] = []
+    prev = 0
+    for m in pat.finditer(text):
+        end = m.end()
+        if end > prev:
+            out.append(text[prev:end])
+            prev = end
+    if prev < len(text):
+        out.append(text[prev:])
+    return out
+
+
 class SegmentedEncoder:
     """``encode(tokenizer, text)`` == ``np.asarray(tokenizer.encode(text, add_special_tokens=False))``, with per-segment memoization."""
 
@@ -70,8 +87,9 @@ class SegmentedEncoder:
         self._tokens = 0
         added = _added_tokens(tokenizer)
         markers = [m for m in _MARKERS if m in added]
-        # split AFTER every marker (a zero-width match right behind it); no marker known -> no segmentation
-        self._split = re.compile("|".join(f"(?<={re.escape(m)})" for m in markers)) if markers else None
+        # the markers themselves; a segment ENDS right after each match (see _split_after). A plain literal alternation scans ~25x faster than the equivalent lookbehind alternation
+        # ``(?<=m1)|(?<=m2)|...``, which is tried at EVERY character (35 ms vs 1.3 ms per 1.35M chars). No marker known -> no segmentation.
+        self._split = re.compile("|".join(re.escape(m) for m in markers)) if markers else None
         return self._split
 
     def encode(self, tokenizer: Any, text: str) -> np.ndarray:
@@ -79,7 +97,7 @@ class SegmentedEncoder:
         if pat is None:
             self.last_segments, self.last_hits, self.last_encoded_chars = 1, 0, len(text)
             return np.asarray(tokenizer.encode(text, add_special_tokens=False), dtype=np.int32)
-        segments = [s for s in pat.split(text) if s]
+        segments = _split_after(pat, text)
         parts: list[np.ndarray] = []
         hits = encoded_chars = 0
         for seg in segments:

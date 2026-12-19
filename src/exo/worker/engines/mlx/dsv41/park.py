@@ -130,7 +130,7 @@ from exo.worker.engines.mlx.dsv41.fingerprint import (
     check_manifest,
     compute_fingerprint,
 )
-from exo.worker.engines.mlx.dsv41.session import MIN_REUSE_TOKENS
+from exo.worker.engines.mlx.dsv41.session import MIN_REUSE_TOKENS, conv_tokens_np
 from exo.worker.runner.bootstrap import logger
 
 if TYPE_CHECKING:  # pragma: no cover - typing only (avoids the import cycle)
@@ -1171,7 +1171,7 @@ class ParkedStore:
         if not self.enabled or not park_safe(conv):
             return False
         try:
-            return len(conv.tokens) >= self.min_tokens
+            return len(conv_tokens_np(conv)) >= self.min_tokens
         except Exception:  # pragma: no cover - broken conversation
             return False
 
@@ -1324,7 +1324,7 @@ class ParkedStore:
         conversation's newest generation is written under a SHORTER earlier
         stream's hash (HIGH-1).
         """
-        ids_arr = np.asarray(conv.tokens, dtype=np.int64)
+        ids_arr = conv_tokens_np(conv)
         live_len = int(ids_arr.shape[0])
 
         def protects(d: Path, man: dict[str, Any]) -> bool:
@@ -1407,7 +1407,7 @@ class ParkedStore:
             if not self.should_park(conv):
                 return False
             self.root.mkdir(parents=True, exist_ok=True)
-            key_hash = prefix_hash(np.asarray(conv.tokens, dtype=np.int64))
+            key_hash = prefix_hash(conv_tokens_np(conv))
             gen = self._next_generation(key_hash)
             d = self.root / _gen_dir_name(key_hash, gen, self.rank)
             # Reserve room for the new generation BEFORE writing it, so the old
@@ -1717,7 +1717,7 @@ class ParkedStore:
             if not self.should_park(conv):
                 return None
             self.root.mkdir(parents=True, exist_ok=True)
-            key_hash = prefix_hash(np.asarray(conv.tokens, dtype=np.int64))
+            key_hash = prefix_hash(conv_tokens_np(conv))
             d = self.root / _gen_dir_name(key_hash, gen, self.rank)
             self._reserve_headroom(
                 protect_prefix=key_hash, protect=self._protect_own(conv, key))
@@ -1753,7 +1753,7 @@ class ParkedStore:
             if not self.should_park(conv):
                 return None
             self.root.mkdir(parents=True, exist_ok=True)
-            key_hash = prefix_hash(np.asarray(conv.tokens, dtype=np.int64))
+            key_hash = prefix_hash(conv_tokens_np(conv))
             d = self.root / _gen_dir_name(key_hash, gen, self.rank)
             self._reserve_headroom(
                 protect_prefix=key_hash, protect=self._protect_own(conv, key))
@@ -1860,7 +1860,7 @@ def coordinated_park(
     """
     usable = store if (store is not None and store.enabled) else None
     try:
-        key_hash = prefix_hash(np.asarray(conv.tokens, dtype=np.int64))
+        key_hash = prefix_hash(conv_tokens_np(conv))
     except Exception:  # noqa: BLE001 - must still take part in the exchanges
         key_hash = ""
     try:
@@ -1966,7 +1966,7 @@ def checkpoint_conversation(
     offset = 0
     if conv is not None:
         try:
-            key_hash = prefix_hash(np.asarray(conv.tokens, dtype=np.int64))
+            key_hash = prefix_hash(conv_tokens_np(conv))
             offset = int(conv.offset)
         except Exception:  # noqa: BLE001 - unkeyable -> ok=0 (no-go)
             key_hash, offset = "", 0

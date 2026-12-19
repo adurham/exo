@@ -66,6 +66,9 @@ from exo.worker.runner.bootstrap import logger
 #: Monotonic round counter for the per-round memory series (EXO_DSV41_ROUND_MEM=1).
 _ROUND_SEQ = 0
 
+#: With EXO_DSV41_ROUND_MEM=1 the [ROUNDMEM] line also carries ``conf=c1,c2,c3``: the DSpark draft head's per-position confidence (its trained acceptance predictor). EXO_DSV41_ROUND_CONF=0 drops it.
+_ROUND_CONF = os.environ.get("EXO_DSV41_ROUND_CONF", "1") != "0"
+
 #: Monotonic decode-round counter for EXO_DSV41_DECODE_CLEAR_CACHE.
 _DECODE_ROUND_SEQ = 0
 
@@ -729,9 +732,13 @@ def _one_round(
             draft_state,
             width=gamma,
         )
-    # The real DSparkHead.draft returns (tokens, per-position confidence).
+    # The real DSparkHead.draft returns (tokens, per-position confidence). The confidence is only kept for the [ROUNDMEM] line (diagnostic runs); it is evaluated together with the verify logits below.
+    draft_conf = None
     if isinstance(drafted, tuple):
-        drafted = drafted[0]
+        draft_tokens = drafted[0]
+        if _ROUND_CONF and os.environ.get("EXO_DSV41_ROUND_MEM") and len(drafted) > 1 and isinstance(drafted[1], mx.array):
+            draft_conf = drafted[1]
+        drafted = draft_tokens
     drafted = drafted.astype(mx.int32)
     if _DOT_AT:
         _DOT_SEQ[0] += 1
@@ -776,7 +783,10 @@ def _one_round(
             lp = None
         _dot_maybe("verify", engine, logits)
         with span("round.eval"):
-            mx.eval(logits)
+            if draft_conf is not None:
+                mx.eval(logits, draft_conf)      # the confidence head's few ops ride the verify eval: no extra host sync
+            else:
+                mx.eval(logits)
     stashes = spec.stashes(cache)
     draft = [int(v) for v in drafted[0]]
     masked_rows: mx.array | None = None
@@ -914,6 +924,7 @@ def _one_round(
                 f"cache={mx.get_cache_memory() / 1e9:.2f} "
                 f"peak={mx.get_peak_memory() / 1e9:.2f} "
                 f"committed={len(committed)} accepted={accepted} g={gamma}"
+                + (" conf=" + ",".join("%.3f" % c for c in draft_conf.astype(mx.float32).reshape(-1).tolist()) if draft_conf is not None else "")
                 # GPU-busy time of this round (MLX_GPU_TIME=1): wall - gpu is host / allocator / OS wait, the number that tells a stalled round from a slow one.
                 + (f" gpu_ms={(_gpu_time_ns() - _gpu0_ns) / 1e6:.1f}" if os.environ.get("MLX_GPU_TIME") else "")
                 + f" cache0={_pool0 / 1e9:.2f}"

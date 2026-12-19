@@ -34,7 +34,9 @@ from .topics import CONNECTION_MESSAGES, PublishPolicy, TypedTopic
 # EXO_ROUTER_COMPRESS_MIN_BYTES=0 turns it off -- on EVERY node (a node that does not know the format drops the message as unreadable).
 _COMPRESS_MIN_BYTES = int(os.environ.get("EXO_ROUTER_COMPRESS_MIN_BYTES", str(256 * 1024)))
 _ZMAGIC = b"\x00ZS1"
-_ZCOMPRESSOR = zstandard.ZstdCompressor(level=9)
+# Level 3 with an 8 MB window: on the lane's real request shape (3.3 MB, the text twice) level 3 takes 3.6 ms and gives 9.3x, level 9 takes 13.3 ms for 10.3x; compress + 106 MB/s Tailscale wire + decompress
+# is 7.6 ms vs 17.0 ms, and the compression runs on the master's event loop thread. The 8 MB window keeps the second copy of the text reachable for contexts of up to ~2M characters per copy.
+_ZCOMPRESSOR = zstandard.ZstdCompressor(compression_params=zstandard.ZstdCompressionParameters.from_level(3, window_log=23))
 _ZDECOMPRESSOR = zstandard.ZstdDecompressor()
 
 

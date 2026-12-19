@@ -1228,11 +1228,13 @@ class Dsv41Engine(Engine):
         other exception escapes unchanged -- a genuine engine bug must still
         crash loudly.
         """
-        generator = self._build_generator(task)
+        # ONE render serves the generator and the output parser (it used to be rendered twice, ~9 ms each at 491K, both before the prefill can start).
+        prompt = self._render_prompt(task.task_params)
+        generator = self._build_generator(task, prompt)
         output_generator = dsv41_output_parser(
             _queue_of(generator),
             self.loaded.tokenizer,
-            self._render_prompt(task.task_params),
+            prompt,
             self.model_id,
         )
         return _Active(task, generator, output_generator)
@@ -1282,9 +1284,10 @@ class Dsv41Engine(Engine):
             reclassify_input_error(e)
             raise
 
-    def _build_generator(self, task: TextGeneration) -> Generator[GenerationResponse]:
+    def _build_generator(self, task: TextGeneration, prompt: str | None = None) -> Generator[GenerationResponse]:
         params = task.task_params
-        prompt = self._render_prompt(params)
+        if prompt is None:
+            prompt = self._render_prompt(params)
         return self._generate(params, prompt, task_id=task.task_id)
 
     def _conversation_key(self, params: TextGenerationTaskParams) -> str | None:
@@ -1468,8 +1471,9 @@ class Dsv41Engine(Engine):
             _ids = prompt_encoding.encode_text(tokenizer, prompt)
             prompt_tokens = mx.array(_ids)
             prompt_len = int(_ids.shape[0])
-            # one tolist() call; iterating an mx.array and int()-ing each element costs ~0.17 s per 16K prompt (identical list).
-            tokens_list = _ids.tolist()
+            # The ids stay a numpy array: every consumer (session.get / prefill / sync_history) takes them through ``_ids_of`` anyway, and building the 491K-element Python list cost ~9 ms here plus
+            # ~10 ms for each conversion back (iterating an mx.array and int()-ing each element is worse still: ~0.17 s per 16K prompt).
+            tokens_list = _ids
             _segs, _hits, _chars = prompt_encoding.last_stats()
             logger.info(
                 f"[DSV41] tokenize: {prompt_len} tokens in {(time.perf_counter() - _tok_t0) * 1e3:.0f} ms "
@@ -1903,7 +1907,7 @@ class Dsv41Engine(Engine):
     def _end_turn(
         self,
         session: Any,
-        tokens: list[int],
+        tokens: list[int] | np.ndarray,
         turn: TurnOutcome,
         produced: list[int],
         keep: bool,
@@ -2054,7 +2058,7 @@ class Dsv41Engine(Engine):
     def _start_turn(
         self,
         session: Any,
-        tokens: list[int],
+        tokens: list[int] | np.ndarray,
         *,
         embeddings: mx.array | None,
         image_span_end: int = 0,

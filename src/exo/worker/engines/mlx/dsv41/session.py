@@ -638,6 +638,19 @@ def _ids_of(ids: Any) -> np.ndarray:
     return np.ascontiguousarray(arr, dtype=np.int64)
 
 
+def conv_tokens_np(conv: Any) -> np.ndarray:
+    """The token history of a conversation as ``int64`` numpy WITHOUT rebuilding a Python list.
+
+    ``Conversation.tokens`` is ``[int(t) for t in self.cache.tokens]`` (22-28 ms per access at 491K tokens, on the request path via ``Dsv41Sessions.get`` and at every checkpoint hash / park decision), while
+    the cache already holds the same values as an array. Read-only use: the array is the cache's own, never mutate it.
+    """
+    cache = getattr(conv, "cache", None)
+    arr = getattr(cache, "tokens", None) if cache is not None else None
+    if arr is None:
+        arr = conv.tokens
+    return np.asarray(arr, dtype=np.int64)
+
+
 def _newest_boundary(cache: Any) -> int:  # pyright: ignore[reportAny]
     """Newest checkpoint position of a ``SessionCache`` (>= 0; offset 0 exists).
 
@@ -799,7 +812,7 @@ class Conversation:
         from mlx_lm.models.deepseek_v41 import session_cache as _sc
 
         try:
-            live = _sc.prefix_hash(np.asarray(self.tokens, dtype=np.int64))
+            live = _sc.prefix_hash(conv_tokens_np(self))
         except Exception:  # noqa: BLE001 - unhashable stream -> conservatively dirty
             return True
         return self.ckpt_hash != live
@@ -1322,7 +1335,7 @@ class Dsv41Sessions:
 
         best, best_lcp = None, 0
         for k, entry in self._entries.items():
-            lcp = _sc.common_prefix_len(ids, entry.session.tokens)
+            lcp = _sc.common_prefix_len(ids, conv_tokens_np(entry.session))
             if lcp > best_lcp:
                 best, best_lcp = k, lcp
         if best is not None and best_lcp >= MIN_REUSE_TOKENS:
@@ -1427,7 +1440,7 @@ class Dsv41Sessions:
         self._entries[store_key] = _Entry(conv)
         self.stats["restored"] += 1
         logger.info(
-            f"[DSV41] parked session restored: {len(conv.tokens)} rows from SSD "
+            f"[DSV41] parked session restored: {len(conv_tokens_np(conv))} rows from SSD "
             f"(key={store_key})"
         )
         return conv
@@ -1512,7 +1525,7 @@ class Dsv41Sessions:
             self.stats["parked"] += 1
             logger.info(
                 f"[DSV41] parked an idle conversation to SSD "
-                f"({len(session.tokens)} rows)"
+                f"({len(conv_tokens_np(session))} rows)"
             )
         else:
             logger.info("[DSV41] session store evicting an idle conversation")
@@ -1599,7 +1612,7 @@ class Dsv41Sessions:
     def _ckpt_hash(conv: Any) -> str:
         from mlx_lm.models.deepseek_v41 import session_cache as _sc
 
-        return _sc.prefix_hash(np.asarray(conv.tokens, dtype=np.int64))
+        return _sc.prefix_hash(conv_tokens_np(conv))
 
     def maybe_checkpoint(
         self,

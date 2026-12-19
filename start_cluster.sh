@@ -3146,6 +3146,9 @@ for NODE in "${NODES[@]}"; do
   [ -n "${DSV41_TOPK_KERNEL:-}" ] && EXO_ENV="$EXO_ENV DSV41_TOPK_KERNEL=$DSV41_TOPK_KERNEL"
   # DSV41_SPARSE_PREFILL_KERNEL=1: prefill sparse attention in two MMA kernels (mlx_lm sparse_prefill.py: gather into threadgroup memory, no [rows,640,512] gather tensor, no per-tile fences) instead of the tiled MLX path. Default off.
   [ -n "${DSV41_SPARSE_PREFILL_KERNEL:-}" ] && EXO_ENV="$EXO_ENV DSV41_SPARSE_PREFILL_KERNEL=$DSV41_SPARSE_PREFILL_KERNEL"
+  # DSV41_SPARSE_PREFILL_MIN_ROWS=N (default 0 = unchanged): the prefill kernels run only for forwards of more than max(16, N) rows. A short prompt gains nothing from them but would follow a different greedy path
+  # (the 18-token battery prompt pencil_history loops under the kernels, CLEAN on the tiled path); N=256 keeps every short forward bit-identical to the tiled path and every real delta prefill (>= ~1K rows) on the kernels.
+  [ -n "${DSV41_SPARSE_PREFILL_MIN_ROWS:-}" ] && EXO_ENV="$EXO_ENV DSV41_SPARSE_PREFILL_MIN_ROWS=$DSV41_SPARSE_PREFILL_MIN_ROWS"
   # DSV41_MOE_COMBINE_KERNEL=1: the MoE tail's top-k combine (sum_k fp32(y_k) * w_k) in one kernel (mlx_lm moe_combine.py; bit-identical, 4.4x faster than the three-kernel chain). Default off.
   [ -n "${DSV41_MOE_COMBINE_KERNEL:-}" ] && EXO_ENV="$EXO_ENV DSV41_MOE_COMBINE_KERNEL=$DSV41_MOE_COMBINE_KERNEL"
   # DSV41_HIER_FUSED_BM=1: the fused coarse-score kernel also masks invisible keys and reduces each 8-key tile to its max in its epilogue (no [rows, nb] fp32 matrix; bit-identical block maxima). Needs DSV41_HIER_FUSED_COARSE=1. Default off.

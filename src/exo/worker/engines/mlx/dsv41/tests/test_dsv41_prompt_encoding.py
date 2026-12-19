@@ -150,3 +150,23 @@ def test_marker_detection_uses_only_present_added_tokens() -> None:
     assert np.array_equal(enc.encode(tok, text), _full(tok, text))
     pat: Any = enc._split
     assert pat is not None and USER not in pat.pattern.replace("\\", "")
+
+
+def test_split_after_equals_the_lookbehind_split() -> None:
+    """The literal-marker finditer split (35 ms -> 1.3 ms per 1.35M chars) cuts exactly where the old lookbehind-alternation regex cut, on adversarial text too."""
+    import re
+
+    markers = (EOS, USER, ASSIST)
+    old = re.compile("|".join(f"(?<={re.escape(m)})" for m in markers))
+    new = re.compile("|".join(re.escape(m) for m in markers))
+    rnd = random.Random(11)
+    pieces = [EOS, USER, ASSIST, BOS, "a", "bb", " ", "\n", "<｜", "｜>", "<｜User", "end▁of▁sentence｜>", "日本語", "<｜User｜<｜Assistant｜>", ""]
+    for _ in range(4000):
+        text = "".join(rnd.choice(pieces) for _ in range(rnd.randint(0, 40)))
+        got = pe._split_after(new, text)
+        assert got == [s for s in old.split(text) if s], text
+        assert "".join(got) == text
+    # edges: empty text, text ending exactly on a marker, a marker only, back-to-back markers
+    for text in ("", EOS, EOS + USER, "x" + EOS, EOS + "x", USER + ASSIST + EOS + "tail"):
+        assert pe._split_after(new, text) == [s for s in old.split(text) if s]
+

@@ -529,3 +529,25 @@ def test_conversation_prefill_runs_fenced_end_to_end(monkeypatch: pytest.MonkeyP
     assert body.fences, "prefill ran no forward"
     assert all(f == s_.DEFAULT_PREFILL_FENCE_EVERY for f in body.fences)
     assert body.fence() == 0  # restored after the turn's prefill
+
+
+def test_get_with_a_numpy_prompt_never_rebuilds_the_token_list(monkeypatch: pytest.MonkeyPatch) -> None:
+    """``Conversation.tokens`` rebuilds a 491K-element Python list per access (22-28 ms): ``Dsv41Sessions.get`` / the checkpoint hash must read the cache's own array instead,
+    and the engine now hands the encoder's ``np.int32`` array straight in (no ``tolist()``)."""
+    store = s_.Dsv41Sessions(StubBody(), None, max_seq_len=256, chunk=4, long_chunk=4, long_threshold=10**9)
+    p1 = np.arange(10, 42, dtype=np.int64)
+    conv, _r1, gen1 = _run_turn(store, p1)
+    expect = np.concatenate([p1, np.asarray(gen1[:-1], dtype=np.int64)])
+    assert np.array_equal(s_.conv_tokens_np(conv), expect)
+    assert s_.conv_tokens_np(conv).dtype == np.int64
+
+    def boom(self: Any) -> list[int]:
+        raise AssertionError("Conversation.tokens (a rebuilt Python list) is on the hot path")
+
+    monkeypatch.setattr(s_.Conversation, "tokens", property(boom))
+    monkeypatch.setattr(s_, "MIN_REUSE_TOKENS", 8)       # the 32-token test prompts are below the production reuse threshold: exercise the longest-common-prefix match all the same
+    p2 = np.concatenate([p1, np.asarray(gen1, dtype=np.int64), np.asarray([90, 91, 92], dtype=np.int64)])
+    got = store.get(p2.astype(np.int32), None)           # the engine's encoder returns np.int32; no key -> the longest-common-prefix match
+    assert got is conv
+    assert isinstance(store._ckpt_hash(conv), str) and len(store._ckpt_hash(conv)) == 32      # the checkpoint hash also reads the array (blake2b digest_size 16 -> 32 hex chars)
+
