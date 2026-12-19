@@ -128,6 +128,7 @@ from exo.worker.engines.mlx.dsv41.reasoning_budget import (
     budget_tokens_from_request,
     make_reasoning_budget_limiter,
 )
+from exo.worker.engines.mlx.dsv41 import rounds as _rounds_mod
 from exo.worker.engines.mlx.dsv41.rounds import (
     _cache_capacity,
     _final_response,
@@ -926,6 +927,16 @@ class Dsv41Engine(Engine):
             f"{time.perf_counter() - started:.1f}s (kernel compile); "
             f"peak={mx.get_peak_memory() / 1e9:.1f} GB"
         )
+        if _rounds_mod._CONF_GATE_TAU is not None:
+            # Confidence gate on: the verify may run with 3 rows (g=2), a shape the default policy never feeds. Compile it now (both ranks run this identically), not in the middle of a conversation.
+            _rounds_mod._FORCE_GATE_WIDTH = 2
+            try:
+                _w0 = time.perf_counter()
+                for _response in self._generate(params, prompt, task_id=None):
+                    pass
+                logger.info(f"[DSV41] warmup: gate shape (3-row verify) in {time.perf_counter() - _w0:.1f}s")
+            finally:
+                _rounds_mod._FORCE_GATE_WIDTH = None
         mx.clear_cache()
         # Residency freeze (EXO_DSV41_RESIDENCY_FREEZE=1 with MLX_RESIDENCY_SETS=1; default off): keep the weights pinned in their residency set and stop the set growing -- see memory_levers.py.
         memory_levers.freeze_residency_at("warmup", mx, logger.info)
@@ -1229,7 +1240,9 @@ class Dsv41Engine(Engine):
         crash loudly.
         """
         # ONE render serves the generator and the output parser (it used to be rendered twice, ~9 ms each at 491K, both before the prefill can start).
+        _p0 = time.perf_counter()
         prompt = self._render_prompt(task.task_params)
+        _p1 = time.perf_counter()
         generator = self._build_generator(task, prompt)
         output_generator = dsv41_output_parser(
             _queue_of(generator),
@@ -1237,6 +1250,9 @@ class Dsv41Engine(Engine):
             prompt,
             self.model_id,
         )
+        # Request-path timing (INFO, one line per request): where the host time before the prefill goes -- render, then generator + output-parser construction. The line's own stamp, the runner's
+        # "received chat request" line and the "[DSV41] tokenize" line bracket the rest.
+        logger.info(f"[DSV41] path: render {(_p1 - _p0) * 1e3:.1f} ms, generator + parser {(time.perf_counter() - _p1) * 1e3:.1f} ms ({len(prompt)} chars)")
         return _Active(task, generator, output_generator)
 
     def _send_error(self, task: TextGeneration, e: Exception) -> None:
@@ -1468,6 +1484,7 @@ class Dsv41Engine(Engine):
             # Incremental tokenization (EXO_DSV41_INC_TOKENIZE, default on): the conversation is encoded in segments that end at the chat markers, and only the segments that are new since the
             # previous request are tokenized (0.45 s -> ~0.04 s for a 491K-token prompt); the ids equal ``tokenizer.encode(prompt, add_special_tokens=False)`` -- see prompt_encoding.py.
             _tok_t0 = time.perf_counter()
+            logger.info(f"[DSV41] path: generator started {(_tok_t0 - request_started) * 1e3:.1f} ms before the encode (request preamble)")
             _ids = prompt_encoding.encode_text(tokenizer, prompt)
             prompt_tokens = mx.array(_ids)
             prompt_len = int(_ids.shape[0])

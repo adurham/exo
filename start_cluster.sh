@@ -2981,6 +2981,13 @@ for NODE in "${NODES[@]}"; do
   # call never completed" from "the command was lost before the master's subscription"
   # when a request is reported as never accepted. Default off.
   [ -n "${EXO_CMD_TRACE:-}" ] && EXO_ENV="$EXO_ENV EXO_CMD_TRACE=$EXO_CMD_TRACE"
+  # EXO_API_SLIM_INPUT=1 (API node): the chat-completions adapter ships the conversation once (chat_template_messages) instead of twice (+ input): the 491K-token command shrinks 2.7 -> ~1.4 MB and every
+  # control-plane hop (serialise, zstd, validate) gets ~2x cheaper. Default unset = both copies, as before.
+  [ -n "${EXO_API_SLIM_INPUT:-}" ] && EXO_ENV="$EXO_ENV EXO_API_SLIM_INPUT=$EXO_API_SLIM_INPUT"
+  # EXO_DSV41_CONF_GATE=<tau> (+ EXO_DSV41_CONF_GATE_MIN_G, default 2): confidence-gated verify width (dsv41/rounds.py). The DSpark head drafts 3 tokens; only the leading rows whose confidence is >= tau are verified,
+  # never fewer than MIN_G (2 = the product contract). One extra host sync + a cross-rank agreement per round; the ROUNDMEM line carries gate=<ms>. Default unset = always verify all 3 (as before).
+  [ -n "${EXO_DSV41_CONF_GATE:-}" ] && EXO_ENV="$EXO_ENV EXO_DSV41_CONF_GATE=$EXO_DSV41_CONF_GATE"
+  [ -n "${EXO_DSV41_CONF_GATE_MIN_G:-}" ] && EXO_ENV="$EXO_ENV EXO_DSV41_CONF_GATE_MIN_G=$EXO_DSV41_CONF_GATE_MIN_G"
   # EXO_REASONING_BUDGET*: the reasoning-budget limiter ported into the dsv41
   # engine (degeneration-guard PHASE 2; docs/dsv41-reasoning-budget-limiter-
   # 2026-10-13.md). Once a still-open reasoning block has run
@@ -3899,7 +3906,13 @@ for NODE in "${NODES[@]}"; do
   # node's zsh runs them (double-quoted \$ escapes expanded locally when this
   # string was interpolated into ssh args — caffeinate got an empty pid).
   LAUNCH_TAIL='& EXO_PID=$!; caffeinate -s -w $EXO_PID 2>/dev/null & wait $EXO_PID'
-  LAUNCH_CMD="cd ~/repos/exo && $EXO_ENV EXO_DISCOVERY_PEERS=$NODE_PEERS $ZENOH_CONNECT_ENV .venv/bin/python -m exo -v >> ~/exo.log 2>&1 $LAUNCH_TAIL"
+  # EXO_FORCE_MASTER_NODE=<ssh alias of one node> (2026-12-19): start THAT node's exo with --force-master (election seniority 1_000_000). Put it on the node that serves the API (:52415, macstudio-m4-1):
+  # with the default election the higher node id wins (macstudio-m4-2), so every request crosses the control link twice -- API -> master (command, 84 ms for a 491K-token turn) and master -> API-node worker
+  # (TaskCreated event, +66 ms) -- and every streamed chunk crosses it twice more (runner -> master -> API). Measured on a request: S1 plan at +152 ms vs S2's +110 ms; the API node is the late rank.
+  # Default unset = the old election (nothing changes).
+  FORCE_MASTER_FLAG=""
+  if [ -n "${EXO_FORCE_MASTER_NODE:-}" ] && [ "$NODE" == "$EXO_FORCE_MASTER_NODE" ]; then FORCE_MASTER_FLAG="--force-master"; echo "  $NODE: exo starts with --force-master"; fi
+  LAUNCH_CMD="cd ~/repos/exo && $EXO_ENV EXO_DISCOVERY_PEERS=$NODE_PEERS $ZENOH_CONNECT_ENV .venv/bin/python -m exo -v $FORCE_MASTER_FLAG >> ~/exo.log 2>&1 $LAUNCH_TAIL"
   # Generate the file LOCALLY (printf does not expand $ in arguments) and scp
   # it — a remote unquoted heredoc would expand $!/$EXO_PID a second time.
   RELAUNCH_TMP=$(mktemp)

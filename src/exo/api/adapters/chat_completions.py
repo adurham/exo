@@ -1,6 +1,7 @@
 """OpenAI Chat Completions API adapter for converting requests/responses."""
 
 import base64
+import os
 import re
 import time
 from collections.abc import AsyncGenerator
@@ -42,6 +43,11 @@ from exo.shared.types.text_generation import (
     TextGenerationTaskParams,
     resolve_reasoning_params,
 )
+
+
+def _slim_input_enabled() -> bool:
+    """``EXO_API_SLIM_INPUT``: carry the conversation once (in ``chat_template_messages``), not twice. Read per request (one env lookup)."""
+    return os.environ.get("EXO_API_SLIM_INPUT", "").strip().lower() in ("1", "true", "yes", "on")
 
 
 def extract_base64_from_data_url(data_url: str) -> Base64Image:
@@ -200,6 +206,18 @@ async def chat_request_to_text_generation(
     resolved_effort, resolved_thinking = resolve_reasoning_params(
         request.reasoning_effort, request.enable_thinking
     )
+
+    # EXO_API_SLIM_INPUT=1: ship the conversation ONCE. ``chat_template_messages`` already carries every message, and when it is set the DSv4.1 render path (``apply_chat_template``), the vision render and
+    # ``system_prompt_token_count`` read only it -- ``input`` is read in their ``else`` fallbacks alone. A 491K-token agent turn is a 2.7 MB command with both copies and ~1.4 MB without, and every hop
+    # (API -> master, master -> each worker, worker -> runner) serialises, compresses and validates it (measured: 84 ms API -> master, +66 ms master -> the API node's worker). ``input`` keeps its LAST
+    # message so the field stays non-empty. Off by default; a request with images keeps ``input`` whole.
+    if (
+        _slim_input_enabled()
+        and chat_template_messages
+        and not images
+        and len(input_messages) > 1
+    ):
+        input_messages = input_messages[-1:]
 
     return TextGenerationTaskParams(
         model=request.model,

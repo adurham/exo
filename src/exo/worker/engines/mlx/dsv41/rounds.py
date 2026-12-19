@@ -73,6 +73,69 @@ _ROUND_CONF = os.environ.get("EXO_DSV41_ROUND_CONF", "1") != "0"
 _DECODE_ROUND_SEQ = 0
 
 
+def _conf_gate_settings() -> tuple[float | None, int]:
+    """``(tau, min_g)`` of the confidence gate from the env; ``tau`` None = gate off (the default).
+
+    EXO_DSV41_CONF_GATE=<tau> (e.g. 0.6): the DSpark head still drafts its full width (3), but the verify forward feeds the anchor plus only the LEADING drafted positions whose confidence -- the head's
+    own trained acceptance predictor, calibrated at 0.38 / 0.56 / 0.79 / 0.98 acceptance for confidence below .3 / .5-.7 / .7-.85 / above .85 -- is >= tau. Each verified row costs ~12.3 ms (measured: round
+    p50 83.6 ms at g=2 vs 95.9 at g=3), so a row that is unlikely to be accepted is cheaper left out. EXO_DSV41_CONF_GATE_MIN_G (default 2) is the smallest width the gate may pick: the product contract is a 2- or
+    3-token draft per round, and a verify of 1 would throw the head away. Greedy requests only (no ban, no sampling): there the committed tokens are always the target's own argmaxes, so the gate changes
+    how many a round commits, never which.
+    """
+    raw = os.environ.get("EXO_DSV41_CONF_GATE", "").strip()
+    if not raw:
+        return None, 2
+    try:
+        tau = float(raw)
+    except ValueError:
+        return None, 2
+    if not tau > 0.0:
+        return None, 2
+    try:
+        min_g = int(os.environ.get("EXO_DSV41_CONF_GATE_MIN_G", "2"))
+    except ValueError:
+        min_g = 2
+    return tau, min(max(min_g, 1), 3)
+
+
+_CONF_GATE_TAU, _CONF_GATE_MIN_G = _conf_gate_settings()
+
+#: Warm-up hook: while set (``Dsv41Engine.warmup``, gate on only) every gated round verifies exactly this many drafted rows, so the 3-row verify shape -- never run in production before the gate, because
+#: the default policy always drafts 3 -- is compiled before the first client request instead of stalling a conversation.
+_FORCE_GATE_WIDTH: int | None = None
+
+
+def gate_width(conf: list[float], gamma: int, tau: float, min_g: int) -> int:
+    """Rows of the draft to verify: the number of LEADING positions with ``conf >= tau`` (a NaN stops the run), at least ``min_g``, at most ``gamma``."""
+    lead = 0
+    for c in conf[:gamma]:
+        if c >= tau:
+            lead += 1
+        else:
+            break
+    return max(min(int(min_g), int(gamma)), min(lead, int(gamma)))
+
+
+def _round_gate(engine: Any, drafted: mx.array, conf_dev: mx.array, gamma: int, tau: float, min_g: int) -> tuple[int, float]:
+    """The verify width for this round and the milliseconds the gate cost (``mx.eval`` of the draft + the host read + the cross-rank agreement).
+
+    The ONE extra host sync a data-dependent width needs: the draft is evaluated now instead of riding the verify's eval. The two TP ranks must verify the same number of rows (a mismatch is a wedged
+    collective), so the local decision goes through the coord subgroup's ``mx_min_int`` -- both ranks compute identical confidences, the agreement is the guard against a one-ulp difference straddling tau.
+    """
+    t0 = time.perf_counter()
+    mx.eval(drafted, conf_dev)
+    conf = [float(v) for v in conf_dev.astype(mx.float32).reshape(-1).tolist()]
+    g = gate_width(conf, gamma, tau, min_g)
+    if _FORCE_GATE_WIDTH is not None:
+        g = max(1, min(int(_FORCE_GATE_WIDTH), int(gamma)))
+    group = getattr(getattr(engine, "_agreement", None), "group", None)
+    if group is not None:
+        from exo.worker.engines.mlx.utils_mlx import mx_min_int
+
+        g = min(int(mx_min_int(g, group)), int(gamma))
+    return g, (time.perf_counter() - t0) * 1e3
+
+
 def newbuf_mark(tag: str) -> None:
     """Append a phase marker to the allocator's fresh-buffer log (``MLX_LOG_NEW_BUFFER_PATH``): the C++ side writes one ``<bytes>`` line per ``newBuffer``; markers (``P`` prefill returned,
     ``R <n> <ms>`` end of decode round n) let the analysis attribute every fresh buffer to prefill / first round / steady rounds. No-op unless that env var is set."""
@@ -718,6 +781,12 @@ def _one_round(
         return committed, (time.perf_counter() - started) * 1e3, 1, 1
 
     gamma = int(policy.next()) if policy is not None else 1
+    # Confidence gate (EXO_DSV41_CONF_GATE=<tau>, default off; greedy requests only): draft the head's full width, then verify only as many leading rows as the head is confident about.
+    _gate_tau = _CONF_GATE_TAU
+    if _gate_tau is not None and (ban is not None and ban.enabled or sampling is not None and not sampling.greedy):
+        _gate_tau = None
+    if _gate_tau is not None:
+        gamma = max(gamma, _GAMMA_CHOICES[-1])
     # Speculative verify feeds the anchor + EVERY drafted row in ONE forward
     # (1 + gamma rows) before the rollback trims the rejected suffix, so grow
     # for that whole worst case here, at the eval-clean boundary.
@@ -734,12 +803,23 @@ def _one_round(
         )
     # The real DSparkHead.draft returns (tokens, per-position confidence). The confidence is only kept for the [ROUNDMEM] line (diagnostic runs); it is evaluated together with the verify logits below.
     draft_conf = None
+    draft_conf_dev = None
     if isinstance(drafted, tuple):
         draft_tokens = drafted[0]
-        if _ROUND_CONF and os.environ.get("EXO_DSV41_ROUND_MEM") and len(drafted) > 1 and isinstance(drafted[1], mx.array):
-            draft_conf = drafted[1]
+        if len(drafted) > 1 and isinstance(drafted[1], mx.array):
+            draft_conf_dev = drafted[1]
+            if _ROUND_CONF and os.environ.get("EXO_DSV41_ROUND_MEM"):
+                draft_conf = draft_conf_dev
         drafted = draft_tokens
     drafted = drafted.astype(mx.int32)
+    gate_ms: float | None = None
+    if _gate_tau is not None and draft_conf_dev is not None:
+        with span("round.gate"):
+            _g_eff, gate_ms = _round_gate(engine, drafted, draft_conf_dev, gamma, _gate_tau, _CONF_GATE_MIN_G)
+        if _g_eff < gamma:
+            # Only the leading rows the head is confident about are fed to the verify; the rest of the draft is dropped (never committed, never in the cache).
+            drafted = drafted[:, :_g_eff]
+            gamma = _g_eff
     if _DOT_AT:
         _DOT_SEQ[0] += 1
         _dot_maybe("draft", engine, drafted)
@@ -924,6 +1004,7 @@ def _one_round(
                 f"cache={mx.get_cache_memory() / 1e9:.2f} "
                 f"peak={mx.get_peak_memory() / 1e9:.2f} "
                 f"committed={len(committed)} accepted={accepted} g={gamma}"
+                + (f" gate={gate_ms:.2f}" if gate_ms is not None else "")
                 + (" conf=" + ",".join("%.3f" % c for c in draft_conf.astype(mx.float32).reshape(-1).tolist()) if draft_conf is not None else "")
                 # GPU-busy time of this round (MLX_GPU_TIME=1): wall - gpu is host / allocator / OS wait, the number that tells a stalled round from a slow one.
                 + (f" gpu_ms={(_gpu_time_ns() - _gpu0_ns) / 1e6:.1f}" if os.environ.get("MLX_GPU_TIME") else "")

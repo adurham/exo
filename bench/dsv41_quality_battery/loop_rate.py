@@ -123,7 +123,11 @@ def cmd_run(a):
     for i, (pid, text) in enumerate(prompts):
         fp = os.path.join(d, pid + ".json")
         if os.path.exists(fp) and not a.force:
-            continue
+            try:
+                if json.load(open(fp)).get("status") != "ERROR":      # only a SUCCESSFUL record counts as done: a failed attempt (lane down, refused) must be re-run, not reported
+                    continue
+            except (OSError, ValueError):
+                pass                                                  # an unreadable record is re-run
         resp = client.chat([{"role": "user", "content": text}], max_tokens=4096, temperature=0.0, reasoning_effort="low")
         ext = client.extract(resp)
         status = classify(resp, ext)

@@ -701,6 +701,72 @@ def test_speculative_round_rejects_a_wrong_draft_and_takes_the_target_token():
     assert cache.offset == 2
 
 
+class _ConfHead(MockHead):
+    """MockHead whose per-position confidence is chosen by the test (the real head's trained acceptance predictor)."""
+
+    def __init__(self, model: ScriptedModel, conf: list[float], *, lie_at: int | None = None) -> None:
+        super().__init__(model, lie_at=lie_at)
+        self.conf = conf
+
+    def draft(self, anchor: mx.array, embed: Any, head_lin: Any, dsc: Any, *, width: int):
+        tokens, _ = super().draft(anchor, embed, head_lin, dsc, width=width)
+        return tokens, mx.array([self.conf[:width]], dtype=mx.float32)
+
+
+def _gated_round(monkeypatch: pytest.MonkeyPatch, conf: list[float], *, tau: float | None, min_g: int = 2, lie_at: int | None = None):
+    """One speculative round (script 34,35,36,34,35,1) with the confidence gate set as given; returns (model, cache, head, committed, accepted, gamma)."""
+    from exo.worker.engines.mlx.dsv41 import rounds as rounds_mod
+
+    monkeypatch.setattr(rounds_mod, "_CONF_GATE_TAU", tau)
+    monkeypatch.setattr(rounds_mod, "_CONF_GATE_MIN_G", min_g)
+    monkeypatch.setattr(rounds_mod, "_FORCE_GATE_WIDTH", None)
+    model = ScriptedModel([34, 35, 36, 34, 35, 1], prompt_tokens=0)
+    head = _ConfHead(model, conf, lie_at=lie_at)
+    cache = MockCache(64)
+    engine = _EngineStub(_draft_windows={0: object()})
+    model.round_entry_offset = 1
+    committed, _ms, accepted, gamma = _one_round(
+        engine,  # type: ignore[arg-type]
+        model=model, cache=cache, token=model.script[0], head=head, policy=_spec_policy(3),
+    )
+    return model, cache, head, committed, accepted, gamma
+
+
+def test_conf_gate_is_off_by_default(monkeypatch: pytest.MonkeyPatch):
+    model, cache, _head, committed, accepted, gamma = _gated_round(monkeypatch, [0.1, 0.1, 0.1], tau=None)
+    assert gamma == 3 and model.calls[-1] == (1, 4)       # anchor + all 3 drafted rows, whatever the confidence
+    assert accepted == 3 and committed == model.script[1:5]
+    assert cache.offset == 4
+
+
+def test_conf_gate_verifies_only_the_confident_leading_rows(monkeypatch: pytest.MonkeyPatch):
+    model, cache, head, committed, accepted, gamma = _gated_round(monkeypatch, [0.95, 0.9, 0.1], tau=0.6)
+    assert gamma == 2 and model.calls[-1] == (1, 3)       # the anchor + the 2 confident rows: the third draft row is never fed
+    # The committed tokens are still the target's own: the 2 accepted drafts plus the target's bonus token.
+    assert accepted == 2 and committed == model.script[1:4]
+    assert cache.offset == 3                              # rolled back to anchor + 2 committed rows
+    assert head.appended == [3]                           # accepted + 1 taps fed to the draft window
+
+
+def test_conf_gate_never_drops_below_the_contract_floor(monkeypatch: pytest.MonkeyPatch):
+    model, _cache, _head, committed, accepted, gamma = _gated_round(monkeypatch, [0.05, 0.05, 0.05], tau=0.6)
+    assert gamma == 2 and model.calls[-1] == (1, 3)       # 2 rows is the product contract's floor
+    assert accepted == 2 and committed == model.script[1:4]
+
+
+def test_conf_gate_floor_of_one_is_available_for_experiments(monkeypatch: pytest.MonkeyPatch):
+    model, cache, _head, committed, accepted, gamma = _gated_round(monkeypatch, [0.05, 0.05, 0.05], tau=0.6, min_g=1)
+    assert gamma == 1 and model.calls[-1] == (1, 2)
+    assert accepted == 1 and committed == model.script[1:3] and cache.offset == 2
+
+
+def test_conf_gate_full_width_when_the_head_is_sure_and_a_lie_is_still_caught(monkeypatch: pytest.MonkeyPatch):
+    model, _cache, _head, committed, accepted, gamma = _gated_round(monkeypatch, [0.99, 0.99, 0.99], tau=0.6, lie_at=1)
+    assert gamma == 3 and model.calls[-1] == (1, 4)       # confident, so the whole draft is verified ...
+    assert accepted == 1 and 9999 not in committed        # ... and the verify still rejects the wrong draft token
+    assert committed == model.script[1:3]
+
+
 def test_first_round_with_a_head_primes_the_draft_window():
     """Round 1 with a head steps plainly and keeps the taps for round 2."""
     model = ScriptedModel([34, 35, 36, 1], prompt_tokens=0)
