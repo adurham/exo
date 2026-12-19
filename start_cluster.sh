@@ -2879,6 +2879,20 @@ for NODE in "${NODES[@]}"; do
   [ -n "${EXL3_MOE_DEDUP:-}" ] && EXO_ENV="$EXO_ENV EXL3_MOE_DEDUP=$EXL3_MOE_DEDUP"
   [ -n "${EXL3_MOE_DEDUP_PARTS:-}" ] && EXO_ENV="$EXO_ENV EXL3_MOE_DEDUP_PARTS=$EXL3_MOE_DEDUP_PARTS"
   [ -n "${EXL3_MOE_DEDUP_ROWS:-}" ] && EXO_ENV="$EXO_ENV EXL3_MOE_DEDUP_ROWS=$EXL3_MOE_DEDUP_ROWS"
+  # EXO_DSV41_PREFILL_FAST=1 (default OFF until the quality battery A/B passes): the delta-prefill bundle measured on the two-Studio lane at 491K (1773-1876 row deltas: 8.74 s -> ~7.1 s, 209 -> ~257 tok/s):
+  # the fused indexer coarse score + the two one-dispatch indexer kernels (-1.2 s; selections equal the exact fp32 oracle on real dumps but the output text is NOT bit-identical), the 64-deep MoE GEMM stage
+  # (EXL3_MM_SEG=v27, bit-identical, -4.7% of the expert GEMMs), the C engram row gather with 128 pool workers (bit-identical, removes the layer-1 engram stall) and the radix top-k kernel.
+  # Every knob stays overridable (set it before the launch to win over the bundle).
+  if [ "${EXO_DSV41_PREFILL_FAST:-0}" = "1" ]; then
+    : "${DSV41_HIER_FUSED_COARSE:=1}"
+    : "${DSV41_HIER_EXACT_KERNEL:=1}"
+    : "${DSV41_HIER_CAND_KERNEL:=1}"
+    : "${EXL3_MM_SEG:=v27}"
+    : "${DSV41_ENGRAM_CGATHER:=1}"
+    : "${DSV41_ENGRAM_POOL_WORKERS:=128}"
+    : "${DSV41_ENGRAM_SLICES:=128}"
+    : "${DSV41_TOPK_KERNEL:=1}"
+  fi
   # EXL3 PREFILL kernels (A/B knobs, engine defaults unchanged): EXL3_MM_SEG=v19c|v19d|v19e picks the segmented MoE GEMM variant (v19e hoists the A-fragment loads ahead of the mma chain),
   # EXL3_MM_MAX_ROWS the gather_mm crossover, EXL3_FUSED_ROW_LIMIT the row count up to which a dense EXL3Linear runs the fused trellis GEMM instead of decode_full + matmul.
   [ -n "${EXL3_MM_SEG:-}" ] && EXO_ENV="$EXO_ENV EXL3_MM_SEG=$EXL3_MM_SEG"
@@ -3119,6 +3133,8 @@ for NODE in "${NODES[@]}"; do
   [ -n "${DSV41_PREFILL_ASYNC_MIN_ROWS:-}" ] && EXO_ENV="$EXO_ENV DSV41_PREFILL_ASYNC_MIN_ROWS=$DSV41_PREFILL_ASYNC_MIN_ROWS"
   # DSV41_COMPILE_TRACE=1: wrap mx.compile (mlx_lm/compile_trace.py) and print the retrace cost of every prefill chunk on the [PREFILLMEM] line (diagnostic; a NEW row count retraces every shape-keyed compiled function).
   [ -n "${DSV41_COMPILE_TRACE:-}" ] && EXO_ENV="$EXO_ENV DSV41_COMPILE_TRACE=$DSV41_COMPILE_TRACE"
+  # DSV41_TOPK_KERNEL=1: the indexer's wide top-k selections (top blocks, candidate blocks, exact stage) run in the radix-select kernel (mlx_lm topk_select.py) instead of argpartition + sort. Default off.
+  [ -n "${DSV41_TOPK_KERNEL:-}" ] && EXO_ENV="$EXO_ENV DSV41_TOPK_KERNEL=$DSV41_TOPK_KERNEL"
   # Gathered exact kernels (mlx-lm indexer_exact_kernel.py, default off, validated on a Studio by depth/idx_exact_bench.py first): DSV41_HIER_EXACT_KERNEL=1 = the exact re-score of every index layer in one dispatch,
   # DSV41_HIER_CAND_KERNEL=1 = a consumer layer scores all of its 16,384 candidate columns exactly in one dispatch (the candidate source also publishes its block ids).
   [ -n "${DSV41_HIER_EXACT_KERNEL:-}" ] && EXO_ENV="$EXO_ENV DSV41_HIER_EXACT_KERNEL=$DSV41_HIER_EXACT_KERNEL"
