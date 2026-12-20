@@ -19,6 +19,8 @@ common.py        Request / Response dataclasses, stable sampling (stable_order, 
 client.py        OpenAI-compatible client for both endpoints (thinking knobs, retries, reasoning field normalisation)
 run.py           runner: --arm {ours,hosted,ours_nohook} --label L --tasks a,b,c --n a=500,b=200 ; resumable (results/<label>/<task>.jsonl)
 analyze.py       paired statistics + report.md
+compare_runs.py  are two runs of the SAME requests byte-identical? (the check for a change that claims to be bit-exact)
+run_all.sh       the whole baseline with one command (hosted x2, our lane, uncensor-off subset, analysis)
 tasks/<name>.py  one module per task (protocol below)
 results/         raw outputs (untracked)
 ```
