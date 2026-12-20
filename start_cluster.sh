@@ -113,6 +113,8 @@ fi
 : "${EXO_DSV41_CONF_GATE_RULE=product}"
 : "${EXO_DSV41_CONF_GATE_MIN_G=1}"
 : "${EXO_DSV41_GATE_AGREE=main}"           # how the two ranks agree on the gated width: coord = the TCP coord group, main = one tiny all_sum on the model group
+: "${DSV41_RMS_SPLIT=1}"                      # RMSNorm in 3 kernels instead of 4: bit-identical (32 tests on CPU + Metal; the arm: texts 21/21 identical), round 73.0 -> 72.4 ms
+: "${DSV41_GATE_COMPILE=1}"                  # the MoE router scoring in one kernel: bit-identical, shipped together with the line above
 : "${DSV41_AFFINE_FUSE=0}"             # the affine dense launch diet (bit-identical on Metal); 1 only when its lane arm proved identical texts and a shorter round
 # ===== END FINAL DEFAULTS =====
 # 2026-06-04: libp2p -> zenoh migration (exo #2132) renamed this env var.
