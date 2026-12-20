@@ -1,0 +1,73 @@
+# dsv41_ref_compare -- is our DeepSeek-V4.1-Flash-1214 lane as good as the hosted one?
+
+Paired quality benchmark: **our lane** (EXL3 2.9bpw, TP=2 on two Mac Studios, speculative decode + confidence gate, uncensor hook) against the **hosted reference**
+(Ollama Cloud Team `deepseek-v4.1-flash:1214`, FP8, 1M context, OpenAI-compatible, reasoning in `message.reasoning`, no logprobs).
+
+## Design (agreed with the Fable consult, 2026-12-20)
+* **Paired**: both arms answer the SAME `Request` objects (stable ids). The unit of analysis is the per-item difference `ours - hosted` in {-1, 0, +1}.
+* **Primary endpoint**: ONE pooled, task-stratified paired difference over all deterministic items (n ~ 1,300, ~15 % discordance -> SE ~ 1.1 points). Non-inferiority margin: lower 95 % bound of the
+  pooled difference above -3 points. Per-task numbers are DESCRIPTIVE only (n=300 gives +-3.7 points).
+* **Noise floor**: the hosted arm is run twice (`hosted1`, `hosted2`); hosted-vs-hosted discordance calibrates what "different" means (temperature 0 on the hosted side is not guaranteed deterministic).
+* **Attribution**: an `ours_nohook` arm (uncensor projection OFF, same lane) on a subset separates projection damage from quantization / serving damage.
+* **Confounds controlled**: identical messages, system prompt, max_tokens and stop strings; thinking set EXPLICITLY on both sides; truncation (`finish_reason == "length"`) is a FAILURE in both arms and its rate is
+  reported; items the reference REFUSES are excluded from the paired analysis (our hook removes refusals on purpose; refusal rates are reported separately); hosted model details + date logged in `meta.json`.
+* **Skipped on purpose**: first-divergence position vs hosted (FP8 vs 2.9bpw diverge within tens of tokens: no signal), per-task McNemar verdicts, vision, hosted 1M needles (no paired arm).
+
+## Layout
+```
+common.py        Request / Response dataclasses, stable sampling (stable_order, balanced_pick), jsonl helpers
+client.py        OpenAI-compatible client for both endpoints (thinking knobs, retries, reasoning field normalisation)
+run.py           runner: --arm {ours,hosted,ours_nohook} --label L --tasks a,b,c --n a=500,b=200 ; resumable (results/<label>/<task>.jsonl)
+analyze.py       paired statistics + report.md
+tasks/<name>.py  one module per task (protocol below)
+results/         raw outputs (untracked)
+```
+
+## Task module protocol (`tasks/<name>.py`)
+```python
+from common import Request, Response, stable_order, balanced_pick   # run from this directory: `python -m tasks.<name>` is the self-test
+
+NAME = "<name>"                                     # == the module name
+
+def build(n: int | None, seed: int = 20261220) -> list[Request]:
+    """The requests of this task. n = how many QUESTIONS (None = all). STABLE: build(5) must be a prefix-subset of build(500) (use stable_order / balanced_pick); ids never depend on n."""
+
+def grade(req: Request, resp: Response) -> dict[str, bool]:
+    """item_id -> correct, for EVERY id in req.items. resp.error is set, or resp.truncated, or nothing usable was produced -> all False. Never raises on odd model output."""
+
+def selftest() -> None:
+    """OFFLINE (no endpoint calls, dataset downloads allowed): build a few requests, grade known-CORRECT synthetic responses -> all True, known-WRONG ones -> False, truncated / empty / error -> False. assert, then print 'OK <name> ...'."""
+
+if __name__ == "__main__":
+    selftest()
+```
+* `gen` = `{"max_tokens": int, "temperature": 0.0, "thinking": "off"|"low"|"high"}` (+ optional `"stop": [...]`). `strata` = breakdown keys (category, level, instruction type ...).
+* `Response.tool_calls` is already normalised to `[{"name": str, "arguments": dict}]`.
+* Answer extraction must read `resp.content` only (NOT the reasoning channel), except where a task says otherwise.
+
+## Things that bit us (read before trusting a number)
+* **Thinking switch**: `reasoning_effort: "none"` is the ONLY knob that turns thinking off on BOTH endpoints (measured with think_probe.py: top-level `enable_thinking:false` works on our lane only,
+  `chat_template_kwargs` and `think` are ignored by both). client.py maps `gen.thinking` off/low/high to none/low/high.
+* **math_verify**: the AA checker (copied from bench/exo_eval.py) hands bare LaTeX to `math_verify.parse`, which only understands LaTeX inside delimiters, so every formatting-equivalent answer
+  ((5, \infty) vs (5,\infty), `1, -2` vs `-2,1`, \dfrac, units, degrees) silently scored WRONG (hosted MATH smoke: 75 % -> 87.5 % once fixed). tasks/_aa.py now wraps in \boxed{} first and math500.py imports
+  math_verify at load time (a missing package stops the run). bench/exo_eval.py still has the old behaviour.
+* **GPQA** is gated on HF and there is no token here: tasks/gpqa.py uses the public mirror `Wanfq/gpqa` (198 questions, gpqa_diamond.csv).
+* **Our lane serializes requests** (aggregate ~27 tok/s at 1, 2 or 4 in flight), so benchmark size = lane time; hosted runs 6 in flight. Hosted caches prompt prefixes (`cached_tokens`), which keeps the long-context arm cheap.
+* **The hook guard**: run.py reads the uncensor hook-call counters on both Studios before / after an `ours` or `ours_nohook` run and prints AS EXPECTED / NOT AS EXPECTED (ON: calls on both ranks; OFF: none).
+  A run that says NOT AS EXPECTED is invalid for the comparison. The hook flag is always restored ON at the end.
+* **Refusals**: our uncensor projection removes declines on purpose (pre-run, 48 prompts: hosted 13 declined twice, ours 1, ours with the projection OFF 17). Capability items the hosted model refuses AND gets wrong are
+  excluded from the pairing; refusal and prose-glitch rates are reported separately (descriptive).
+* **Templates differ a little** (prompt_tokens for a tool schema: hosted 294, ours 305; reasoning_effort=low adds tokens on the hosted side only): the comparison is of the two SERVED SYSTEMS through the OpenAI API, not of
+  byte-identical token streams.
+
+## Reading the verdict
+`PASS (non-inferior)`: the lower 95 % bound of the pooled paired difference (ours - hosted, task-stratified cluster bootstrap) is above -3 points. `FAIL`: the point estimate is at or below -3. `INCONCLUSIVE`: the point is
+inside the margin but the interval is not (more items needed). `INSUFFICIENT DATA`: fewer than 200 paired items. Always read the noise-floor line (hosted2 - hosted1) next to it: ours is "as good as hosted" in the strong sense
+when the ours-vs-hosted discordance is no larger than the hosted-vs-hosted discordance.
+
+## Run
+```
+cd bench/dsv41_ref_compare
+~/.hermes/cache/py313/bin/python run.py --arm hosted --label hosted1 --tasks mmlu_pro,math500 --n mmlu_pro=500,math500=200
+~/.hermes/cache/py313/bin/python analyze.py --ours ours --hosted hosted1 --hosted2 hosted2
+```
