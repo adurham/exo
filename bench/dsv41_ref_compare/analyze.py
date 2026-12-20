@@ -287,6 +287,19 @@ def main() -> int:
     for t in sorted(pt):
         x = pt[t]
         L.append("| %s | %d | %.1f [%.0f, %.0f] | %.1f [%.0f, %.0f] | %s | %d | %d | %.3f | %.1f |" % (t, x["n"], x["acc_a"], *x["ci_a"], x["acc_b"], *x["ci_b"], fmt(x["delta"]), x["a_only"], x["b_only"], x["p"], x["disc"]))
+    L.append("\n### Breakdown by stratum (descriptive: where would a gap sit? small cells are noise)\n")
+    for t in sorted(pt):
+        keys = sorted({k for r in pooled_rows if r[0] == t for k in r[3]})
+        for k in keys:
+            groups: dict = {}
+            for task, _r, _i, s, a_ok, b_ok in pooled_rows:
+                if task == t and k in s:
+                    g = groups.setdefault(str(s[k]), [0, 0, 0])
+                    g[0] += 1
+                    g[1] += int(a_ok)
+                    g[2] += int(b_ok)
+            if len(groups) > 1:
+                L.append("- **%s / %s**: " % (t, k) + "; ".join("%s n=%d ours %.0f / hosted %.0f (%+.0f)" % (v, g[0], 100 * g[1] / g[0], 100 * g[2] / g[0], 100 * (g[1] - g[2]) / g[0]) for v, g in sorted(groups.items())))
     if noise:
         L.append("\n### Noise floor per task (hosted2 vs hosted1)\n")
         L.append("| task | n | hosted2 | hosted1 | diff | b | c | discordance % |")
