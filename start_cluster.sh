@@ -3166,6 +3166,12 @@ for NODE in "${NODES[@]}"; do
   # expert's w1 + w3) share ONE cast / quantized_matmul / cast, and the grouped wo_a is one batched quantized_matmul. Bit-identical on Metal (tests/test_dsv41_affine_fuse.py on a Studio); the runner prints
   # "[DSV41] affine dense fuse ... N projections folded" when it engaged.
   [ -n "${DSV41_AFFINE_FUSE:-}" ] && EXO_ENV="$EXO_ENV DSV41_AFFINE_FUSE=$DSV41_AFFINE_FUSE"
+  # DSV41_RMS_SPLIT=1 (mlx-lm, default OFF): RMSNorm in 3 launches instead of 4 (cast + square compiled as one kernel, the same Sum, the tail casts again from x): bit-identical (tests/test_dsv41_rms_split.py on CPU and
+  # on a Studio's Metal GPU), one kernel fewer on each of the 7 norms of a plain layer's dependent chain. Must reach BOTH ranks (one EXO_ENV string does).
+  [ -n "${DSV41_RMS_SPLIT:-}" ] && EXO_ENV="$EXO_ENV DSV41_RMS_SPLIT=$DSV41_RMS_SPLIT"
+  # DSV41_GATE_COMPILE=1 (mlx-lm, default OFF): the MoE router's divide -> softplus -> sqrt -> + bias -> negate (5 dependent launches before every top-k) as ONE compiled kernel; bit-identical
+  # (tests/test_dsv41_gate_compile.py on CPU and on a Studio's Metal GPU). Both ranks get it through the one EXO_ENV string.
+  [ -n "${DSV41_GATE_COMPILE:-}" ] && EXO_ENV="$EXO_ENV DSV41_GATE_COMPILE=$DSV41_GATE_COMPILE"
   # DSV41_ATTN_ALLSUM_SPLIT=P: a prefill attention output (>= DSV41_ATTN_ALLSUM_SPLIT_MIN_ROWS rows) is projected and all-summed in P row chunks so the CPU-stream collective of chunk i overlaps the GPU projection of chunk
   # i+1 (bit-identical, default off = 1). EXL3_MM_SEG=v19f is forwarded by the EXL3 block above.
   [ -n "${DSV41_ATTN_ALLSUM_SPLIT:-}" ] && EXO_ENV="$EXO_ENV DSV41_ATTN_ALLSUM_SPLIT=$DSV41_ATTN_ALLSUM_SPLIT"
