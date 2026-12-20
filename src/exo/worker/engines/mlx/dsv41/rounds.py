@@ -28,6 +28,7 @@ documented chunk-shape effect of the body, never through an unverified draft.
 
 from __future__ import annotations
 
+import inspect
 import os
 import time
 from collections.abc import Generator
@@ -152,24 +153,55 @@ def gate_width(conf: list[float], gamma: int, tau: float, min_g: int, rule: str 
     return max(min(int(min_g), int(gamma)), min(lead, int(gamma)))
 
 
+#: ``EXO_DSV41_GATE_AGREE`` -- how the two TP ranks agree on the verify width: ``coord`` (default, the coord subgroup's ``mx_min_int``: a TCP-backed group, one TCP round trip per gated round) or ``main`` (ONE tiny
+#: all_sum of a one-hot vector on the MODEL group, i.e. over RDMA like every other decode collective). Both are a minimum over the ranks; ``gag=`` on the [ROUNDMEM] line says what the agreement cost.
+_GATE_AGREE = os.environ.get("EXO_DSV41_GATE_AGREE", "coord").strip().lower()
+
+#: [draft eval + host read ms, agreement ms] of the last gated round (telemetry only: the ``gag=`` field of the [ROUNDMEM] line).
+_GATE_PARTS = [0.0, 0.0]
+
+
+def _agree_width_main(group: Any, g: int, gamma: int) -> int:
+    """The minimum of ``g`` over the ranks of the MODEL group: each rank all-sums a one-hot vector of its own ``g`` and everybody takes the smallest index with a nonzero count (the same value on every rank,
+    from the same summed vector). One RDMA collective of ``gamma + 1`` floats instead of a TCP round trip. Both ranks call this exactly once per gated round, so the group's call counters stay in step.
+    Uses the unwrapped ``mx.distributed.all_sum`` like the model's own collectives (``mlx_lm collective._raw``): exo's deepseek_v4 wraps it to downcast fp32 payloads."""
+    raw = inspect.unwrap(mx.distributed.all_sum)
+    v = mx.array([1.0 if i == int(g) else 0.0 for i in range(int(gamma) + 1)], dtype=mx.float32)
+    s = raw(v, group=group)
+    mx.eval(s)
+    for i, c in enumerate(s.tolist()):
+        if c > 0:
+            return i
+    return int(g)
+
+
 def _round_gate(engine: Any, drafted: mx.array, conf_dev: mx.array, gamma: int, tau: float, min_g: int) -> tuple[int, float]:
     """The verify width for this round and the milliseconds the gate cost (``mx.eval`` of the draft + the host read + the cross-rank agreement).
 
     The ONE extra host sync a data-dependent width needs: the draft is evaluated now instead of riding the verify's eval. The two TP ranks must verify the same number of rows (a mismatch is a wedged
-    collective), so the local decision goes through the coord subgroup's ``mx_min_int`` -- both ranks compute identical confidences, the agreement is the guard against a one-ulp difference straddling tau.
+    collective), so the local decision goes through an agreement (the coord subgroup's ``mx_min_int``, or the model group with ``EXO_DSV41_GATE_AGREE=main``) -- both ranks compute identical confidences, the
+    agreement is the guard against a one-ulp difference straddling tau. The confidence's cast / reshape ride the SAME eval as the draft: one device round trip, not two.
     """
     t0 = time.perf_counter()
-    mx.eval(drafted, conf_dev)
-    conf = [float(v) for v in conf_dev.astype(mx.float32).reshape(-1).tolist()]
+    conf32 = conf_dev.astype(mx.float32).reshape(-1)
+    mx.eval(drafted, conf32)
+    conf = [float(v) for v in conf32.tolist()]
     g = gate_width(conf, gamma, tau, min_g, _CONF_GATE_RULE)
     if _FORCE_GATE_WIDTH is not None:
         g = max(1, min(int(_FORCE_GATE_WIDTH), int(gamma)))
+    t1 = time.perf_counter()
     group = getattr(getattr(engine, "_agreement", None), "group", None)
     if group is not None:
-        from exo.worker.engines.mlx.utils_mlx import mx_min_int
+        main = getattr(engine, "group", None)
+        if _GATE_AGREE == "main" and main is not None and int(main.size()) > 1:
+            g = min(_agree_width_main(main, g, gamma), int(gamma))
+        else:
+            from exo.worker.engines.mlx.utils_mlx import mx_min_int
 
-        g = min(int(mx_min_int(g, group)), int(gamma))
-    return g, (time.perf_counter() - t0) * 1e3
+            g = min(int(mx_min_int(g, group)), int(gamma))
+    t2 = time.perf_counter()
+    _GATE_PARTS[0], _GATE_PARTS[1] = (t1 - t0) * 1e3, (t2 - t1) * 1e3
+    return g, (t2 - t0) * 1e3
 
 
 def newbuf_mark(tag: str) -> None:
@@ -1054,7 +1086,7 @@ def _one_round(
                 f"cache={mx.get_cache_memory() / 1e9:.2f} "
                 f"peak={mx.get_peak_memory() / 1e9:.2f} "
                 f"committed={len(committed)} accepted={accepted} g={gamma}"
-                + (f" gate={gate_ms:.2f}" if gate_ms is not None else "")
+                + (f" gate={gate_ms:.2f} gev={_GATE_PARTS[0]:.2f} gag={_GATE_PARTS[1]:.2f}" if gate_ms is not None else "")
                 + (" conf=" + ",".join("%.3f" % c for c in draft_conf.astype(mx.float32).reshape(-1).tolist()) if draft_conf is not None else "")
                 # GPU-busy time of this round (MLX_GPU_TIME=1): wall - gpu is host / allocator / OS wait, the number that tells a stalled round from a slow one.
                 + (f" gpu_ms={(_gpu_time_ns() - _gpu0_ns) / 1e6:.1f}" if os.environ.get("MLX_GPU_TIME") else "")

@@ -143,3 +143,63 @@ def test_warmup_hook_forces_the_width(monkeypatch: pytest.MonkeyPatch) -> None:
     drafted = mx.array([[1, 2, 3]], dtype=mx.int32)
     g, _ = rounds._round_gate(engine, drafted, mx.array([[0.99, 0.99, 0.99]], dtype=mx.float32), 3, 0.6, 2)
     assert g == 2                                                          # the 3-row shape gets compiled even when the head is sure
+
+
+# --------------------------------------------------------------------------
+# EXO_DSV41_GATE_AGREE=main: the agreement on the verify width over the MODEL group (one tiny RDMA all_sum of a one-hot vector) instead of the TCP coord group
+# --------------------------------------------------------------------------
+
+
+class _FakeGroup:
+    def size(self) -> int:
+        return 2
+
+
+def _fake_all_sum(peer_g: int, calls: list[tuple[int, ...]]) -> Any:
+    """A two-rank all_sum: this rank's vector plus the peer's one-hot of ``peer_g``."""
+
+    def fake(x: Any, group: Any = None, stream: Any = None) -> Any:
+        calls.append(tuple(int(v) for v in x.tolist()))
+        peer = mx.array([1.0 if i == peer_g else 0.0 for i in range(int(x.shape[0]))], dtype=mx.float32)
+        return x + peer
+
+    return fake
+
+
+@pytest.mark.parametrize(("mine", "peer", "want"), [(3, 3, 3), (3, 2, 2), (2, 3, 2), (1, 3, 1), (2, 2, 2), (3, 1, 1)])
+def test_agree_width_main_is_the_minimum_over_the_ranks(monkeypatch: pytest.MonkeyPatch, mine: int, peer: int, want: int) -> None:
+    calls: list[tuple[int, ...]] = []
+    monkeypatch.setattr(mx.distributed, "all_sum", _fake_all_sum(peer, calls))
+    assert rounds._agree_width_main(_FakeGroup(), mine, 3) == want
+    assert calls == [tuple(1 if i == mine else 0 for i in range(4))]          # ONE collective of gamma + 1 floats: the one-hot of this rank's width
+
+
+def test_round_gate_main_agreement_does_not_touch_the_coord_group(monkeypatch: pytest.MonkeyPatch) -> None:
+    import exo.worker.engines.mlx.utils_mlx as utils
+
+    def boom(value: int, group: Any) -> int:
+        raise AssertionError("the coord group must not be used with EXO_DSV41_GATE_AGREE=main")
+
+    calls: list[tuple[int, ...]] = []
+    monkeypatch.setattr(utils, "mx_min_int", boom)
+    monkeypatch.setattr(mx.distributed, "all_sum", _fake_all_sum(2, calls))        # the other rank decided 2
+    monkeypatch.setattr(rounds, "_FORCE_GATE_WIDTH", None)
+    monkeypatch.setattr(rounds, "_GATE_AGREE", "main")
+    engine = types.SimpleNamespace(_agreement=types.SimpleNamespace(group=object()), group=_FakeGroup())
+    drafted = mx.array([[1, 2, 3]], dtype=mx.int32)
+    g, ms = rounds._round_gate(engine, drafted, mx.array([[0.9, 0.9, 0.9]], dtype=mx.float32), 3, 0.6, 2)
+    assert g == 2 and len(calls) == 1
+    assert rounds._GATE_PARTS[0] >= 0.0 and rounds._GATE_PARTS[1] >= 0.0 and ms >= rounds._GATE_PARTS[1]       # the telemetry the [ROUNDMEM] line carries (gev= / gag=)
+
+
+def test_round_gate_main_with_a_single_rank_group_falls_back_to_the_coord_path(monkeypatch: pytest.MonkeyPatch) -> None:
+    import exo.worker.engines.mlx.utils_mlx as utils
+
+    seen: list[int] = []
+    monkeypatch.setattr(utils, "mx_min_int", lambda value, group: seen.append(value) or value)
+    monkeypatch.setattr(rounds, "_FORCE_GATE_WIDTH", None)
+    monkeypatch.setattr(rounds, "_GATE_AGREE", "main")
+    one = types.SimpleNamespace(size=lambda: 1)
+    engine = types.SimpleNamespace(_agreement=types.SimpleNamespace(group=object()), group=one)
+    g, _ = rounds._round_gate(engine, mx.array([[1, 2, 3]], dtype=mx.int32), mx.array([[0.9, 0.9, 0.9]], dtype=mx.float32), 3, 0.6, 2)
+    assert g == 3 and seen == [3]

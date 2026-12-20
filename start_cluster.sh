@@ -3145,6 +3145,10 @@ for NODE in "${NODES[@]}"; do
   # variables MUST reach both ranks identically (they do: one EXO_ENV string): a rank that issues collectives its peer does not wedges JACCL.
   [ -n "${DSV41_ENGRAM_WKV_TP:-}" ] && EXO_ENV="$EXO_ENV DSV41_ENGRAM_WKV_TP=$DSV41_ENGRAM_WKV_TP"
   [ -n "${DSV41_ENGRAM_WKV_TP_GATHER:-}" ] && EXO_ENV="$EXO_ENV DSV41_ENGRAM_WKV_TP_GATHER=$DSV41_ENGRAM_WKV_TP_GATHER"
+  # DSV41_AFFINE_FUSE=1 (mlx-lm, default OFF; DSV41_DENSE=affineN only): the affine dense projections' launch diet -- same-input members (wq_a + wkv + the compressor's wkv / wgate; wq_b + the indexer's wq_b; the shared
+  # expert's w1 + w3) share ONE cast / quantized_matmul / cast, and the grouped wo_a is one batched quantized_matmul. Bit-identical on Metal (tests/test_dsv41_affine_fuse.py on a Studio); the runner prints
+  # "[DSV41] affine dense fuse ... N projections folded" when it engaged.
+  [ -n "${DSV41_AFFINE_FUSE:-}" ] && EXO_ENV="$EXO_ENV DSV41_AFFINE_FUSE=$DSV41_AFFINE_FUSE"
   # DSV41_ATTN_ALLSUM_SPLIT=P: a prefill attention output (>= DSV41_ATTN_ALLSUM_SPLIT_MIN_ROWS rows) is projected and all-summed in P row chunks so the CPU-stream collective of chunk i overlaps the GPU projection of chunk
   # i+1 (bit-identical, default off = 1). EXL3_MM_SEG=v19f is forwarded by the EXL3 block above.
   [ -n "${DSV41_ATTN_ALLSUM_SPLIT:-}" ] && EXO_ENV="$EXO_ENV DSV41_ATTN_ALLSUM_SPLIT=$DSV41_ATTN_ALLSUM_SPLIT"
