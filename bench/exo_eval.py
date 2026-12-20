@@ -203,12 +203,18 @@ def check_math_latex_answer(extracted: str, gold: str) -> bool:
     gold_s = gold.strip()
     if extracted_s == gold_s:
         return True
-    try:
-        from math_verify import parse, verify
+    # math_verify only recognises LaTeX inside delimiters: a BARE string parses to nothing unless it is a plain number, so before this fix every formatting-equivalent MATH-500 answer
+    # ((5, \infty) vs (5,\infty), `1, -2` vs `-2,1`, \dfrac vs \frac, units, degrees) scored WRONG and the blanket `except` hid it. Wrap in \boxed{} first (found with the ref-compare harness:
+    # a hosted MATH-500 smoke went from 75 % to 87.5 %); the bare form stays as a second try. A missing math_verify now raises instead of scoring False.
+    from math_verify import parse, verify
 
-        return verify(parse(gold_s), parse(extracted_s))
-    except Exception:
-        return False
+    for wrap in ("\\boxed{%s}", "%s"):
+        try:
+            if verify(parse(wrap % gold_s), parse(wrap % extracted_s)):
+                return True
+        except Exception:
+            continue
+    return False
 
 
 # ---------------------------------------------------------------------------
