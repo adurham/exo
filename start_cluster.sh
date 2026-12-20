@@ -2991,6 +2991,8 @@ for NODE in "${NODES[@]}"; do
   [ -n "${EXO_DSV41_CONF_GATE_MIN_G:-}" ] && EXO_ENV="$EXO_ENV EXO_DSV41_CONF_GATE_MIN_G=$EXO_DSV41_CONF_GATE_MIN_G"
   # EXO_DSV41_CONF_GATE_RULE=position|product (default position): product = verify row k while the cumulative product of the confidences is >= tau (tau ~0.4), the expected-value form.
   [ -n "${EXO_DSV41_CONF_GATE_RULE:-}" ] && EXO_ENV="$EXO_ENV EXO_DSV41_CONF_GATE_RULE=$EXO_DSV41_CONF_GATE_RULE"
+  # EXO_DSV41_GATE_AGREE=coord|main (default coord): how the two ranks agree on the gated verify width -- the TCP coord subgroup (mx_min_int) or one tiny all_sum on the model group (RDMA). Must reach BOTH ranks.
+  [ -n "${EXO_DSV41_GATE_AGREE:-}" ] && EXO_ENV="$EXO_ENV EXO_DSV41_GATE_AGREE=$EXO_DSV41_GATE_AGREE"
   # EXO_DSV41_DRAFT_WIDTH=W (default off, max 5 = the head's trained block): the DSpark head drafts a block of W positions, only the first 2-3 are verified (the draft block attends bidirectionally, so the trained width matters).
   [ -n "${EXO_DSV41_DRAFT_WIDTH:-}" ] && EXO_ENV="$EXO_ENV EXO_DSV41_DRAFT_WIDTH=$EXO_DSV41_DRAFT_WIDTH"
   # EXO_REASONING_BUDGET*: the reasoning-budget limiter ported into the dsv41
