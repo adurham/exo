@@ -1097,3 +1097,226 @@ def test_conf_gate_still_steps_aside_for_a_sampling_request(monkeypatch: pytest.
         monkeypatch, history, conf=[0.95, 0.95, 0.95], tau=0.6, gamma=3, policy_gamma=2, sampling=Sampling(temperature=0.7, seed=3),
     )
     assert (g, fed) == (2, [3])
+
+
+# --------------------------------------------------------------------------
+# the ban path's per-round cost: ONE device sync for the whole batch, cheap Python scans -- and exactly the same answers
+# --------------------------------------------------------------------------
+# Production decodes with the loop-escape ban on, so every speculative round runs ``argmax_after_ban_detailed`` over the verify rows. The old row-by-row loop forced three host syncs per row
+# (masked[row].max(), plain[row], picked[row]) -- ~12 GPU round trips per round -- plus a full-logits clone, although the ban moves nothing in almost every round; ``contiguous_repeat_penalties``
+# scanned all 64 candidate periods with a slice and a list compare each, and ``penalties_per_row`` converted the WHOLE produced history to ints every round. The replacements are differential-tested
+# here against verbatim copies of the old code.
+
+
+def _old_contiguous_repeat_penalties(
+    history: list[int], max_period: int = 0, min_blocks: int = 3, soft_multiplier: float = 0.0, soft_base: float = 1.75, soft_allowed: int = 4,
+) -> dict[int, float]:
+    """The pre-optimisation body of ``no_repeat.contiguous_repeat_penalties`` (exempt / word-only filters omitted: untouched)."""
+    if int(max_period) < 1 or int(min_blocks) < 2:
+        return {}
+    need = int(max_period) * (int(min_blocks) + 1)
+    h = [int(t) for t in history[-need:]] if need > 0 else []
+    limit = min(int(max_period), len(h) // int(min_blocks))
+    out: dict[int, float] = {}
+    for p in range(1, limit + 1):
+        last = h[-p:]
+        ok = True
+        for b in range(2, int(min_blocks) + 1):
+            if h[-b * p:-(b - 1) * p] != last:
+                ok = False
+                break
+        if not ok:
+            continue
+        at_least = int(min_blocks) + 1
+        deeper = len(h) >= p * at_least and h[-at_least * p:-int(min_blocks) * p] == last
+        if deeper or float(soft_multiplier) <= 0.0:
+            score = nr.NEG_INF
+        else:
+            score = float(soft_multiplier) * (float(soft_base) ** max(0, p - int(soft_allowed)))
+        cand = int(last[0])
+        if cand in out and out[cand] <= score:
+            continue
+        out[cand] = score
+    return out
+
+
+def _random_histories(rng: np.random.Generator, n: int):
+    """Histories over a SMALL vocabulary (so many candidate periods pass the cheap last-token test) with a planted repeat of a random period / block count at the tail about half the time."""
+    for _ in range(n):
+        vocab = int(rng.integers(2, 14))
+        length = int(rng.integers(0, 420))
+        h = [int(t) for t in rng.integers(0, vocab, size=length)]
+        if rng.random() < 0.6 and length >= 1:
+            p = int(rng.integers(1, 70))
+            k = int(rng.integers(1, 8))
+            block = [int(t) for t in rng.integers(0, vocab, size=p)]
+            h = h + block * k
+        yield h
+
+
+@pytest.mark.parametrize("min_blocks", [2, 3, 4])
+@pytest.mark.parametrize("soft", [0.0, 2.0])
+def test_contiguous_repeat_penalties_prefilter_changes_no_answer(min_blocks: int, soft: float) -> None:
+    rng = np.random.default_rng(1000 + min_blocks)
+    for h in _random_histories(rng, 1500):
+        want = _old_contiguous_repeat_penalties(h, 64, min_blocks, soft)
+        got = nr.contiguous_repeat_penalties(h, 64, min_blocks, soft_multiplier=soft)
+        assert got == want, (min_blocks, soft, h[-40:])
+
+
+def test_contiguous_repeat_penalties_edge_histories() -> None:
+    for h in ([], [7], [7, 7], [7, 7, 7], [1, 2], [3] * 5, [3] * 400):
+        for mb in (2, 3, 4):
+            assert nr.contiguous_repeat_penalties(h, 64, mb, soft_multiplier=2.0) == _old_contiguous_repeat_penalties(h, 64, mb, 2.0)
+
+
+def _old_penalties_per_row(ban: nr.NoRepeatNgram, history: list[int], draft: list[int]) -> list[dict[int, float]]:
+    """The pre-optimisation ``NoRepeatNgram.penalties_per_row``: the WHOLE history converted to ints each call."""
+    if not ban.enabled:
+        return [{} for _ in range(len(draft) + 1)]
+    rows = [ban.penalties(history)]
+    context = [int(t) for t in history]
+    for token in draft:
+        context.append(int(token))
+        rows.append(ban.penalties(context))
+    return rows
+
+
+@pytest.mark.parametrize("cfg", [
+    dict(n=0, window=2048, contig_max_period=64, contig_min_blocks=4, soft_multiplier=2.0, soft_base=1.75, soft_allowed=4),     # the production rule alone
+    dict(n=6, window=64, contig_max_period=0, contig_min_blocks=3),                                                              # the legacy n-gram rule alone
+    dict(n=5, window=100, contig_max_period=32, contig_min_blocks=3, soft_multiplier=0.0),                                       # both armed
+])
+def test_penalties_per_row_over_the_history_tail_equals_the_whole_history(cfg: dict[str, Any]) -> None:
+    ban = nr.NoRepeatNgram(**cfg)
+    assert ban.enabled
+    rng = np.random.default_rng(77)
+    for h in _random_histories(rng, 400):
+        h = h * (1 + int(rng.integers(0, 6))) if rng.random() < 0.3 else h          # histories well past the window / tail length
+        draft = [int(t) for t in rng.integers(0, 6, size=int(rng.integers(0, 4)))]
+        assert ban.penalties_per_row(h, draft) == _old_penalties_per_row(ban, h, draft), (cfg, len(h))
+
+
+def _mx_logits(rows: int = 4, vocab: int = 513, seed: int = 0) -> Any:
+    rng = np.random.default_rng(seed)
+    return rng.standard_normal((rows, vocab)).astype(np.float32)
+
+
+def test_mx_batched_ban_argmax_equals_the_row_loop_in_every_shape_of_ban() -> None:
+    base = _mx_logits(4, 513, 3)
+    top = base.argmax(axis=-1)
+    cases: list[list[Any]] = [
+        [{}, {}, {}, {}],                                                    # nothing to mask anywhere (the common round)
+        [{int(top[0]): nr.NEG_INF}, {}, {}, {}],                             # a hard ban that moves the argmax
+        [{}, {int(top[1]): 0.25}, {}, {}],                                   # a soft penalty too small to move it
+        [{}, {int(top[1]): -3.0}, {int(top[2]): nr.NEG_INF}, {}],            # graded + hard in different rows
+        [{i: nr.NEG_INF for i in range(513)}, {}, {}, {}],                   # a fully banned row falls back to the plain argmax
+        [{int(top[0]): nr.NEG_INF}, {int(top[1]): nr.NEG_INF}, {int(top[2]): nr.NEG_INF}, {int(top[3]): nr.NEG_INF}],
+        [{int(top[0]), int(top[0]) ^ 1}, set(), set(), {int(top[3])}],       # plain id sets (hard bans), as banned_per_row() returns
+    ]
+    for bans in cases:
+        want = nr.argmax_after_ban_detailed(base.copy(), bans)                # numpy: the original row loop
+        got = nr.argmax_after_ban_detailed(mx.array(base), bans)              # mlx: one batched round trip
+        assert got[0] == want[0], bans
+        assert got[2] == want[2] and got[3] == want[3], bans
+        np.testing.assert_array_equal(np.asarray(got[1]), np.asarray(want[1]))
+
+
+def test_mx_ban_argmax_with_nothing_to_mask_returns_the_logits_themselves_after_one_eval(monkeypatch: pytest.MonkeyPatch) -> None:
+    logits = mx.array(_mx_logits(4, 257, 5))
+    evals: list[int] = []
+    real_eval = mx.eval
+    monkeypatch.setattr(mx, "eval", lambda *a, **k: (evals.append(len(a)), real_eval(*a, **k))[1])
+    ids, masked, changed, counts = nr.argmax_after_ban_detailed(logits, [set(), set(), set(), set()])
+    assert masked is logits and changed == [False] * 4 and counts == [0] * 4
+    assert ids == np.asarray(logits).argmax(axis=-1).tolist()
+    assert len(evals) == 1, "ONE device round trip for the whole batch"
+    evals.clear()
+    nr.argmax_after_ban_detailed(logits, [{3: nr.NEG_INF}, set(), set(), set()])
+    assert len(evals) == 1, "ONE device round trip with a ban in force too"
+
+
+def test_mx_ban_argmax_never_aliases_the_input_when_it_masks() -> None:
+    base = _mx_logits(2, 129, 9)
+    logits = mx.array(base)
+    top = int(base[0].argmax())
+    _ids, masked, _c, _n = nr.argmax_after_ban_detailed(logits, [{top: nr.NEG_INF}, set()])
+    assert masked is not logits
+    np.testing.assert_array_equal(np.asarray(logits), base)               # the caller's logits are untouched
+    assert float(np.asarray(masked)[0, top]) == nr.NEG_INF
+
+
+# --------------------------------------------------------------------------
+# EXO_DSV41_DRAFT_WIDTH (draft at the head's trained block, verify narrow) and EXO_DSV41_CONF_GATE_RULE=product, driven through the real ``_one_round``
+# --------------------------------------------------------------------------
+
+
+class _WideConfHead(_ConfVerifyHead):
+    """The real DSparkHead's ``block_size`` (5), a script longer than the verify width, and a record of the width each draft call asked for."""
+
+    block_size = 5
+
+    def __init__(self, script: list[int], conf: list[float]) -> None:
+        super().__init__(script, conf)
+        self.widths: list[int] = []
+
+    def draft(self, anchor: Any, embed: Any, head: Any, caches: Any, *, width: int) -> Any:
+        self.widths.append(int(width))
+        return super().draft(anchor, embed, head, caches, width=width)
+
+
+def _draft_width_round(
+    monkeypatch: pytest.MonkeyPatch, *, draft_width: int, tau: float | None = None, conf: tuple[float, ...] = (0.95, 0.9, 0.1, 0.99, 0.99), gamma: int = 3, rule: str = "position",
+) -> tuple[list[int], int, int, list[int], list[int]]:
+    monkeypatch.setattr(rounds_mod, "_DRAFT_WIDTH", draft_width)
+    monkeypatch.setattr(rounds_mod, "_CONF_GATE_TAU", tau)
+    monkeypatch.setattr(rounds_mod, "_CONF_GATE_MIN_G", 2)
+    monkeypatch.setattr(rounds_mod, "_CONF_GATE_RULE", rule)
+    monkeypatch.setattr(rounds_mod, "_FORCE_GATE_WIDTH", None)
+    history = list(SEED_IDS)
+    draft: list[int] = []
+    for _ in range(5):
+        draft.append(int(np.argmax(_attractor_logits(history + draft))))
+    rows = [_attractor_logits(history + draft[:k])[0] for k in range(6)]
+    model = _FedModel(rows)
+    head = _WideConfHead(draft, list(conf))
+    committed, _ms, accepted, g = _one_round(
+        SimpleNamespace(_draft_windows={}, _sampling_step=0),  # type: ignore[arg-type]  # a fake engine
+        model=model, cache=_RingCache(), token=history[-1], head=head, policy=_FixedPolicy(gamma), draft_state=SimpleNamespace(), ban=_production_ban(), history=history, ban_stats=nr.BanTurnStats(),
+    )
+    return [int(t) for t in committed], int(accepted), int(g), model.fed, head.widths
+
+
+def test_draft_width_off_drafts_exactly_the_verify_width(monkeypatch: pytest.MonkeyPatch) -> None:
+    _, _, g, fed, widths = _draft_width_round(monkeypatch, draft_width=0)
+    assert (g, fed, widths) == (3, [4], [3])
+
+
+def test_draft_width_5_drafts_wide_and_verifies_narrow_and_commits_the_same_tokens(monkeypatch: pytest.MonkeyPatch) -> None:
+    narrow, n_acc, _, _, _ = _draft_width_round(monkeypatch, draft_width=0)
+    wide, w_acc, g, fed, widths = _draft_width_round(monkeypatch, draft_width=5)
+    assert widths == [5], "the head is asked for the trained block"
+    assert (g, fed) == (3, [4]), "but only anchor + 3 drafted rows reach the verify"
+    assert wide == narrow and w_acc == n_acc, "the extra positions are never committed"
+
+
+def test_draft_width_is_capped_at_the_heads_block_size_and_never_below_the_verify_width(monkeypatch: pytest.MonkeyPatch) -> None:
+    assert _draft_width_round(monkeypatch, draft_width=8)[4] == [5]            # a head trained at 5 is never asked for 8
+    assert _draft_width_round(monkeypatch, draft_width=2)[4] == [3]            # a width below the verify width is no draft width at all
+
+
+def test_the_gate_with_a_wide_draft_reads_only_the_verified_positions(monkeypatch: pytest.MonkeyPatch) -> None:
+    # positions 4 and 5 are very confident: they must neither extend the verify past gamma nor mask the weak third position
+    narrow = _draft_width_round(monkeypatch, draft_width=0, tau=0.6)
+    wide = _draft_width_round(monkeypatch, draft_width=5, tau=0.6)
+    assert wide[2:4] == narrow[2:4] == (2, [3])
+    assert wide[0] == narrow[0] and wide[4] == [5]
+
+
+def test_the_product_rule_runs_end_to_end(monkeypatch: pytest.MonkeyPatch) -> None:
+    conf = (0.5, 0.9, 0.9, 0.9, 0.9)           # a weak first draft, then confident ones: running products 0.5, 0.45, 0.405
+    by_position = _draft_width_round(monkeypatch, draft_width=0, tau=0.6, conf=conf, rule="position")
+    by_product = _draft_width_round(monkeypatch, draft_width=0, tau=0.4, conf=conf, rule="product")
+    assert by_position[2:4] == (2, [3])        # the leading run is empty: the floor of 2
+    assert by_product[2:4] == (3, [4])         # three rows still pay
+    assert by_product[0][: len(by_position[0])] == by_position[0], "a shorter verify commits a prefix"

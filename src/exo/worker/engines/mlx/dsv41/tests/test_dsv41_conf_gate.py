@@ -33,6 +33,53 @@ from exo.worker.engines.mlx.dsv41 import rounds
 )
 def test_gate_width(conf: list[float], gamma: int, tau: float, min_g: int, want: int) -> None:
     assert rounds.gate_width(conf, gamma, tau, min_g) == want
+    assert rounds.gate_width(conf, gamma, tau, min_g, "position") == want
+
+
+@pytest.mark.parametrize(
+    ("conf", "gamma", "tau", "min_g", "want"),
+    [
+        ([0.9, 0.9, 0.5], 3, 0.4, 2, 3),        # running product 0.9, 0.81, 0.405: all three pay (the per-position rule at 0.6 would drop the third)
+        ([0.5, 0.9, 0.9], 3, 0.4, 1, 3),        # 0.5, 0.45, 0.405: all three pay although the FIRST row alone is under 0.6
+        ([0.5, 0.5, 0.9], 3, 0.4, 1, 1),        # 0.5, 0.25: the second row does not pay
+        ([0.5, 0.5, 0.9], 3, 0.4, 2, 2),        # ... but the floor holds
+        ([0.9, 0.9, 0.9], 3, 0.9, 1, 1),        # 0.9, 0.81: only the first row clears 0.9
+        ([0.9, 0.9, 0.9], 3, 0.729, 1, 3),      # 0.9 ** 3 = 0.729 and the boundary is inclusive (floating point: 0.9*0.9*0.9 >= 0.729)
+        ([float("nan"), 0.9, 0.9], 3, 0.4, 1, 1),   # a NaN poisons the product: never confident
+        ([0.9, 0.9, 0.9], 2, 0.4, 2, 2),        # never above the drafted width
+        ([], 3, 0.4, 2, 2),
+    ],
+)
+def test_gate_width_product_rule(conf: list[float], gamma: int, tau: float, min_g: int, want: int) -> None:
+    assert rounds.gate_width(conf, gamma, tau, min_g, "product") == want
+
+
+def test_the_two_rules_disagree_where_the_product_form_is_right() -> None:
+    conf = [0.5, 0.9, 0.9]
+    assert rounds.gate_width(conf, 3, 0.6, 1, "position") == 1         # a weak first draft ends the leading run
+    assert rounds.gate_width(conf, 3, 0.4, 1, "product") == 3          # but three rows still pay: P(all accepted) stays above the row's break-even
+
+
+@pytest.mark.parametrize(
+    ("env", "want"),
+    [({}, "position"), ({"EXO_DSV41_CONF_GATE_RULE": "product"}, "product"), ({"EXO_DSV41_CONF_GATE_RULE": " PRODUCT "}, "product"),
+     ({"EXO_DSV41_CONF_GATE_RULE": "position"}, "position"), ({"EXO_DSV41_CONF_GATE_RULE": "bogus"}, "position")],   # a typo cannot change the rule
+)
+def test_rule_setting(monkeypatch: pytest.MonkeyPatch, env: dict[str, str], want: str) -> None:
+    monkeypatch.delenv("EXO_DSV41_CONF_GATE_RULE", raising=False)
+    for k, v in env.items():
+        monkeypatch.setenv(k, v)
+    assert rounds._conf_gate_rule() == want
+
+
+@pytest.mark.parametrize(
+    ("raw", "want"), [(None, 0), ("", 0), ("0", 0), ("5", 5), ("3", 3), ("12", 8), ("-2", 0), ("x", 0)],       # off by default; clamped into 0..8; a typo cannot turn it on
+)
+def test_draft_width_setting(monkeypatch: pytest.MonkeyPatch, raw: str | None, want: int) -> None:
+    monkeypatch.delenv("EXO_DSV41_DRAFT_WIDTH", raising=False)
+    if raw is not None:
+        monkeypatch.setenv("EXO_DSV41_DRAFT_WIDTH", raw)
+    assert rounds._draft_width_setting() == want
 
 
 @pytest.mark.parametrize(

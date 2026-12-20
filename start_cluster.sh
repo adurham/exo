@@ -2072,7 +2072,8 @@ for NODE in "${NODES[@]}"; do
   # instead of restoring KV that an earlier decode produced.
   # EXO_TAP* (2026-12-16): hidden-state tap (r1_instrument.install_tap); X_LAYERS is a comma list or "all"; the writer is the process whose hostname
   # contains EXO_TAP_HOST (rank numbers swap machines between launches), or without it the ranks in EXO_TAP_RANKS.
-  for _r1v in EXO_ROUTER_TRACE EXO_ROUTER_TRACE_DIR EXO_UNCENSOR_HOOK EXO_UNCENSOR_HOOK_ALWAYS EXO_JACCL_COORD_IP_PREFIX EXO_JACCL_COORD_FROM_IFACES EXO_TAP EXO_TAP_HOST EXO_TAP_RANKS EXO_TAP_X_LAYERS EXO_TAP_STRIDE EXO_DSV41_STREAM_SLOTS EXO_DSV41_STREAM_PROTECTED_SHARE EXO_DSV41_STREAM_NOCACHE EXO_DSV41_STREAM_READ_WORKERS EXO_DSV41_STREAM_PREFILL EXO_DSV41_STREAM_STATS_DIR EXO_DSV41_STREAM_REPACK_DIR EXO_DSV41_STREAM_REPACK_STRICT EXO_STABLE_RANK_ORDER EXO_DSV41_PARK EXO_DSV41_LAYERS; do
+  # EXO_UNCENSOR_HOOK_KERNEL=1 (default OFF): the hook's projection of every site as ONE Metal dispatch (dsv41/hook_proj.py), validated against the reference chain at install, which it falls back to on any failure.
+  for _r1v in EXO_ROUTER_TRACE EXO_ROUTER_TRACE_DIR EXO_UNCENSOR_HOOK EXO_UNCENSOR_HOOK_ALWAYS EXO_UNCENSOR_HOOK_KERNEL EXO_JACCL_COORD_IP_PREFIX EXO_JACCL_COORD_FROM_IFACES EXO_TAP EXO_TAP_HOST EXO_TAP_RANKS EXO_TAP_X_LAYERS EXO_TAP_STRIDE EXO_DSV41_STREAM_SLOTS EXO_DSV41_STREAM_PROTECTED_SHARE EXO_DSV41_STREAM_NOCACHE EXO_DSV41_STREAM_READ_WORKERS EXO_DSV41_STREAM_PREFILL EXO_DSV41_STREAM_STATS_DIR EXO_DSV41_STREAM_REPACK_DIR EXO_DSV41_STREAM_REPACK_STRICT EXO_STABLE_RANK_ORDER EXO_DSV41_PARK EXO_DSV41_LAYERS; do
     if [ -n "${!_r1v:-}" ]; then EXO_ENV="$EXO_ENV $_r1v=${!_r1v}"; fi
   done
   # MLX_JACCL_RELIABLE_INFLIGHT: reliable-path pipeline depth. Depth 8 is
@@ -2988,6 +2989,10 @@ for NODE in "${NODES[@]}"; do
   # never fewer than MIN_G (2 = the product contract). One extra host sync + a cross-rank agreement per round; the ROUNDMEM line carries gate=<ms>. Default unset = always verify all 3 (as before).
   [ -n "${EXO_DSV41_CONF_GATE:-}" ] && EXO_ENV="$EXO_ENV EXO_DSV41_CONF_GATE=$EXO_DSV41_CONF_GATE"
   [ -n "${EXO_DSV41_CONF_GATE_MIN_G:-}" ] && EXO_ENV="$EXO_ENV EXO_DSV41_CONF_GATE_MIN_G=$EXO_DSV41_CONF_GATE_MIN_G"
+  # EXO_DSV41_CONF_GATE_RULE=position|product (default position): product = verify row k while the cumulative product of the confidences is >= tau (tau ~0.4), the expected-value form.
+  [ -n "${EXO_DSV41_CONF_GATE_RULE:-}" ] && EXO_ENV="$EXO_ENV EXO_DSV41_CONF_GATE_RULE=$EXO_DSV41_CONF_GATE_RULE"
+  # EXO_DSV41_DRAFT_WIDTH=W (default off, max 5 = the head's trained block): the DSpark head drafts a block of W positions, only the first 2-3 are verified (the draft block attends bidirectionally, so the trained width matters).
+  [ -n "${EXO_DSV41_DRAFT_WIDTH:-}" ] && EXO_ENV="$EXO_ENV EXO_DSV41_DRAFT_WIDTH=$EXO_DSV41_DRAFT_WIDTH"
   # EXO_REASONING_BUDGET*: the reasoning-budget limiter ported into the dsv41
   # engine (degeneration-guard PHASE 2; docs/dsv41-reasoning-budget-limiter-
   # 2026-10-13.md). Once a still-open reasoning block has run

@@ -105,11 +105,47 @@ _CONF_GATE_TAU, _CONF_GATE_MIN_G = _conf_gate_settings()
 _FORCE_GATE_WIDTH: int | None = None
 
 
-def gate_width(conf: list[float], gamma: int, tau: float, min_g: int) -> int:
-    """Rows of the draft to verify: the number of LEADING positions with ``conf >= tau`` (a NaN stops the run), at least ``min_g``, at most ``gamma``."""
+def _conf_gate_rule() -> str:
+    """``position`` (default) or ``product``: how ``EXO_DSV41_CONF_GATE``'s threshold reads the head's confidences.
+
+    ``position``: verify the leading rows whose OWN confidence is >= tau. ``product``: verify row k while the CUMULATIVE acceptance prod_{i<=k} conf_i is >= tau -- the expected-value rule: row k adds one token
+    exactly when drafts 1..k are all accepted (the confidence is the head's calibrated acceptance), for one row's cost, so it pays once that probability exceeds ROW_MS * tokens_per_round / round_ms
+    (~12.3 * 2.4..3.1 / 85 = 0.35..0.45; tau ~0.4). On 3,090 recorded rounds the two rules reach the same throughput within 3 rows (the product rule is the flatter around its optimum); the product form is the one
+    that extends past 3 rows.
+    """
+    return "product" if os.environ.get("EXO_DSV41_CONF_GATE_RULE", "position").strip().lower() == "product" else "position"
+
+
+_CONF_GATE_RULE = _conf_gate_rule()
+
+
+def _draft_width_setting() -> int:
+    """``EXO_DSV41_DRAFT_WIDTH=W`` (default 0 = off): the DSpark head drafts a block of W positions (at most its trained ``block_size``, 5) while only the first ``gamma`` / gated rows are verified.
+
+    The draft block attends BIDIRECTIONALLY over [context window; all block rows] (mtp.DraftAttention.draft_block), so the draft of position k depends on how many noise rows share the block; the head was
+    trained at block size 5 and the engine has always run it at 3. Verification is exact, so a wider draft cannot change a token -- only how many drafts match.
+    """
+    try:
+        return min(8, max(0, int(os.environ.get("EXO_DSV41_DRAFT_WIDTH", "0") or 0)))
+    except ValueError:
+        return 0
+
+
+_DRAFT_WIDTH = _draft_width_setting()
+
+
+def gate_width(conf: list[float], gamma: int, tau: float, min_g: int, rule: str = "position") -> int:
+    """Rows of the draft to verify: the number of LEADING positions that pass the rule (``position``: ``conf >= tau``; ``product``: the running product of the confidences ``>= tau``; a NaN stops the run),
+    at least ``min_g``, at most ``gamma``."""
     lead = 0
+    prod = 1.0
     for c in conf[:gamma]:
-        if c >= tau:
+        if rule == "product":
+            prod *= c
+            ok = prod >= tau
+        else:
+            ok = c >= tau
+        if ok:
             lead += 1
         else:
             break
@@ -125,7 +161,7 @@ def _round_gate(engine: Any, drafted: mx.array, conf_dev: mx.array, gamma: int, 
     t0 = time.perf_counter()
     mx.eval(drafted, conf_dev)
     conf = [float(v) for v in conf_dev.astype(mx.float32).reshape(-1).tolist()]
-    g = gate_width(conf, gamma, tau, min_g)
+    g = gate_width(conf, gamma, tau, min_g, _CONF_GATE_RULE)
     if _FORCE_GATE_WIDTH is not None:
         g = max(1, min(int(_FORCE_GATE_WIDTH), int(gamma)))
     group = getattr(getattr(engine, "_agreement", None), "group", None)
@@ -796,13 +832,18 @@ def _one_round(
     with span("round.cache_grow"):
         _ensure_capacity_for_round(cache, 1 + gamma)
     position = int(cache.offset)
+    # EXO_DSV41_DRAFT_WIDTH (default off): draft at the head's trained block (up to 5) and verify only the first ``gamma`` positions -- the draft block attends bidirectionally over all its rows, so the
+    # width it was trained at is the one its first positions were calibrated for. Only the narrow slice below ever reaches the verify, the cache or the draft window.
+    _draft_w = gamma
+    if _DRAFT_WIDTH > gamma:
+        _draft_w = min(_DRAFT_WIDTH, max(gamma, int(getattr(head, "block_size", _DRAFT_WIDTH))))
     with span("round.draft"):
         drafted = head.draft(
             anchor.reshape(-1),  # DSparkHead.draft takes [b] anchor ids
             getattr(model, "embed", None),
             getattr(model, "head", None),
             draft_state,
-            width=gamma,
+            width=_draft_w,
         )
     # The real DSparkHead.draft returns (tokens, per-position confidence). The confidence is only kept for the [ROUNDMEM] line (diagnostic runs); it is evaluated together with the verify logits below.
     draft_conf = None
@@ -815,6 +856,12 @@ def _one_round(
                 draft_conf = draft_conf_dev
         drafted = draft_tokens
     drafted = drafted.astype(mx.int32)
+    if int(drafted.shape[1]) > gamma:      # a trained-width draft: the positions past the verify width are dropped here, before the gate, the verify and the confidence log
+        drafted = drafted[:, :gamma]
+        if draft_conf_dev is not None:
+            draft_conf_dev = draft_conf_dev[:, :gamma]
+        if draft_conf is not None:
+            draft_conf = draft_conf[:, :gamma]
     gate_ms: float | None = None
     if _gate_tau is not None and draft_conf_dev is not None:
         with span("round.gate"):

@@ -89,6 +89,9 @@ _FUSED_CALL_SHA = "077786db35ac8eeabb0f592f95084944dfeed50554047758a6d14bf901ec5
 #: seconds between existence checks of a flag file (tests set 0.0)
 _FLAG_EVERY = 0.25
 
+#: Whether the last ``install_hook`` runs the projection through the single-dispatch kernel (EXO_UNCENSOR_HOOK_KERNEL, validated at install); ``install`` reports it as ``hook_kernel``.
+_KERNEL_STATE: dict[str, bool] = {"on": False}
+
 
 def _log():
     try:
@@ -245,8 +248,29 @@ def install_hook(model: Any, npz_path: str, out_dir: str, rank: int = 0) -> int:
     flag = (lambda: True) if always else _Flag(os.path.join(out_dir, "HOOK"))
     qt = mx.array(np.ascontiguousarray(Q.T))  # [2, dim]
     n = 0
+    dim = int(Q.shape[0])
+    # EXO_UNCENSOR_HOOK_KERNEL=1 (default OFF): the projection of every site as ONE Metal dispatch (dsv41/hook_proj.py) instead of five MLX ops. Validated against the reference chain on this very geometry
+    # when the hook is installed; on any failure the reference chain stays in use (and says why in the log), so the flag can never take the lane down or change what the hook does beyond fp32 rounding.
+    kernel_on = False
+    if os.environ.get("EXO_UNCENSOR_HOOK_KERNEL", "0") == "1":
+        try:
+            from exo.worker.engines.mlx.dsv41 import hook_proj
+
+            kernel_on, why = hook_proj.selfcheck(mx.array(np.ascontiguousarray(Q)), qt)
+        except Exception as e:  # noqa: BLE001
+            hook_proj, kernel_on, why = None, False, f"{type(e).__name__}: {e}"
+        _log().info(f"[R1] uncensor hook kernel: {'ON (one dispatch per site)' if kernel_on else 'OFF, reference chain kept'} ({why})")
+    _KERNEL_STATE["on"] = kernel_on
 
     def make_post(qs: Any):
+        if kernel_on:
+            def post(y: Any):
+                if hook_proj.supported(y, dim):
+                    return hook_proj.project_out(y, qs, qt)
+                return hook_proj.reference(y, qs, qt)
+
+            return post
+
         def post(y: Any):
             yf = y.astype(mx.float32)
             return (yf - (yf @ qs) @ qt).astype(y.dtype)
@@ -543,6 +567,7 @@ def install(model: Any, group: Any) -> dict[str, int]:
     if hook_path:
         rank = 0 if group is None else int(group.rank())
         out["hook_sites"] = install_hook(model, hook_path, out_dir, rank)
+        out["hook_kernel"] = int(_KERNEL_STATE["on"])
     if tap_on:
         out["tap_blocks"] = install_tap(model, group, out_dir)
     _log().info(f"[R1] instrumentation installed: {out} (dir {out_dir})")

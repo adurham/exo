@@ -185,7 +185,12 @@ def contiguous_repeat_penalties(
     h = [int(t) for t in history[-need:]] if need > 0 else []
     limit = min(int(max_period), len(h) // int(min_blocks))
     out: dict[int, float] = {}
+    # A period p can only qualify when the LAST token of the history also sits one period back (the block comparison below starts with ``h[-2p:-p] == h[-p:]``, whose last elements are
+    # ``h[-p-1]`` and ``h[-1]``): reject the rest with one int compare instead of a slice and a list compare. ``limit <= len(h) // 2`` keeps ``h[-1 - p]`` in range. Same result for every input.
+    last_tok = h[-1] if h else 0
     for p in range(1, limit + 1):
+        if h[-1 - p] != last_tok:
+            continue
         last = h[-p:]
         ok = True
         for b in range(2, int(min_blocks) + 1):
@@ -287,6 +292,38 @@ def _argmax_last(x: Any):
     return x.argmax(axis=-1)
 
 
+def _argmax_after_ban_mx(
+    mx: Any, logits: Any, banned_per_row: list[Any]
+) -> tuple[list[int], Any, list[bool], list[int]]:
+    """:func:`argmax_after_ban_detailed` for an ``mlx`` ``[rows, vocab]`` array: same ids, same ``changed`` / ``masked_counts``, ONE host sync.
+
+    * No row has anything to mask (the overwhelmingly common round): the masked rows ARE the logits and the picked id is the plain argmax, so there is nothing to clone or compare -- one argmax,
+      one sync. The returned ``masked`` is the input itself (read-only for every caller).
+    * Otherwise: mask as before, then the picked ids, the plain ids and every row's maximum (the all-banned test) are evaluated TOGETHER and read back once, instead of three syncs per row.
+    ``mx.max`` / ``mx.argmax`` over the batch are exactly the per-row ``.max()`` / ``argmax`` the loop took, so every id and flag is the same.
+    """
+    n_rows = len(banned_per_row)
+    counts = [len(b) for b in banned_per_row]
+    if not any(counts):
+        plain_a = mx.argmax(logits, axis=-1)
+        mx.eval(plain_a)
+        plain = plain_a.reshape(-1).tolist()
+        return [int(plain[r]) for r in range(n_rows)], logits, [False] * n_rows, counts
+    masked = mask_rows(logits, banned_per_row)
+    picked_a = mx.argmax(masked, axis=-1)
+    plain_a = mx.argmax(logits, axis=-1)
+    rowmax_a = mx.max(masked, axis=-1)
+    mx.eval(picked_a, plain_a, rowmax_a)
+    picked, plain, rowmax = picked_a.reshape(-1).tolist(), plain_a.reshape(-1).tolist(), rowmax_a.reshape(-1).tolist()
+    ids: list[int] = []
+    changed: list[bool] = []
+    for row in range(n_rows):
+        fully_banned = float(rowmax[row]) == NEG_INF
+        ids.append(int(plain[row]) if fully_banned else int(picked[row]))
+        changed.append((not fully_banned) and int(picked[row]) != int(plain[row]))
+    return ids, masked, changed, counts
+
+
 def argmax_after_ban_detailed(
     logits: Any, banned_per_row: list[set[int]]
 ) -> tuple[list[int], Any, list[bool], list[int]]:
@@ -305,7 +342,16 @@ def argmax_after_ban_detailed(
     only for the all-banned fallback and this diagnostic count: a caller on the
     enabled path never computes a raw argmax of its own, so the committed token can
     never be a raw/sharded argmax.
+
+    On an ``mlx`` array the whole batch is decided in ONE device round trip
+    (:func:`_argmax_after_ban_mx`): the row-by-row loop below forces three host
+    syncs per row (``masked[row].max()``, ``plain[row]``, ``picked[row]``), i.e.
+    ~12 GPU round trips per speculative round, even though the ban moves nothing in
+    almost every round. The numpy stand-in the CPU tests pass keeps the loop.
     """
+    mx = _maybe_mlx()
+    if mx is not None and isinstance(logits, mx.array):
+        return _argmax_after_ban_mx(mx, logits, banned_per_row)
     masked = mask_rows(logits, banned_per_row)
     picked = _argmax_last(masked)
     plain = _argmax_last(logits)
@@ -487,8 +533,16 @@ class NoRepeatNgram:
         """One graded penalty map per verify-batch row (see ``banned_per_row``)."""
         if not self.enabled:
             return [{} for _ in range(len(draft) + 1)]
-        rows = [self.penalties(history)]
-        context = [int(t) for t in history]
+        # Only the TAIL of the produced history is ever read: the contiguous rule looks at the last ``max_period * (min_blocks + 1)`` ids, the n-gram rule at the last ``window + n``. Converting the
+        # whole history (every produced token of a long answer) to ints each round was O(len(history)) per round for nothing; the tail gives the same sets (``lo`` is tail-aligned).
+        keep = 0
+        if self.legacy_enabled:
+            keep = max(keep, int(self.window) + int(self.n) + 1)
+        if self.contig_enabled:
+            keep = max(keep, int(self.contig_max_period) * (int(self.contig_min_blocks) + 1))
+        tail = history[-keep:] if (keep > 0 and len(history) > keep) else history
+        rows = [self.penalties(tail)]
+        context = [int(t) for t in tail]
         for token in draft:
             context.append(int(token))
             rows.append(self.penalties(context))
