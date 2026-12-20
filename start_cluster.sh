@@ -100,6 +100,21 @@ EXO_UV_FROZEN_FLAG=""
 if [ "${DSV41_DENSE}" != "exl3" ]; then
   : "${DSV41_DENSE_POLICY:=layers.*.ffn.shared_experts.*=q8g64}"
 fi
+# ===== BEGIN FINAL DEFAULTS (2026-12-19) =====
+# The decode / prefill / control-plane settings validated on the two-Studio DSv4.1 lane at 491K (arm numbers: ~/.hermes/skills/devops/mac-studio-llm-serving/references/dsv41-depth-round10.md).
+# `: "${VAR=value}"` assigns ONLY when VAR is unset, so `VAR= ./start_cluster.sh` (empty) or `VAR=0` still switches one off for an A/B. Each is forwarded to BOTH ranks by the EXO_ENV lines below.
+: "${EXO_WORKER_PLAN_EVENT_WAKE=1}"          # the worker's plan_step wakes on the state change, not a 100 ms tick: state-applied -> observed median 0.2 ms, 0 timeout-driven wakes in 13.2K pairs per node (paired by event_idx)
+: "${EXO_FORCE_MASTER_NODE=macstudio-m4-1}"   # the master runs on the API node: POST -> prefill start 214 -> 196 ms
+: "${EXO_API_SLIM_INPUT=1}"                   # the command carries the conversation once: 196 -> 147 ms
+: "${DSV41_SPARSE_PREFILL_MIN_ROWS=256}"      # prefill kernels only above 256 rows: short prompts keep the kernel-off numerics (30/30 text-identical), a real delta (~1.8K rows) stays on them
+: "${DSV41_ENGRAM_WKV_TP=1}"                  # engram wkv tensor-parallel split: decode round -3.0 ms, -0.63 GB per rank, prefill unchanged
+: "${EXO_UNCENSOR_HOOK_KERNEL=1}"             # the uncensor hook's projection as ONE Metal dispatch (self-checked at install, the reference chain stays the fallback): decode round -4.3 ms
+: "${EXO_DSV41_CONF_GATE=0.4}"                # confidence-gated verify width (product rule, floor 1): texts identical to the ungated arm (23/23), 24-output panel ALL +3.0 %, prose +5.6 %
+: "${EXO_DSV41_CONF_GATE_RULE=product}"
+: "${EXO_DSV41_CONF_GATE_MIN_G=1}"
+: "${EXO_DSV41_GATE_AGREE=main}"           # how the two ranks agree on the gated width: coord = the TCP coord group, main = one tiny all_sum on the model group
+: "${DSV41_AFFINE_FUSE=0}"             # the affine dense launch diet (bit-identical on Metal); 1 only when its lane arm proved identical texts and a shorter round
+# ===== END FINAL DEFAULTS =====
 # 2026-06-04: libp2p -> zenoh migration (exo #2132) renamed this env var.
 # main.py hard-errors if the old EXO_LIBP2P_NAMESPACE is even present.
 : "${EXO_ZENOH_NAMESPACE:=MAC_STUDIO_CLUSTER}"
@@ -141,7 +156,7 @@ fi
 # Streamed routed experts (EXO_DSV41_STREAM_SLOTS) stage a whole layer of experts per prefill chunk (layer-major scratch fill, ~35-50 s per chunk on 33K prompts at
 # 2048, measured 2026-12-17: 884 s TTFT vs 145 s resident), so the staging is amortised over bigger chunks.
 if [ -n "${EXO_DSV41_STREAM_SLOTS:-}" ] && [ "${EXO_DSV41_STREAM_SLOTS}" != "0" ]; then : "${EXO_PREFILL_STEP_SIZE:=8192}"; fi
-: "${EXO_PREFILL_STEP_SIZE:=2048}" # 2026-10-06 RETESTED, REVERTED: on the M2/sparse stack 4096 measured +2.0% shallow (160K) but -0.9% at 750K and -0.3% at 1M (policy keeps 4096 out to ~600K offset; the big-chunk transient hurts exactly where production lives). The old "4096 breaks quality" claim WAS falsified (battery CLEAN at 350K) -- the reason to keep 2048 is now PERFORMANCE at depth, not quality. =4096 remains a valid shallow-workload override.
+: "${EXO_PREFILL_STEP_SIZE:=4096}" # 2026-12-19 FLIPPED to 4096 (two reps per size at 491K: mean client prefill rate 291 -> 310 tok/s, a ~1.8K-row delta is one chunk either way; peak 110.2 GiB under the 111.3 GiB gc trigger; forced-output prompts give the same text at 3.86 vs 3.85 tok/round; dsv41/session.py::choose_prefill_step still caps the step at EXO_PREFILL_TRANSIENT_BUDGET_MB / offset, so deeper sessions fall back by themselves). Earlier: 2026-10-06 RETESTED, REVERTED: on the M2/sparse stack 4096 measured +2.0% shallow (160K) but -0.9% at 750K and -0.3% at 1M (policy keeps 4096 out to ~600K offset; the big-chunk transient hurts exactly where production lives). The old "4096 breaks quality" claim WAS falsified (battery CLEAN at 350K) -- the reason to keep 2048 is now PERFORMANCE at depth, not quality. =4096 remains a valid shallow-workload override.
 # Context-adaptive prefill chunk sizing (2026-06-21). At LOW context, larger
 # chunks (256) amortize the ~390ms per-chunk fixed overhead (43 layers x kernel
 # launches x RDMA all_sum x eval x clear_cache) — +39% throughput at 100K. But
