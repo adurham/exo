@@ -99,6 +99,13 @@ def strip_dsml_v41(text: str) -> str:
     return _DSML_V41_ORPHAN.sub("", _DSML_V41_TAG.sub("", text))
 
 
+#: ``resolve_dsml_v41_ids`` is a pure function of the tokenizer's vocab, but ``get_vocab()`` builds a fresh ~129K-entry dict on EVERY call (~20 ms: the ``generator + parser`` figure of the
+#: ``[DSV41] path:`` request line) and the request path calls it once per request, on the critical path before the prefill can start. The SUCCESSFUL result is therefore cached per tokenizer
+#: object (a strong reference is kept, so an ``id()`` can never be reused while its entry lives; the tokenizer lives as long as the process). A ``get_vocab`` failure is never cached.
+_DSML_IDS_CACHE: dict[int, tuple[object, frozenset[int]]] = {}
+_DSML_IDS_CACHE_MAX = 8
+
+
 def resolve_dsml_v41_ids(tokenizer: TokenizerWrapper) -> frozenset[int]:
     """Vocab id of the V4.1 sentinel, for real-vs-quoted detection.
 
@@ -108,7 +115,12 @@ def resolve_dsml_v41_ids(tokenizer: TokenizerWrapper) -> frozenset[int]:
     today's behaviour. The V4 sentinel is deliberately NOT included here -- a V4
     tool call emitted by this checkpoint is not something the checkpoint was
     trained to do, and including it would weaken the detector.
+
+    Cached per tokenizer object (see ``_DSML_IDS_CACHE``): the vocab scan runs once, not once per request.
     """
+    hit = _DSML_IDS_CACHE.get(id(tokenizer))
+    if hit is not None and hit[0] is tokenizer:
+        return hit[1]
     hf = getattr(tokenizer, "_tokenizer", tokenizer)
     try:
         vocab: dict[str, int] = hf.get_vocab()
@@ -124,7 +136,11 @@ def resolve_dsml_v41_ids(tokenizer: TokenizerWrapper) -> frozenset[int]:
             "[DSV41] tokenizer has no ｜DSML｜ sentinel; DSML tool-call detection "
             "falls back to text-only matching"
         )
-    return frozenset(ids)
+    resolved = frozenset(ids)
+    if len(_DSML_IDS_CACHE) >= _DSML_IDS_CACHE_MAX:
+        _DSML_IDS_CACHE.clear()
+    _DSML_IDS_CACHE[id(tokenizer)] = (tokenizer, resolved)
+    return resolved
 
 
 def strip_orphan_dsml_v41(

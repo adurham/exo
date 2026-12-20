@@ -975,3 +975,125 @@ def test_graded_tier_word_loop_goes_hard_on_fifth():
     five = ban.penalties(phrase * 5)
     assert four[11] != float("-inf")           # first tier: graded
     assert five[11] == float("-inf")           # one more block: hard
+
+
+# --------------------------------------------------------------------------
+# the confidence gate (EXO_DSV41_CONF_GATE) with the loop-escape ban on -- the PRODUCTION lane's configuration
+# --------------------------------------------------------------------------
+# The lane ships with EXO_DSV41_CONTIG_REPEAT_MAX_PERIOD=64, so ``ban.enabled`` is true for every request. The gate used to step aside for an enabled ban, which made it a silent no-op there
+# (its first lane arm gated 0 of 3,249 rounds). Row i of the verify is masked from ``history + draft[:i]`` only, so a shorter verify commits a PREFIX of the tokens the full one would.
+
+
+class _ConfVerifyHead(_VerifyHead):
+    """_VerifyHead that also returns the per-position confidence the gate reads (the real DSparkHead returns ``(tokens, confidence)``)."""
+
+    def __init__(self, script: list[int], conf: list[float]) -> None:
+        super().__init__(script)
+        self._conf = [float(c) for c in conf]
+
+    def draft(self, anchor: Any, embed: Any, head: Any, caches: Any, *, width: int) -> Any:
+        tokens, _ = super().draft(anchor, embed, head, caches, width=width)
+        return tokens, mx.array([self._conf[: int(width)]], dtype=mx.float32)
+
+
+class _FedModel(_VerifyModel):
+    """_VerifyModel that records how many rows each forward was fed."""
+
+    def __init__(self, rows: list[np.ndarray]) -> None:
+        super().__init__(rows)
+        self.fed: list[int] = []
+
+    def __call__(self, ids: Any, cache: Any, *args: Any, **kwargs: Any) -> Any:
+        self.fed.append(int(ids.shape[1]))
+        return super().__call__(ids, cache, *args, **kwargs)
+
+
+def _production_ban() -> nr.NoRepeatNgram:
+    """The lane's loop escape: the contiguous-period rule alone (n=0), period <= 64, 4 blocks, soft tier."""
+    return nr.NoRepeatNgram(
+        n=0, window=2048, contig_max_period=64, contig_min_blocks=4, contig_word_only=False,
+        soft_multiplier=2.0, soft_base=1.75, soft_allowed=4,
+    )
+
+
+def _gated_ban_round(
+    monkeypatch: pytest.MonkeyPatch, history: list[int], *, conf: list[float], tau: float | None,
+    gamma: int = 3, sampling: Any = None, policy_gamma: int | None = None,
+) -> tuple[list[int], int, int, list[int]]:
+    """One real ``_one_round`` with the production ban on and the confidence gate at ``tau`` (None = off).
+
+    The draft FOLLOWS the attractor, so it agrees with the raw target at every row; with nothing banned every drafted row is accepted.
+    Returns ``(committed, accepted, verified_width, rows_fed_to_the_model)``.
+    """
+    monkeypatch.setattr(rounds_mod, "_CONF_GATE_TAU", tau)
+    monkeypatch.setattr(rounds_mod, "_CONF_GATE_MIN_G", 2)
+    monkeypatch.setattr(rounds_mod, "_FORCE_GATE_WIDTH", None)
+    draft: list[int] = []
+    for _ in range(gamma):
+        draft.append(int(np.argmax(_attractor_logits(history + draft))))
+    rows = [_attractor_logits(history + draft[:k])[0] for k in range(gamma + 1)]
+    model = _FedModel(rows)
+    committed, _ms, accepted, g = _one_round(
+        SimpleNamespace(_draft_windows={}, _sampling_step=0),  # type: ignore[arg-type]  # a fake engine
+        model=model,
+        cache=_RingCache(),
+        token=history[-1],
+        head=_ConfVerifyHead(draft, conf),
+        policy=_FixedPolicy(gamma if policy_gamma is None else policy_gamma),
+        draft_state=SimpleNamespace(),
+        ban=_production_ban(),
+        history=history,
+        ban_stats=nr.BanTurnStats(),
+        sampling=sampling,
+    )
+    return [int(t) for t in committed], int(accepted), int(g), model.fed
+
+
+def test_the_production_ban_config_is_enabled() -> None:
+    assert _production_ban().enabled is True       # the condition that used to veto the gate
+
+
+def test_conf_gate_runs_with_the_loop_escape_ban_and_commits_a_prefix_of_the_same_tokens(monkeypatch: pytest.MonkeyPatch) -> None:
+    history = list(SEED_IDS)
+    conf = [0.95, 0.9, 0.1]
+    full, full_acc, full_g, full_fed = _gated_ban_round(monkeypatch, history, conf=conf, tau=None)
+    assert (full_g, full_acc, full_fed) == (3, 3, [4]) and len(full) == 4, "precondition: ban on, nothing banned, every draft row accepted"
+    gated, acc, g, fed = _gated_ban_round(monkeypatch, history, conf=conf, tau=0.6)
+    assert (g, fed) == (2, [3]), "the gate must run although the ban is enabled: anchor + the 2 confident rows"
+    assert acc == 2
+    assert gated == full[:3], "a shorter verify commits a prefix of what the full verify commits"
+
+
+def test_conf_gate_with_the_ban_firing_commits_the_same_escape_token(monkeypatch: pytest.MonkeyPatch) -> None:
+    history = list(SEED_IDS) + list(BLOCK) * 5         # the loop: five identical blocks = the contiguous rule's HARD tier masks the attractor at row 0
+    conf = [0.95, 0.9, 0.1]
+    full, full_acc, full_g, _ = _gated_ban_round(monkeypatch, history, conf=conf, tau=None)
+    gated, acc, g, fed = _gated_ban_round(monkeypatch, history, conf=conf, tau=0.6)
+    assert full_g == 3 and g == 2 and fed == [3]
+    assert full == gated == [HEALTHY] and full_acc == acc == 0
+
+
+def test_conf_gate_with_the_ban_in_its_soft_tier_still_commits_a_prefix(monkeypatch: pytest.MonkeyPatch) -> None:
+    history = list(SEED_IDS) + list(BLOCK) * 4         # four blocks: the SOFT tier (a 2-logit penalty does not flip the 10-vs-5 attractor), so the loop token is still accepted
+    conf = [0.95, 0.9, 0.1]
+    full, full_acc, _, _ = _gated_ban_round(monkeypatch, history, conf=conf, tau=None)
+    gated, acc, g, fed = _gated_ban_round(monkeypatch, history, conf=conf, tau=0.6)
+    assert (g, fed) == (2, [3]) and acc == 2 and full_acc == 3
+    assert gated == full[:3]
+
+
+def test_conf_gate_off_is_the_old_full_width_round_with_the_ban_on(monkeypatch: pytest.MonkeyPatch) -> None:
+    history = list(SEED_IDS)
+    _, _, g, fed = _gated_ban_round(monkeypatch, history, conf=[0.1, 0.1, 0.1], tau=None)
+    assert (g, fed) == (3, [4])
+
+
+def test_conf_gate_still_steps_aside_for_a_sampling_request(monkeypatch: pytest.MonkeyPatch) -> None:
+    from exo.worker.engines.mlx.dsv41.sampling import Sampling
+
+    history = list(SEED_IDS)
+    # all three rows are confident: an engaged gate would verify 3 drafted rows (4 fed); the veto keeps the policy's width 2 (3 fed)
+    _, _, g, fed = _gated_ban_round(
+        monkeypatch, history, conf=[0.95, 0.95, 0.95], tau=0.6, gamma=3, policy_gamma=2, sampling=Sampling(temperature=0.7, seed=3),
+    )
+    assert (g, fed) == (2, [3])

@@ -79,8 +79,8 @@ def _conf_gate_settings() -> tuple[float | None, int]:
     EXO_DSV41_CONF_GATE=<tau> (e.g. 0.6): the DSpark head still drafts its full width (3), but the verify forward feeds the anchor plus only the LEADING drafted positions whose confidence -- the head's
     own trained acceptance predictor, calibrated at 0.38 / 0.56 / 0.79 / 0.98 acceptance for confidence below .3 / .5-.7 / .7-.85 / above .85 -- is >= tau. Each verified row costs ~12.3 ms (measured: round
     p50 83.6 ms at g=2 vs 95.9 at g=3), so a row that is unlikely to be accepted is cheaper left out. EXO_DSV41_CONF_GATE_MIN_G (default 2) is the smallest width the gate may pick: the product contract is a 2- or
-    3-token draft per round, and a verify of 1 would throw the head away. Greedy requests only (no ban, no sampling): there the committed tokens are always the target's own argmaxes, so the gate changes
-    how many a round commits, never which.
+    3-token draft per round, and a verify of 1 would throw the head away. Greedy requests only (no sampling): there the committed tokens are always the target's own (ban-masked, when the loop escape is on)
+    argmaxes, so the gate changes how many a round commits, never which. The loop-escape ban does not veto it -- the production lane ships with the ban on, so a veto would turn the gate into a no-op there.
     """
     raw = os.environ.get("EXO_DSV41_CONF_GATE", "").strip()
     if not raw:
@@ -782,8 +782,11 @@ def _one_round(
 
     gamma = int(policy.next()) if policy is not None else 1
     # Confidence gate (EXO_DSV41_CONF_GATE=<tau>, default off; greedy requests only): draft the head's full width, then verify only as many leading rows as the head is confident about.
+    # The loop-escape ban does NOT veto it: the production lane ships with EXO_DSV41_CONTIG_REPEAT_MAX_PERIOD=64, so ``ban.enabled`` is true for every request, and a gate that stepped aside for it would
+    # never run there (the first lane arm of the gate gated 0 of 3,249 rounds for exactly that reason). Row i of the verify is masked from ``history + draft[:i]`` only, and the accept / commit loop reads only
+    # ``draft`` and ``target``, so a shorter verify commits a PREFIX of the tokens the full one would (tests/test_dsv41_no_repeat_ngram.py::test_conf_gate_*). Sampling (temperature > 0) still vetoes it.
     _gate_tau = _CONF_GATE_TAU
-    if _gate_tau is not None and (ban is not None and ban.enabled or sampling is not None and not sampling.greedy):
+    if _gate_tau is not None and sampling is not None and not sampling.greedy:
         _gate_tau = None
     if _gate_tau is not None:
         gamma = max(gamma, _GAMMA_CHOICES[-1])

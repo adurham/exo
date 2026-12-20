@@ -3135,6 +3135,11 @@ for NODE in "${NODES[@]}"; do
   [ -n "${DSV41_ENGRAM_NOCACHE:-}" ] && EXO_ENV="$EXO_ENV DSV41_ENGRAM_NOCACHE=$DSV41_ENGRAM_NOCACHE"
   # DSV41_ENGRAM_CGATHER=1: the prefill engram row read runs each slice's pread loop in C (GIL released; built once into ~/.cache/dsv41 with the host's cc, Python loop on any failure). Default off.
   [ -n "${DSV41_ENGRAM_CGATHER:-}" ] && EXO_ENV="$EXO_ENV DSV41_ENGRAM_CGATHER=$DSV41_ENGRAM_CGATHER"
+  # DSV41_ENGRAM_WKV_TP=1 (mlx-lm, default off): tensor-parallel split of the engram wkv projection ([4, 6144] x [6144, 25600] fp32, ~1.95 ms per call, run IN FULL on both ranks today): each rank keeps half of the output rows
+  # (-315 MB per engram layer per rank) and the partial reductions + the output are all-summed. DSV41_ENGRAM_WKV_TP_GATHER=out|value picks the gather (value = one collective per engram layer instead of two). Both
+  # variables MUST reach both ranks identically (they do: one EXO_ENV string): a rank that issues collectives its peer does not wedges JACCL.
+  [ -n "${DSV41_ENGRAM_WKV_TP:-}" ] && EXO_ENV="$EXO_ENV DSV41_ENGRAM_WKV_TP=$DSV41_ENGRAM_WKV_TP"
+  [ -n "${DSV41_ENGRAM_WKV_TP_GATHER:-}" ] && EXO_ENV="$EXO_ENV DSV41_ENGRAM_WKV_TP_GATHER=$DSV41_ENGRAM_WKV_TP_GATHER"
   # DSV41_ATTN_ALLSUM_SPLIT=P: a prefill attention output (>= DSV41_ATTN_ALLSUM_SPLIT_MIN_ROWS rows) is projected and all-summed in P row chunks so the CPU-stream collective of chunk i overlaps the GPU projection of chunk
   # i+1 (bit-identical, default off = 1). EXL3_MM_SEG=v19f is forwarded by the EXL3 block above.
   [ -n "${DSV41_ATTN_ALLSUM_SPLIT:-}" ] && EXO_ENV="$EXO_ENV DSV41_ATTN_ALLSUM_SPLIT=$DSV41_ATTN_ALLSUM_SPLIT"
