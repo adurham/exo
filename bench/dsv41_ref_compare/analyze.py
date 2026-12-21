@@ -288,6 +288,7 @@ def main() -> int:
         x = pt[t]
         L.append("| %s | %d | %.1f [%.0f, %.0f] | %.1f [%.0f, %.0f] | %s | %d | %d | %.3f | %.1f |" % (t, x["n"], x["acc_a"], *x["ci_a"], x["acc_b"], *x["ci_b"], fmt(x["delta"]), x["a_only"], x["b_only"], x["p"], x["disc"]))
     L.append("\n### Breakdown by stratum (descriptive: where would a gap sit? small cells are noise)\n")
+    strata_out: dict = {}
     for t in sorted(pt):
         keys = sorted({k for r in pooled_rows if r[0] == t for k in r[3]})
         for k in keys:
@@ -299,6 +300,7 @@ def main() -> int:
                     g[1] += int(a_ok)
                     g[2] += int(b_ok)
             if len(groups) > 1:
+                strata_out.setdefault(t, {})[k] = {v: g for v, g in groups.items()}
                 L.append("- **%s / %s**: " % (t, k) + "; ".join("%s n=%d ours %.0f / hosted %.0f (%+.0f)" % (v, g[0], 100 * g[1] / g[0], 100 * g[2] / g[0], 100 * (g[1] - g[2]) / g[0]) for v, g in sorted(groups.items())))
     if noise:
         L.append("\n### Noise floor per task (hosted2 vs hosted1)\n")
@@ -332,7 +334,13 @@ def main() -> int:
     od = os.path.join(RESULTS, a.out)
     os.makedirs(od, exist_ok=True)
     open(os.path.join(od, "report.md"), "w").write(rep)
-    json.dump({"verdict": verdict, "why": why, "primary": prim, "per_task": pt, "noise": noise, "attribution": attr, "ledger": ledger, "refusal": refusal, "prose": prose}, open(os.path.join(od, "report.json"), "w"), indent=1, default=str)
+    if prim:
+        prim["disc"] = disc(pooled_rows)
+    if noise and noise.get("boot"):
+        noise["disc"] = disc([r for r in pair_table(G, host2, host, False)[0] if G.pooled(r[0])])
+    arms = {lab: stats_of(A, lab) for lab, A in (("ours", ours), ("hosted", host), ("hosted2", host2), ("nohook", nohook)) if A is not None}
+    json.dump({"verdict": verdict, "why": why, "primary": prim, "per_task": pt, "noise": noise, "attribution": attr, "ledger": ledger, "refusal": refusal, "prose": prose, "arms": arms, "strata": strata_out,
+               "labels": {"ours": a.ours, "hosted": a.hosted, "hosted2": a.hosted2, "nohook": a.nohook}, "margin": a.margin, "boot": a.boot}, open(os.path.join(od, "report.json"), "w"), indent=1, default=str)
     print(rep)
     return 0
 

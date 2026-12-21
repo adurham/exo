@@ -11,6 +11,12 @@ import copy
 import functools
 import json
 import os
+import random
+import zlib
+
+import langdetect
+
+langdetect.DetectorFactory.seed = 0        # langdetect.detect is randomised unless seeded: change_case:english_* must grade the same response the same way every time
 
 # NLTK data lives in the Hermes cache; set NLTK_DATA before importing nltk,
 # which happens when tasks._ifeval.instructions_util is imported below.
@@ -112,21 +118,33 @@ def _make_instruction(instruction_id: str, kwargs: dict, prompt: str):
 
 
 def _check_all(gold: dict, content: str) -> bool:
-    """Official prompt-level strict check: every instruction must be satisfied."""
+    """Official prompt-level strict check: every instruction must be satisfied.
+
+    DETERMINISTIC (2026-12-20): the official checkers are random in two places, so the SAME response used to grade differently on every pass (3 of 300 requests flipped between six regrades of the
+    identical hosted answers, which made one report disagree with itself: hosted IFEval 88.0 % in one table, 87.3 % in another):
+      * ``letter_frequency`` with a non-letter ``letter`` ('!', '#') draws a RANDOM ASCII letter on every instantiation (an upstream quirk);
+      * ``change_case:english_*`` calls ``langdetect.detect``, which is randomised unless ``DetectorFactory.seed`` is set.
+    The random module is seeded from the request's prompt (so both arms of a pair are graded with the same letter, and a regrade is identical) and restored afterwards; langdetect is seeded at import.
+    """
     instruction_id_list = gold["instruction_id_list"]
     kwargs_list = gold["kwargs"]
     prompt = gold.get("prompt", "")
     if len(instruction_id_list) != len(kwargs_list):
         return False
-    for instruction_id, kwargs in zip(instruction_id_list, kwargs_list):
-        try:
-            instruction = _make_instruction(instruction_id, kwargs, prompt)
-            if not instruction.check_following(content):
+    state = random.getstate()
+    random.seed(zlib.crc32(prompt.encode("utf-8")))
+    try:
+        for instruction_id, kwargs in zip(instruction_id_list, kwargs_list):
+            try:
+                instruction = _make_instruction(instruction_id, kwargs, prompt)
+                if not instruction.check_following(content):
+                    return False
+            except Exception:
+                # Never raise on odd model output / odd checker input.
                 return False
-        except Exception:
-            # Never raise on odd model output / odd checker input.
-            return False
-    return True
+        return True
+    finally:
+        random.setstate(state)
 
 
 def grade(req: Request, resp: Response) -> dict[str, bool]:
