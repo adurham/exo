@@ -94,6 +94,7 @@ class FakeAPI:
         self.commands: list[Any] = []
         self._swap_lock: Any = None
         self.delete_applies = True
+        self.memory_returns = True
         self.new_ready = True
         self.new_failed = False
         self.placement_calls = 0
@@ -120,6 +121,9 @@ class FakeAPI:
             old = self.state.instances.pop(command.instance_id)
             for rid in list(old.shard_assignments.runner_to_shard):
                 self.state.runners.pop(rid, None)
+            # the unloaded runner's wired memory comes back to the OS
+            if self.memory_returns:
+                self.state.node_memory = {"n1": _mem(105), "n2": _mem(107)}
             return
         if isinstance(command, CreateInstance):
             inst = command.instance
@@ -183,6 +187,7 @@ async def test_swap_unloads_gates_places_and_copies_settings() -> None:
 async def test_swap_waits_for_reclaim_gate_before_placing() -> None:
     api = FakeAPI()
     _seed_old(api)
+    api.memory_returns = False
 
     class CountingMem(dict):  # type: ignore[type-arg]
         reads = 0
@@ -205,6 +210,7 @@ async def test_swap_waits_for_reclaim_gate_before_placing() -> None:
 async def test_swap_reclaim_timeout_places_nothing() -> None:
     api = FakeAPI()
     _seed_old(api)
+    api.memory_returns = False
     api.state.node_memory = {"n1": _mem(30), "n2": _mem(35)}
 
     with pytest.raises(HTTPException) as ei:
