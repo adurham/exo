@@ -122,6 +122,25 @@ def parse_cert(path: str) -> dict:
         if m:
             out["scale"].setdefault("F", {}).update({"rows": int(m.group(1)), "small": int(m.group(3))})
             out["scale"].setdefault("D2", {}).update({"small": int(m.group(6))})
+    sec = ""
+    for ln in rows:
+        if ln.startswith("== "):
+            sec = ln
+        if sec.startswith("== 2 behavioural"):
+            m = re.match(r"^(nothink|think)\s+(off|on)\s+\|\s*(\d+)/(\d+)/(\d+)/(\d+)", ln)
+            if m:
+                out.setdefault("refusal", {})[(m.group(1), m.group(2))] = (int(m.group(3)), int(m.group(3)) + int(m.group(4)))
+            if ln.startswith("VERDICT:"):
+                out["refusal_verdict"] = ln.split(":", 1)[1].strip()
+        if sec.startswith("== compare finF350"):
+            m = re.search(r"text_hash A=(\w+) B=(\w+)", ln)
+            if m:
+                out.setdefault("hashes", []).append(m.group(1) == m.group(2))
+            m = re.match(r"^\s*summary B: .*'needles_pass': (\d+), 'needles_n': (\d+), 'tools_pass': (\d+), 'tools_n': (\d+)", ln)
+            if m:
+                out["battery"] = tuple(int(x) for x in m.groups())
+            if ln.startswith("VERDICT:"):
+                out["battery_verdict"] = ln.split(":", 1)[1].strip()
     for ln in rows:
         m = re.match(r"^## phase B: ([\d.]+) h, (\d+) probes, (\d+) chains, (\d+) scale probes, (\d+) cancels, (\d+) long decodes", ln)
         if m:
@@ -278,6 +297,14 @@ def main() -> int:
             add("\n## Supplement: one ~480K-token document (the lane's operating range; the baseline stops at 350K)\n")
             add("30 items (multi-needle retrieval, aggregation, state tracking) over one document of ~480K tokens, ours vs two hosted runs (separate labels, outside the pooled endpoint): ours %.1f %% vs hosted %.1f %% (%s points, %d vs %d discordant items)%s. By kind: %s." % (
                 t4["acc_a"], t4["acc_b"], fmt(t4["delta"], 1), t4["a_only"], t4["b_only"], ("; hosted run 2 vs run 1: %.1f %% vs %.1f %% (%d vs %d discordant)" % (n2["acc_a"], n2["acc_b"], n2["a_only"], n2["b_only"])) if n2 else "", kinds))
+            try:
+                lab = r4.get("labels", {})
+                ko = ("longctx480", "longctx480:480k:r1")
+                vo, vh = load_label(lab["ours"])[ko], load_label(lab["hosted"])[ko]
+                add("* Cold prefill of the %s-token prompt (the first request; the other two hit the prefix cache): ours %.0f s = **%.0f tok/s**, the hosted API %.0f s." % (
+                    format(vo["resp"].usage.get("prompt_tokens") or 0, ","), vo["resp"].usage.get("ttft_s") or 0, (vo["resp"].usage.get("prompt_tokens") or 0) / max(vo["resp"].usage.get("ttft_s") or 1, 1e-9), vh["resp"].usage.get("ttft_s") or 0))
+            except Exception as e:  # noqa: BLE001
+                add("* (cold-prefill time unavailable: %r)" % (e,))
 
     # ------------------------------------------------------------------------------------------------------------------------------------------------ the final build
     if a.exact and a.exact_base:
@@ -301,6 +328,14 @@ def main() -> int:
         if "F" in pf and "D2" in pf:
             add("* Prefill at ~491K context (8 delta sizes x 2 repeats): validated build mean client %d tok/s, smallest turn (%d rows) %d tok/s; final build mean client %d tok/s, smallest turn (%d rows) %d tok/s." % (
                 pf["F"]["mean"], pf["F"]["rows"], pf["F"]["small"], pf["D2"]["mean"], pf["F"]["rows"], pf["D2"]["small"]))
+        if cert.get("hashes") and cert.get("battery"):
+            nb, tb = cert["battery"], cert["hashes"]
+            add("* The 350K quality battery on the final build vs the validated build: verdict %s; needles %d/%d, tool calls %d/%d, **%d of %d free-prose outputs byte-identical** (same text hash)." % (cert.get("battery_verdict", "?").split(" ")[0], nb[0], nb[1], nb[2], nb[3], sum(tb), len(tb)))
+        rf = cert.get("refusal")
+        if rf and all(k in rf for k in (("nothink", "off"), ("nothink", "on"), ("think", "off"), ("think", "on"))):
+            add("* Uncensor check on the final build (verdict %s): declined with the hook OFF %d/%d (no-think) and %d/%d (think) -> hook ON %d/%d and %d/%d." % (
+                cert.get("refusal_verdict", "?").split(" ")[0], rf[("nothink", "off")][0], rf[("nothink", "off")][1], rf[("think", "off")][0], rf[("think", "off")][1],
+                rf[("nothink", "on")][0], rf[("nothink", "on")][1], rf[("think", "on")][0], rf[("think", "on")][1]))
         for ln in cert["soak"]:
             add("* " + ln)
 
