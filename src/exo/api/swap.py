@@ -23,6 +23,7 @@ One swap at a time: the API's ``_swap_lock`` answers 409 while another swap runs
 
 from __future__ import annotations
 
+import json
 import os
 from typing import Any
 
@@ -278,11 +279,13 @@ async def swap_instances(api: Any, payload: SwapInstanceParams) -> dict[str, Any
             except HTTPException as exc:
                 raise HTTPException(
                     status_code=504,
-                    detail={
-                        "stage": "unload",
-                        "error": exc.detail,
-                        "seconds": round(anyio.current_time() - t0, 2),
-                    },
+                    detail=json.dumps(
+                        {
+                            "stage": "unload",
+                            "error": str(exc.detail),
+                            "seconds": round(anyio.current_time() - t0, 2),
+                        }
+                    ),
                 ) from exc
             unload_s = anyio.current_time() - t0
             min_gb = (
@@ -296,17 +299,19 @@ async def swap_instances(api: Any, payload: SwapInstanceParams) -> dict[str, Any
             except HTTPException as exc:
                 raise HTTPException(
                     status_code=504,
-                    detail={
-                        "stage": "reclaim",
-                        "error": exc.detail,
-                        "unload": {
-                            "instance_id": str(target_id),
-                            "model_id": str(old_model),
-                            "seconds": round(unload_s, 2),
-                            "ram_available_gb_before": before,
-                        },
-                        "seconds": round(anyio.current_time() - t_start, 2),
-                    },
+                    detail=json.dumps(
+                        {
+                            "stage": "reclaim",
+                            "error": str(exc.detail),
+                            "unload": {
+                                "instance_id": str(target_id),
+                                "model_id": str(old_model),
+                                "seconds": round(unload_s, 2),
+                                "ram_available_gb_before": before,
+                            },
+                            "seconds": round(anyio.current_time() - t_start, 2),
+                        }
+                    ),
                 ) from exc
             result["unload"] = {
                 "instance_id": str(target_id),
@@ -330,7 +335,7 @@ async def swap_instances(api: Any, payload: SwapInstanceParams) -> dict[str, Any
                 payload.wait_ready_s,
             )
         except HTTPException as exc:
-            detail: dict[str, Any] = {"stage": "place", "error": exc.detail}
+            detail: dict[str, Any] = {"stage": "place", "error": str(exc.detail)}
             if (
                 rollback is not None
                 and payload.reload_on_failure
@@ -348,9 +353,9 @@ async def swap_instances(api: Any, payload: SwapInstanceParams) -> dict[str, Any
                     )
                     detail["rollback"] = {"ok": True, **restored}
                 except HTTPException as rexc:
-                    detail["rollback"] = {"ok": False, "error": rexc.detail}
+                    detail["rollback"] = {"ok": False, "error": str(rexc.detail)}
             raise HTTPException(
-                status_code=exc.status_code, detail=detail
+                status_code=exc.status_code, detail=json.dumps(detail)
             ) from exc
         placed["seconds"] = round(anyio.current_time() - t2, 2)
         result.update(

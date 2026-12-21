@@ -7,6 +7,7 @@ its runners; CreateInstance adds the new instance and its runners).
 
 from __future__ import annotations
 
+import json
 from types import SimpleNamespace
 from typing import Any
 
@@ -218,7 +219,8 @@ async def test_swap_reclaim_timeout_places_nothing() -> None:
             api, SwapInstanceParams(to_model_id=NEW, wait_reclaim_s=0.3)
         )
     assert ei.value.status_code == 504
-    detail = ei.value.detail
+    assert isinstance(ei.value.detail, str)  # ErrorInfo.message is a str; a dict detail breaks the handler
+    detail = json.loads(ei.value.detail)
     assert detail["stage"] == "reclaim"
     assert [type(c).__name__ for c in api.commands] == ["DeleteInstance"]
 
@@ -233,7 +235,8 @@ async def test_swap_unload_timeout_places_nothing() -> None:
             api, SwapInstanceParams(to_model_id=NEW, wait_unload_s=0.3)
         )
     assert ei.value.status_code == 504
-    assert ei.value.detail["stage"] == "unload"
+    assert isinstance(ei.value.detail, str)
+    assert json.loads(ei.value.detail)["stage"] == "unload"
     assert [type(c).__name__ for c in api.commands] == ["DeleteInstance"]
 
 
@@ -247,7 +250,8 @@ async def test_swap_place_failure_rolls_back_to_old_model() -> None:
             api, SwapInstanceParams(to_model_id=NEW, wait_ready_s=0.5)
         )
     assert ei.value.status_code == 502
-    detail = ei.value.detail
+    assert isinstance(ei.value.detail, str)
+    detail = json.loads(ei.value.detail)
     assert detail["stage"] == "place"
     assert detail["rollback"]["ok"] is True
     assert detail["rollback"]["model_id"] == str(OLD)
