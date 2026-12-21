@@ -3,6 +3,17 @@
 Paired quality benchmark: **our lane** (EXL3 2.9bpw, TP=2 on two Mac Studios, speculative decode + confidence gate, uncensor hook) against the **hosted reference**
 (Ollama Cloud Team `deepseek-v4.1-flash:1214`, FP8, 1M context, OpenAI-compatible, reasoning in `message.reasoning`, no logprobs).
 
+## Setup (once per machine)
+Python 3.13 (the 2026-12-20 baseline ran in `~/.hermes/cache/py313`). The grading packages are pinned in `requirements.txt` because the checkers' verdicts depend on their versions (math_verify, langdetect, nltk):
+```
+uv pip install --python ~/.hermes/cache/py313/bin/python -r requirements.txt
+~/.hermes/cache/py313/bin/python -m nltk.downloader -d ~/.hermes/cache/nltk_data punkt punkt_tab    # IFEval's sentence / word counters; tasks/ifeval.py points NLTK_DATA there
+```
+* nltk 3.10.4 refused to write its data while `~/.hermes/cache` or `nltk_data` was group- or world-writable: `chmod go-w ~/.hermes/cache ~/.hermes/cache/nltk_data`, then retry.
+* The first run needs the network once (MMLU-Pro, MATH-500, HumanEval, IFEval, the `Wanfq/gpqa` mirror, wikitext-2 pinned to a hub commit, tiktoken's cl100k encoding). After that everything builds offline (`HF_HUB_OFFLINE=1`);
+  the long-context documents are cached under `results/_cache/`.
+* Check the setup: `~/.hermes/cache/py313/bin/python -m pytest tests/ -q -p no:cacheprovider` (about 10 s) and `python -m tasks.<name>` for a task's offline self-test.
+
 ## Design (agreed with the Fable consult, 2026-12-20)
 * **Paired**: both arms answer the SAME `Request` objects (stable ids). The unit of analysis is the per-item difference `ours - hosted` in {-1, 0, +1}.
 * **Primary endpoint**: ONE pooled, task-stratified paired difference over all deterministic items. Non-inferiority margin: lower 95 % bound of the pooled difference above -3 points. Per-task numbers are
@@ -62,6 +73,8 @@ if __name__ == "__main__":
   non-letter `letter` ('!', '#') draws a RANDOM letter on every instantiation, and `change_case:english_*` calls `langdetect.detect`, which is randomised unless seeded. tasks/ifeval.py now seeds `random` from the
   request's prompt (both arms see the same letter) and langdetect (seed 0); tests/test_ifeval_deterministic.py. Any grader must give the same verdict on the same response: regrade twice before trusting a number.
 * **GPQA** is gated on HF and there is no token here: tasks/gpqa.py uses the public mirror `Wanfq/gpqa` (198 questions, gpqa_diamond.csv).
+* **MMLU-Pro letters**: tasks/mmlu_pro.py extracts the answer with valid letters A-J for every question (3-10 options exist); bench/exo_eval.py cuts them to the question's option count. The extractor takes the match at the
+  latest text position, so this could in principle change a verdict. Checked on all four arms of the 2026-12-20 baseline (1,650 stored responses; 99 of every 500 questions have fewer than 10 options): 0 verdicts differ.
 * **Our lane serializes requests** (aggregate ~27 tok/s at 1, 2 or 4 in flight), so benchmark size = lane time; hosted runs 6 in flight. Hosted caches prompt prefixes (`cached_tokens`), which keeps the long-context arm cheap.
 * **The hook guard**: run.py reads the uncensor hook-call counters on both Studios before / after an `ours` or `ours_nohook` run and prints AS EXPECTED / NOT AS EXPECTED (ON: calls on both ranks; OFF: none).
   A run that says NOT AS EXPECTED is invalid for the comparison. The hook flag is always restored ON at the end.

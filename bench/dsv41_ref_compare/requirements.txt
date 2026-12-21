@@ -1,0 +1,21 @@
+# dsv41_ref_compare -- the packages of the 2026-12-20 baseline (CPython 3.13). Install into the interpreter that runs the harness:
+#   uv pip install --python ~/.hermes/cache/py313/bin/python -r requirements.txt
+# The grading packages are pinned on purpose: the checkers' verdicts depend on their versions.
+numpy==2.5.5
+scipy==1.18.1
+requests==2.34.2
+tiktoken==0.14.0
+datasets==5.2.0
+huggingface-hub==2.8.0
+pyarrow==26.0.1
+# MATH-500 equivalence (math_verify parses LaTeX through latex2sympy2-extended and sympy)
+math-verify==0.9.0
+latex2sympy2-extended==1.11.0
+sympy==1.14.0
+# IFEval's official checkers
+langdetect==1.0.9
+nltk==3.10.4
+immutabledict==4.3.1
+absl-py==2.5.1
+# tests/
+pytest==9.2.0
