@@ -23,6 +23,7 @@ compare_runs.py  are two runs of the SAME requests byte-identical? (the check fo
 robustness.py    checks a reviewer asks for after the pooled verdict: vs each hosted run, leave-one-task-out, the hard strata alone, per-task intervals, subset representativeness (writes results/robustness.{md,json})
 merge_labels.py  results/NEW = results/BASE with some tasks taken from a more complete run (e.g. the full GPQA made on the final build); the merged meta.json keeps every run's build
 render_baseline.py  generates the baseline document FROM DATA (analyzer JSON + robustness JSON + meta + raw runs): never retype a number into it
+finalize_baseline.sh [CERT_LOG]  the entry point once every arm is in: GPQA byte-identity check -> merge_labels -> analyze + robustness -> two analyses must give a byte-identical report.json -> render_baseline
 tasks/longctx480.py  the long-context task at ~480K tokens (the lane's operating range) under its own labels, outside the pooled endpoint
 run_all.sh       the whole baseline with one command (hosted x2, our lane, uncensor-off subset, analysis)
 tasks/<name>.py  one module per task (protocol below)
