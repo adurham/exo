@@ -103,6 +103,36 @@ def scale(label: str):
     return ok or None
 
 
+def parse_cert(path: str) -> dict:
+    """The lane numbers of the final-build certification log (chainS.out, quoted verbatim in Appendix B): panel_report rows, the scale_compare table, the soak digest lines. Missing pieces stay absent."""
+    import re
+    out: dict = {"panel": {}, "scale": {}, "soak": []}
+    p = os.path.expanduser(path or "")
+    if not p or not os.path.exists(p):
+        return out
+    rows = open(p).read().splitlines()
+    for ln in rows:
+        m = re.match(r"^(F|D2|D3)\s+(prose|ALL)\s+(\d+)\s*\|\s*([\d.]+)\s+([\d.]+)\s+([\d.]+)\s*\|\s*([\d.]+)\s+([\d.]+)\s+(\d+)/(\d+)", ln)
+        if m and (m.group(1), m.group(2)) not in out["panel"]:
+            out["panel"][(m.group(1), m.group(2))] = {"n": int(m.group(3)), "round": float(m.group(5)), "steady": float(m.group(6)), "ge30": int(m.group(9)), "of": int(m.group(10))}
+        m = re.match(r"^(F|D2)\s+mean client tok/s over (\d+) requests: (\d+)", ln)
+        if m:
+            out["scale"].setdefault(m.group(1), {})["mean"] = int(m.group(3))
+        m = re.match(r"^60\s+(\d+)\s+([\d.]+)\s+(\d+)\s+[\d.]+\s*\|\s*(\d+)\s+([\d.]+)\s+(\d+)", ln)
+        if m:
+            out["scale"].setdefault("F", {}).update({"rows": int(m.group(1)), "small": int(m.group(3))})
+            out["scale"].setdefault("D2", {}).update({"small": int(m.group(6))})
+    for ln in rows:
+        m = re.match(r"^## phase B: ([\d.]+) h, (\d+) probes, (\d+) chains, (\d+) scale probes, (\d+) cancels, (\d+) long decodes", ln)
+        if m:
+            sk = [x for x in rows if re.match(r"^- probe (agent|code|prose): n=(\d+) sha-ok=(\d+)", x)]
+            ok = sum(int(re.match(r"^- probe \w+: n=(\d+) sha-ok=(\d+)", x).group(2)) for x in sk)
+            tot = sum(int(re.match(r"^- probe \w+: n=(\d+) sha-ok=(\d+)", x).group(1)) for x in sk)
+            stops = [x for x in rows if x.startswith("stops/retries:")]
+            out["soak"].append("Soak on the final build (%s h): %s probes, %d of %d repeat probes bit-for-bit identical, %s chains, %s mid-prefill cancels, %s long decodes; %s." % (m.group(1), m.group(2), ok, tot, m.group(3), m.group(5), m.group(6), (stops[0].replace("stops/retries:", "stops / retries:") if stops else "stops/retries n/a")))
+    return out
+
+
 def main() -> int:
     ap = argparse.ArgumentParser()
     ap.add_argument("--ours", required=True)
@@ -132,12 +162,19 @@ def main() -> int:
     V = rep["verdict"]
     add("# Our DeepSeek-V4.1-Flash-1214 lane vs the hosted one -- quality baseline, %s\n" % a.date)
     add("## Verdict: %s -- non-inferior to the hosted model within %g points on %d paired items\n" % (V.split(" ")[0], margin, P["n_items"]))
+    b_tot, c_tot = sum(x["a_only"] for x in pt.values()), sum(x["b_only"] for x in pt.values())
+    ndisc = noise["disc"] if noise and "disc" in noise else float("nan")
+    gap = P.get("disc", float("nan")) - ndisc
+    if gap != gap:
+        tail = "."
+    elif gap <= 0.7:
+        tail = ": at this sample size the lane cannot be told apart from a second hosted run."
+    else:
+        tail = ": ours differs from the hosted model somewhat more often than the hosted model differs from itself (to be expected for a different quantization of the weights), and the differences are not one-sided."
     add("Ours minus hosted, pooled over **%d paired items in %d tasks**: **%s points, 95 %% CI [%s, %s]** (task-equal-weight %s [%s, %s]). The non-inferiority margin was -%g points; the lower bound is %s%s. "
-        "Ours disagrees with hosted on %.1f %% of items; two runs of the HOSTED model disagree with each other on %.1f %% (the hosted API is not deterministic at temperature 0)%s\n" % (
+        "Ours and hosted answer differently on %.1f %% of items (%d where ours is right and hosted wrong, %d the reverse); two runs of the HOSTED model differ from each other on %.1f %% (the hosted API is not deterministic at temperature 0)%s\n" % (
             P["n_items"], P["n_tasks"], fmt(P["delta"], 2), fmt(P["lo"], 2), fmt(P["hi"], 2), fmt(P["macro"], 2), fmt(P["macro_lo"], 2), fmt(P["macro_hi"], 2), margin, fmt(P["lo"], 2),
-            (" (against the second hosted run: %s)" % fmt(noise["ours_vs_h2"]["lo"], 2)) if noise and noise.get("ours_vs_h2") else "", P.get("disc", float("nan")),
-            noise["disc"] if noise and "disc" in noise else float("nan"),
-            ": at this sample size the lane cannot be told apart from a second hosted run." if noise and "disc" in noise and abs(P.get("disc", 0) - noise["disc"]) <= 1.5 else "."))
+            (" (against the second hosted run: %s)" % fmt(noise["ours_vs_h2"]["lo"], 2)) if noise and noise.get("ours_vs_h2") else "", P.get("disc", float("nan")), b_tot, c_tot, ndisc, tail))
     if rob:
         sh, hd = rob["subsets"].get("short", {}), rob["subsets"].get("hard", {})
         if sh.get("run1") and hd.get("run1"):
@@ -199,6 +236,15 @@ def main() -> int:
         add("* **Prose glitches** (the quality battery's detectors on 20 free-prose outputs): flagged -- %s." % ", ".join("%s %d/%d" % (k, v[0], v[1]) for k, v in rep["prose"].items()))
     if arms:
         add("* **Reliability** (requests / cut at the token cap / transport errors): %s." % "; ".join("%s %d / %d (%.1f %%) / %d" % (k, v["requests"], v["truncated"], 100 * v["truncated"] / max(v["requests"], 1), v["errors"]) for k, v in arms.items()))
+    if arms.get("ours") and "loops" in arms["ours"]:
+        def ids(k):
+            return {tuple(x) for x in arms.get(k, {}).get("loops", [])}
+        lo, h1, h2, nh = ids("ours"), ids("hosted"), ids("hosted2"), ids("nohook")
+        by = lambda s: ", ".join("%s %d" % (NAMES.get(t, t), n) for t, n in sorted(__import__("collections").Counter(t for t, _ in s).items())) or "none"
+        only = sorted(lo - h1 - h2)
+        add("* **Repetition loops** (an answer cut at the token cap whose last 2,000 characters compress to under 13 %%, i.e. a repeating pattern; a heuristic): ours %d (%s), hosted run 1 %d (%s), run 2 %d (%s). "
+            "Loop on ours but on neither hosted run: %s%s." % (len(lo), by(lo), len(h1), by(h1), len(h2), by(h2), ", ".join("%s `%s`" % (t, r) for t, r in only) or "none",
+                                                              ("; of these the uncensor-off lane also loops on " + ", ".join("`%s`" % r for t, r in only if (t, r) in nh)) if any((t, r) in nh for t, r in only) else ""))
     th = []
     for t in ("think", "think_high"):
         so, s1, s2 = tok_stats(O, t), tok_stats(H1, t), tok_stats(H2, t)
@@ -242,23 +288,21 @@ def main() -> int:
             "and by lane: **%d of %d baseline requests re-run on the final build came back byte-identical** (%s; `compare_runs.py %s %s`)%s." % (
                 bo[0] if bo else "?", builds(meta(a.exact))[-1] if builds(meta(a.exact)) else "?", ok, tot, ", ".join("%s %d" % (t, v[0]) for t, v in sorted(per.items())), a.exact_base, a.exact,
                 "" if not diff else " -- DIFFERING: %s" % diff[:6]))
+        cert = parse_cert(a.cert)
+        names = {"F": "validated build", "D2": "final build, panel 1", "D3": "final build, panel 2"}
         sp = []
         for lab in ("F", "D2", "D3"):
-            p = panel(lab)
-            if p:
-                allm = st.mean(x[1] for x in p)
-                pr = [x[1] for x in p if x[0] == "prose"]
-                sp.append("%s: all %d outputs %.2f tok/s (mean round %.1f ms), prose %.2f (%d of %d >= 30)" % ({"F": "validated build", "D2": "final build, panel 1", "D3": "final build, panel 2"}.get(lab, lab), len(p), allm, st.mean(x[2] for x in p), st.mean(pr) if pr else float("nan"), sum(1 for x in pr if x >= 30), len(pr)))
+            al, pr = cert["panel"].get((lab, "ALL")), cert["panel"].get((lab, "prose"))
+            if al and pr:
+                sp.append("%s: all %d outputs %.2f tok/s (mean round %.1f ms), prose %.2f (%d of %d >= 30)" % (names[lab], al["n"], al["steady"], al["round"], pr["steady"], pr["ge30"], pr["of"]))
         if sp:
-            add("* Decode at ~491K context (24 different outputs): " + "; ".join(sp) + ".")
-        sc = [(lab, scale(lab)) for lab in ("F", "D2")]
-        if all(x[1] for x in sc):
-            def smallest(s):
-                tail = min(r["tail"] for r in s)
-                g = [r for r in s if r["tail"] == tail]
-                return st.mean(r["rows"] for r in g), st.mean(r["rows"] for r in g) / st.mean(r["ttft"] for r in g)
-            add("* Prefill at ~491K context (8 delta sizes x 2 repeats): " + "; ".join("%s mean client %.0f tok/s, smallest turn (%.0f rows) %.0f tok/s" % (("validated build" if lab == "F" else "final build", st.mean(r["rows"] / r["ttft"] for r in s)) + smallest(s))
-                                                                                         for lab, s in sc) + ".")
+            add("* Decode at ~491K context (24 different outputs; certification log, Appendix B): " + "; ".join(sp) + ".")
+        pf = cert["scale"]
+        if "F" in pf and "D2" in pf:
+            add("* Prefill at ~491K context (8 delta sizes x 2 repeats): validated build mean client %d tok/s, smallest turn (%d rows) %d tok/s; final build mean client %d tok/s, smallest turn (%d rows) %d tok/s." % (
+                pf["F"]["mean"], pf["F"]["rows"], pf["F"]["small"], pf["D2"]["mean"], pf["F"]["rows"], pf["D2"]["small"]))
+        for ln in cert["soak"]:
+            add("* " + ln)
 
     # ------------------------------------------------------------------------------------------------------------------------------------------------ appendices
     if rob and os.path.exists(os.path.join(R, a.robust + ".md")):

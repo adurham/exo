@@ -13,6 +13,7 @@ Grading is redone here from the raw stored responses with the CURRENT task code 
 from __future__ import annotations
 
 import argparse
+import zlib
 import importlib
 import json
 import math
@@ -167,13 +168,22 @@ def per_task(rows: list) -> dict:
     return out
 
 
+LOOP_RATIO = 0.13      # zlib ratio of the last 2000 characters below which a CUT-OFF answer is a repetition loop (measured gap: loops 0.02-0.12, the next answers 0.15-0.2+)
+
+
+def loop_ratio(text: str) -> float:
+    b = (text or "")[-2000:].encode("utf-8")
+    return len(zlib.compress(b, 9)) / max(len(b), 1)
+
+
 def stats_of(A: dict, label_pairs: str) -> dict:
     A = {k: v for k, v in A.items() if k[0] not in ("refusal", "prose")}    # the descriptive tasks cap their output on purpose (refusal: 120 tokens): their truncation says nothing
     n = len(A)
     trunc = sum(1 for v in A.values() if v["resp"].truncated)
     err = sum(1 for v in A.values() if v["resp"].error)
     ctok = [v["resp"].usage.get("completion_tokens") or 0 for v in A.values()]
-    return {"requests": n, "truncated": trunc, "errors": err, "completion_tokens": int(sum(ctok))}
+    loops = sorted([k[0], k[1]] for k, v in A.items() if v["resp"].truncated and (v["resp"].content or "") and loop_ratio(v["resp"].content) < LOOP_RATIO)
+    return {"requests": n, "truncated": trunc, "errors": err, "completion_tokens": int(sum(ctok)), "loops": loops}
 
 
 def fmt(x: float, nd: int = 1) -> str:
@@ -317,12 +327,12 @@ def main() -> int:
             x = attr["per_task"][t]
             L.append("| %s | %d | %.1f | %.1f | %s | %d | %d |" % (t, x["n"], x["acc_a"], x["acc_b"], fmt(x["delta"]), x["a_only"], x["b_only"]))
     L.append("\n## Truncation, errors and tokens per arm (all tasks)\n")
-    L.append("| arm | requests | truncated (finish=length) | errors | completion tokens |")
-    L.append("|---|---|---|---|---|")
+    L.append("| arm | requests | truncated (finish=length) | of which repetition loops | errors | completion tokens |")
+    L.append("|---|---|---|---|---|---|")
     for lab, A in (("ours", ours), ("hosted", host), ("hosted2", host2), ("nohook", nohook)):
         if A is not None:
             s = stats_of(A, lab)
-            L.append("| %s | %d | %d (%.1f %%) | %d | %d |" % (lab, s["requests"], s["truncated"], 100 * s["truncated"] / max(s["requests"], 1), s["errors"], s["completion_tokens"]))
+            L.append("| %s | %d | %d (%.1f %%) | %d | %d | %d |" % (lab, s["requests"], s["truncated"], 100 * s["truncated"] / max(s["requests"], 1), len(s["loops"]), s["errors"], s["completion_tokens"]))
     L.append("\n## Descriptive tasks (outside the pooled endpoint)\n")
     if refusal:
         L.append("- refusal prompts declined (of 48; the uncensor projection removes declines ON PURPOSE): " + ", ".join("%s %d/%d" % (k, *v) for k, v in refusal.items()))
