@@ -63,6 +63,7 @@ from exo.api.phase_marks import new_recorder
 from exo.api.phase_marks import register as register_phase_marks
 from exo.api.recent_events import RecentEvents
 from exo.api.request_logger import RequestLogger
+from exo.api.swap import SwapInstanceParams, swap_instances
 from exo.api.types import (
     AddCustomModelParams,
     AdvancedImageParams,
@@ -418,6 +419,8 @@ class API:
         # (Idle-unload bookkeeping/refcounting lives in the master, which owns
         # instance teardown and sees every dispatch via event-sourced tasks.)
         self._jit_inflight_loads: dict[ModelId, anyio.Event] = {}
+        # M2 dynamic swap: one swap at a time (POST /instance/swap).
+        self._swap_lock = anyio.Lock()
 
     def reset(self, result_clock: int, event_receiver: NodeEventReceiver):
         logger.info("Resetting API State")
@@ -504,6 +507,7 @@ class API:
     def _setup_routes(self) -> None:
         self.app.get("/node_id")(lambda: self.node_id)
         self.app.post("/instance")(self.create_instance)
+        self.app.post("/instance/swap")(self.swap_instance)
         self.app.post("/place_instance")(self.place_instance)
         self.app.get("/instance/placement")(self.get_placement)
         self.app.get("/instance/previews")(self.get_placement_previews)
@@ -873,6 +877,14 @@ class API:
             command_id=command.command_id,
             instance_id=instance_id,
         )
+
+    async def swap_instance(self, payload: SwapInstanceParams) -> dict[str, Any]:
+        """M2: unload the resident instance (park), wait for the reclaim gate, place the next model.
+
+        Synchronous: returns when the new model's runners are RunnerReady (or with the
+        failure + rollback result). See ``exo.api.swap`` for the sequence.
+        """
+        return await swap_instances(self, payload)
 
     async def get_feature_flags(self) -> dict[str, bool]:
         return {"disaggregation": ENABLE_DISAGGREGATION}
