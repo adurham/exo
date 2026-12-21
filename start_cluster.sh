@@ -3250,6 +3250,8 @@ for NODE in "${NODES[@]}"; do
   [ -n "${EXO_DSV41_CKPT_TICK_S:-}" ] && EXO_ENV="$EXO_ENV EXO_DSV41_CKPT_TICK_S=$EXO_DSV41_CKPT_TICK_S"
   [ -n "${EXO_DSV41_CKPT_RETRY_S:-}" ] && EXO_ENV="$EXO_ENV EXO_DSV41_CKPT_RETRY_S=$EXO_DSV41_CKPT_RETRY_S"
   [ -n "${EXO_DSV41_SHUTDOWN_PARK:-}" ] && EXO_ENV="$EXO_ENV EXO_DSV41_SHUTDOWN_PARK=$EXO_DSV41_SHUTDOWN_PARK"
+  # park-on-delete (§G3 2026-12-21): the worker waits this long for a Shutdown task to complete (runner parks first)
+  [ -n "${EXO_SHUTDOWN_TASK_TIMEOUT_SECONDS:-}" ] && EXO_ENV="$EXO_ENV EXO_SHUTDOWN_TASK_TIMEOUT_SECONDS=$EXO_SHUTDOWN_TASK_TIMEOUT_SECONDS"
   [ -n "${EXO_DSV41_SHUTDOWN_DRAIN_S:-}" ] && EXO_ENV="$EXO_ENV EXO_DSV41_SHUTDOWN_DRAIN_S=$EXO_DSV41_SHUTDOWN_DRAIN_S"
   [ -n "${EXO_DSV41_SHUTDOWN_PARK_S:-}" ] && EXO_ENV="$EXO_ENV EXO_DSV41_SHUTDOWN_PARK_S=$EXO_DSV41_SHUTDOWN_PARK_S"
   # EXO_DSV41_PARK_ALLOW_STALE=1: restore a parked session even though the build fingerprint differs (the KV-affecting sources changed). ONLY for A/B runs whose change is KV-neutral

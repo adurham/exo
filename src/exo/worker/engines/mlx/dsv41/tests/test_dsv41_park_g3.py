@@ -686,3 +686,83 @@ def test_tp2_candidate_disagreement_is_cold_safe(tmp_path: Path) -> None:
     )
     assert a.gens() == set() and b.gens() == set()
     assert ls.calls[0] == ls.calls[1] == 1  # exactly one IDLE exchange each
+
+
+# ---------------------------------------------------------------------------
+# §G3 park-on-delete (2026-12-21): a Shutdown TASK parks before generator.close
+# ---------------------------------------------------------------------------
+
+
+class _TaskShutdownEng:
+    """Engine double recording the order of shutdown(task) calls."""
+
+    def __init__(self, boom: bool = False) -> None:
+        self.calls: list[str] = []
+        self.boom = boom
+        self.kwargs: dict[str, Any] = {}
+
+    def begin_shutdown(self) -> None:
+        self.calls.append("begin_shutdown")
+
+    def shutdown_park(self, **kw: Any) -> Any:
+        self.calls.append("shutdown_park")
+        self.kwargs = kw
+        if self.boom:
+            raise RuntimeError("park boom")
+        return sh_.ShutdownOutcome(requested=True, parked=[], park_deadline=0.0)
+
+    def close(self) -> None:
+        self.calls.append("close")
+
+
+class _Sender:
+    def __init__(self) -> None:
+        self.sent: list[Any] = []
+
+    def send(self, item: Any) -> None:
+        self.sent.append(item)
+
+
+def _task_runner(armed: bool, eng: Any) -> Any:
+    from exo.worker.engines.base import Engine
+
+    Engine.register(_TaskShutdownEng)
+    r = _fake_runner(generator=eng)
+    r.runner_id = "runner-1"
+    r.event_sender = _Sender()
+    r.current_status = None
+    r._shutdown_state = sh_.ShutdownSignal(park=True) if armed else None
+    return r
+
+
+def _shutdown_task() -> Any:
+    from exo.shared.types.tasks import Shutdown
+    from exo.shared.types.worker.instances import InstanceId
+    from exo.shared.types.worker.runners import RunnerId
+
+    return Shutdown(instance_id=InstanceId("instance-1"), runner_id=RunnerId("runner-1"))
+
+
+def test_shutdown_task_parks_before_close_when_armed() -> None:
+    eng = _TaskShutdownEng()
+    r = _task_runner(True, eng)
+    r.shutdown(_shutdown_task())
+    assert eng.calls == ["begin_shutdown", "shutdown_park", "close"]
+    assert r.current_status.__class__.__name__ == "RunnerShutdown"
+    assert isinstance(eng.kwargs["signal_time"], float)
+    # the task flag is cleared after the park so main()'s finally cannot redo it
+    assert r._task_shutdown_requested is False
+
+
+def test_shutdown_task_gate_off_skips_park() -> None:
+    eng = _TaskShutdownEng()
+    r = _task_runner(False, eng)
+    r.shutdown(_shutdown_task())
+    assert eng.calls == ["close"]
+
+
+def test_shutdown_task_park_error_still_closes() -> None:
+    eng = _TaskShutdownEng(boom=True)
+    r = _task_runner(True, eng)
+    r.shutdown(_shutdown_task())
+    assert eng.calls == ["begin_shutdown", "shutdown_park", "close"]

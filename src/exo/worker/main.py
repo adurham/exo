@@ -622,8 +622,23 @@ class Worker:
                         )
                 case Shutdown(runner_id=runner_id):
                     runner = self.runners.pop(runner_id)
+                    # §G3 park-on-delete (2026-12-21): with
+                    # EXO_DSV41_SHUTDOWN_PARK=1 the runner parks resident
+                    # conversations before it completes this Shutdown task, so
+                    # the wait must cover the park budget
+                    # (EXO_SHUTDOWN_TASK_TIMEOUT_SECONDS, default 3 s = the
+                    # pre-park wait).
                     try:
-                        with fail_after(3):
+                        shutdown_wait = float(
+                            os.environ.get(
+                                "EXO_SHUTDOWN_TASK_TIMEOUT_SECONDS", "3"
+                            )
+                            or "3"
+                        )
+                    except ValueError:
+                        shutdown_wait = 3.0
+                    try:
+                        with fail_after(shutdown_wait):
                             await runner.start_task(task)
                     except TimeoutError:
                         await self.event_sender.send(

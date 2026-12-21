@@ -163,6 +163,11 @@ class Runner:
         # runs no shutdown-park code. ``_shutdown_budget`` is resolved lazily.
         self._shutdown_state: Any = None
         self._shutdown_budget: Any = None
+        # §G3 park-on-delete (2026-12-21): a Shutdown TASK (instance deletion,
+        # DELETE /instance) has no ShutdownSignal, so this flag stands in for
+        # ``requested`` while shutdown() runs the park before generator.close().
+        self._task_shutdown_requested = False
+        self._task_shutdown_time: float | None = None
 
         self._step_beat: float = time.monotonic()
         self._stall_sampler_thread: threading.Thread | None = None
@@ -431,14 +436,16 @@ class Runner:
     def _run_shutdown_park(self) -> None:
         """§G3 steps (3)+(4) in the runner finally; never raises."""
         st = getattr(self, "_shutdown_state", None)
-        if st is None or not st.park or not st.requested:
+        task_req = bool(getattr(self, "_task_shutdown_requested", False))
+        if st is None or not st.park or not (st.requested or task_req):
             return
         eng = self.generator
         if not isinstance(eng, Engine) or not hasattr(eng, "shutdown_park"):
             return
+        signal_time = st.signal_time if st.requested else self._task_shutdown_time
         try:
             out = eng.shutdown_park(
-                signal_time=st.signal_time,
+                signal_time=signal_time,
                 budget=self._shutdown_budget_or_default(),
             )
             logger.info(
@@ -671,6 +678,23 @@ class Runner:
         logger.info("runner shutting down")
         self.update_status(RunnerShuttingDown())
         self.acknowledge_task(task)
+        # §G3 park-on-delete (2026-12-21): an instance deletion (DELETE
+        # /instance -> Shutdown task) must preserve the resident KV exactly as
+        # the SIGTERM path does, BEFORE generator.close() drops the sessions.
+        # Same gate as the signal path (EXO_DSV41_SHUTDOWN_PARK=1 -> the
+        # ShutdownSignal exists in _shutdown_state); the worker waits
+        # EXO_SHUTDOWN_TASK_TIMEOUT_SECONDS for this task's completion, so the
+        # park runs while the ack is still pending. Default-off: with the gate
+        # unset this block is skipped and behaviour is unchanged.
+        st = getattr(self, "_shutdown_state", None)
+        if st is not None and getattr(st, "park", False):
+            self._task_shutdown_time = time.monotonic()
+            self._task_shutdown_requested = True
+            try:
+                self._arm_shutdown_engine()
+                self._run_shutdown_park()
+            finally:
+                self._task_shutdown_requested = False
         self.generator.close()
         import gc
 
