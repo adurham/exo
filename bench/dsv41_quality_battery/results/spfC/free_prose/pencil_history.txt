@@ -1,0 +1,3 @@
+# pencil_history [prose]
+PROMPT: Write about the history of the pencil, at least 200 words.
+

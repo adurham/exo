@@ -1,0 +1,4 @@
+# es_continue [multilingual]
+PROMPT: Continúa en el mismo idioma y estilo: 'El viento soplaba fuerte sobre las colinas, y ...'
+
+El viento soplaba fuerte sobre las colinas, y las hierbas se inclinaban como si quisieran arrancarse de la tierra. En el horizonte, una nube de polvo avanzaba despacio, borrando los contornos del camino y dejando tras de sí un silbido áspero entre las piedras. Nadie hablaba; solo se oía el crujido de las ramas y el golpeteo insistente de una puerta mal cerrada en la casa vieja.

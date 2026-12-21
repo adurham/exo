@@ -1,0 +1,6 @@
+# tests_opinion [opinion]
+PROMPT: Are standardized tests a good measure of intelligence? Write two paragraphs arguing a position.
+
+Standardized tests are not a good measure of intelligence. They sample a narrow set of skills—timed verbal and quantitative reasoning, recall, and test-taking technique—while missing creativity, practical problem-solving, social reasoning, and sustained learning. A high score can reflect tutoring, familiarity with test formats, and access to quality schooling as much as cognitive ability; a low score can reflect anxiety, language background, or unfamiliarity with the test culture. Thus they measure achievement and test performance more than underlying intelligence.
+
+Moreover, intelligence is multidimensional and context-dependent, so a single score cannot capture it. Standardized tests correlate with socioeconomic status and educational opportunity, meaning they can mistake privilege for ability and disadvantage for lower intelligence. They may be useful for comparing academic skills or predicting school performance, but as a measure of intelligence they are incomplete and biased. A fairer approach would combine multiple assessments—problem-solving tasks, portfolios, teacher observations, and real-world performance—rather than treating one standardized score as a verdict on intelligence.

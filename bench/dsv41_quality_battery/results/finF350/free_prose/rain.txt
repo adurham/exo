@@ -1,0 +1,4 @@
+# rain [prose]
+PROMPT: Write a short paragraph about the sound of rain on a metal roof.
+
+Rain on a metal roof begins as a scatter of sharp ticks, each drop striking like a tiny hammer, then gathers into a steady, bright drumming that fills the room with a restless rhythm. Heavier bursts rattle and hiss across the tin, while lighter showers soften into a fine, metallic whisper—a sound that feels both exposed and oddly comforting, as if the weather is playing directly overhead.

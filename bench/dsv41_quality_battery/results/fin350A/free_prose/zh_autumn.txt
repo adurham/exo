@@ -1,0 +1,6 @@
+# zh_autumn [multilingual]
+PROMPT: 先用一句中文描写秋雨的声音，然后用英文解释这句话的意思。(Write one Chinese sentence describing the sound of autumn rain, then explain it in English.)
+
+中文：秋雨淅淅沥沥地敲在枯叶和窗棂上，像细碎的叹息，时紧时松。
+
+English explanation: This sentence describes the sound of autumn rain as a soft, intermittent pattering on withered leaves and window frames, resembling faint sighs that become sometimes heavier and sometimes lighter.

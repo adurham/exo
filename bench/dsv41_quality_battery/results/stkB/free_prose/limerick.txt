@@ -1,0 +1,8 @@
+# limerick [prose]
+PROMPT: Write a limerick about the moon.
+
+There once was a bright silver moon  
+Who hummed a soft, luminous tune.  
+She danced on the sea,  
+Then winked down at me,  
+And promised to visit me soon.

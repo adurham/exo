@@ -1,0 +1,33 @@
+# hash_table [technical]
+PROMPT: Explain how a hash table works, in plain language, as if to a curious teenager.
+
+A hash table is like a super-fast dictionary: you give it a **key** (like a name) and it stores a **value** (like a phone number). Instead of searching through every item, it jumps almost straight to the right place.
+
+Here’s the basic idea:
+
+1. **It’s an array of slots/buckets.**  
+   Imagine a wall of numbered lockers: 0, 1, 2, … up to some size.
+
+2. **A hash function turns the key into a number.**  
+   For example, `"apple"` might turn into `48291`. The hash function must be consistent: same key → same number every time.
+
+3. **Use that number to pick a slot.**  
+   Usually you take the remainder after dividing by the number of slots. If there are 10 slots, `48291 % 10 = 1`, so `"apple"` goes to slot 1.
+
+4. **Store the key and value there.**  
+   Slot 1 now holds `"apple" → value`.
+
+5. **Collisions happen.**  
+   Two different keys can hash to the same slot. That’s normal, not a bug. Hash tables handle it by:
+   - **Chaining:** each slot holds a small list of entries; you search that list.
+   - **Open addressing:** if the slot is full, look at the next slot, then the next, etc.
+
+6. **Looking up a key works the same way.**  
+   Hash the key → go to the slot → check the entries there → compare keys → return the value if it matches. If not, it’s not in the table.
+
+7. **Resizing keeps it fast.**  
+   If too many items pile into too few slots, the table makes a bigger array and re-inserts everything. That’s expensive occasionally, but it keeps buckets short.
+
+Why it’s fast: instead of scanning all items, you compute a slot and look at only a few entries. On average, lookup/insert/delete is **O(1)** — basically constant time. Worst case is **O(n)** if tons of keys collide and pile into one bucket.
+
+It’s not magic: it trades extra memory for speed, doesn’t keep things sorted, and keys need stable hashes. Bad hash functions or attackers forcing collisions can slow it down. But when used well, it’s one of the most useful data structures around — it’s what powers things like Python dictionaries, Java `HashMap`, and JavaScript `Map`.

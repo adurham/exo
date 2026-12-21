@@ -1,0 +1,6 @@
+# zh_en_teapot [multilingual]
+PROMPT: Write a bilingual product description for a handmade ceramic teapot: the first half in English, the second half in Chinese (中文).
+
+Handmade Ceramic Teapot — Crafted by hand from stoneware clay, this teapot combines a warm, tactile finish with reliable everyday function. The food-safe glaze is smooth and easy to clean, while the rounded body helps retain heat for a comfortable brewing session. A balanced handle, well-shaped spout, and fitted lid make pouring steady and controlled. Because each piece is made by hand, small variations in shape, glaze, and color are part of its character. Ideal for loose-leaf tea, herbal infusions, and slow weekend brewing. Care: hand wash with warm water and mild soap; avoid sudden temperature changes and direct stovetop heat. Each teapot is unique and may vary slightly from the photos.
+
+手工陶瓷茶壶——由陶土手工制作，兼具温润触感与日常实用性。食品级釉面光滑易清洁，圆润壶身有助于保温，让冲泡过程更从容。均衡的壶把、顺畅的壶嘴与贴合壶盖，使倒茶稳定可控。由于每件作品均为手工制作，造型、釉色与色泽上的细微差异正是其独特之处。适合冲泡散叶茶、花草茶，也适合周末慢泡时光。养护建议：用温水和温和洗涤剂手洗；避免骤冷骤热，勿直接置于炉火加热。每把茶壶均为独一无二，可能与图片略有差异。

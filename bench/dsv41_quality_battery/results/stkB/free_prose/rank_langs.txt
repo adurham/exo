@@ -1,0 +1,10 @@
+# rank_langs [ranking]
+PROMPT: Rank these five programming languages by how pleasant they are for a beginner, best to worst: Rust, Python, C, JavaScript, Haskell. Give a one-sentence reason for each, in your ranked order.
+
+Subjective ranking, best to worst:
+
+1. **Python** — Its readable syntax and immediate feedback let beginners focus on logic rather than ceremony.
+2. **JavaScript** — It gives instant browser/console feedback and forgiving dynamic typing, though its quirks can surprise beginners.
+3. **C** — Its small syntax is learnable, but manual memory management and pointers make early mistakes punishing.
+4. **Rust** — Its tooling and compiler messages are excellent, but ownership and borrowing impose a steep conceptual hurdle early.
+5. **Haskell** — Its pure functional style and lazy evaluation are powerful but abstract and unfamiliar for most beginners.

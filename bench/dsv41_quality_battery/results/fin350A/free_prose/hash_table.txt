@@ -1,0 +1,26 @@
+# hash_table [technical]
+PROMPT: Explain how a hash table works, in plain language, as if to a curious teenager.
+
+Imagine a giant wall of numbered lockers. You want to store “Alice → 555-1234.” Instead of searching every locker, you use a rule that turns the name “Alice” into a number, then go straight to that locker. That rule is a **hash function**, and the whole wall is a **hash table**.
+
+Here’s the basic idea:
+
+1. You have a **key** (like a name, ID, or URL) and a **value** (like a phone number or profile).
+2. The hash function takes the key and produces a number. Same key → same number every time.
+3. You turn that number into a locker number, usually with something like `hash(key) % number_of_lockers`.
+4. You put the key-value pair in that locker.
+
+To look something up, you do the same thing: hash the key, go to that locker, and check whether the key is there. If it is, return the value. That’s why hash tables are usually super fast: you jump almost directly to the right place instead of scanning everything.
+
+The catch is **collisions**. Two different keys can hash to the same locker. That’s normal, not a bug. Hash tables handle it in a couple of common ways:
+
+- **Chaining:** the locker holds a small list of pairs. You check each key in that list.
+- **Open addressing:** if the locker is full, you probe nearby lockers until you find an empty one. Lookups follow the same probing pattern.
+
+Either way, you still compare the actual keys, because the hash number alone isn’t enough.
+
+When you insert, you hash the key and either add a new pair or update an existing one. When you delete, you find the key and remove it. If the table gets too crowded, it **resizes**: it makes a bigger wall of lockers and rehashes every entry into the new table. That’s expensive occasionally, but it keeps lookups fast overall.
+
+So why isn’t everything a hash table? Because it’s a tradeoff. Average lookup is **O(1)**—basically constant time—but worst case can be **O(n)** if lots of keys collide and pile into one long list. It also uses extra memory, doesn’t keep things sorted, and isn’t great for “give me everything between A and M” queries. Keys also need to be stable/hashable; if a key changes, you may not find it anymore.
+
+Real examples: Python’s `dict` and `set`, JavaScript’s `Map`, and many database indexes use hash-table-like ideas. It’s not magic—it’s a clever way to trade memory and some complexity for very fast “find this key” operations.

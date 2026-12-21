@@ -1,0 +1,6 @@
+# de_baum [multilingual]
+PROMPT: Schreibe zwei Sätze auf Deutsch über einen alten Baum, dann gib eine englische Übersetzung dazu.
+
+Deutsch: Der alte Baum steht seit Jahrhunderten am Waldrand und trotzt jedem Sturm. Seine knorrigen Äste bieten Vögeln Schutz und erzählen von vergangenen Zeiten.
+
+English: The old tree has stood at the edge of the forest for centuries and withstands every storm. Its gnarled branches provide shelter for birds and speak of bygone times.

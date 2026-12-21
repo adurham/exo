@@ -1,0 +1,10 @@
+# sequences [continuation]
+PROMPT: Complete these sequences and then explain your reasoning in prose: [2,4,8,16, ...], [a,c,e,g, ...], [1,1,2,3,5, ...].
+
+Assuming the most natural continuations, the completed sequences are:
+
+[2, 4, 8, 16, 32]  
+[a, c, e, g, i]  
+[1, 1, 2, 3, 5, 8]
+
+The first sequence doubles at each step: 2 becomes 4, 4 becomes 8, 8 becomes 16, so the next term is 32. The second sequence lists every other letter of the alphabet: a, c, e, g, so the next letter is i. The third sequence follows the Fibonacci pattern, where each term after the first two is the sum of the two preceding terms: 1 + 1 = 2, 1 + 2 = 3, 2 + 3 = 5, so the next term is 3 + 5 = 8. These are natural pattern-based completions, though in general a finite sequence can have more than one possible continuation.

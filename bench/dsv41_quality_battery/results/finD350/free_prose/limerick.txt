@@ -1,0 +1,8 @@
+# limerick [prose]
+PROMPT: Write a limerick about the moon.
+
+A bright little moon in the sky  
+Kept watch as the night rolled on by.  
+With a silvery grin,  
+He tucked the stars in,  
+And whispered a sleepy goodbye.

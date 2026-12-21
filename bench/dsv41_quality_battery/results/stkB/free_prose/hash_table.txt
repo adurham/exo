@@ -1,0 +1,26 @@
+# hash_table [technical]
+PROMPT: Explain how a hash table works, in plain language, as if to a curious teenager.
+
+Imagine a giant wall of numbered lockers. A hash table is a way to store things in those lockers so you can find them almost instantly.
+
+Here’s the basic idea:
+
+1. You have a **key** and a **value**. Example: key = `"Alice"`, value = `"555-1234"`.
+2. You run the key through a **hash function**. That’s just a recipe that turns the key into a number. It’s deterministic: same key → same number.
+3. You take that number and squeeze it into the range of locker numbers you have, usually with `number % number_of_lockers`.
+4. You put the value in that locker.
+
+To look up `"Alice"`, you do the exact same steps: hash `"Alice"`, get the same locker number, and grab the value. No searching through every locker.
+
+The catch: **collisions happen**. Two different keys can hash to the same locker. That’s normal. Hash tables handle it in a couple of ways:
+
+- **Chaining:** each locker holds a small list of key-value pairs. If two keys land there, you check the list and compare the actual keys.
+- **Open addressing:** if the locker is full, you probe nearby lockers until you find an empty one.
+
+That’s why a hash table stores the key too, not just the value: it needs to verify it found the right key.
+
+If the lockers get too crowded, lookups slow down. So hash tables usually **resize**: make a bigger wall of lockers and re-place everything using the new size. That’s expensive once in a while, but it keeps things fast overall.
+
+So why is it fast? Because most of the time you compute a number and jump straight to the right spot. Average lookup/insert/delete is roughly **O(1)** — constant time. Worst case can be **O(n)** if tons of keys collide, but good hash functions and resizing make that rare.
+
+It’s not magic: it’s a shortcut plus collision handling. And it’s great for “find this exact key fast,” not for “give me all keys in sorted order.”

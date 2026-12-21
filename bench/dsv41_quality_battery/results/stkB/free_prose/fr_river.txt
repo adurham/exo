@@ -1,0 +1,6 @@
+# fr_river [multilingual]
+PROMPT: Translate this to French, then add one short comment in English: 'The river runs cold in November.'
+
+French: « L’eau de la rivière est froide en novembre. »
+
+Comment: This makes “runs cold” sound natural in French by referring to the river’s water.

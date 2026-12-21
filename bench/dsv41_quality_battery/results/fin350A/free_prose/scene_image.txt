@@ -1,0 +1,4 @@
+# scene_image [prose]
+PROMPT: Describe this scene as if narrating an image you are looking at: a street market, a red umbrella, three pigeons on a wet pavement.
+
+The frame opens on a narrow street market, crowded with stalls under patched awnings and tarps, crates of produce stacked beside tables, and shoppers moving between the vendors. Near the center, a bright red umbrella stands out against the muted grays and browns of the wet street, its canopy catching the diffuse light. On the rain-slicked pavement below, three pigeons cluster close together, heads bobbing as they peck at scattered crumbs; their reflections blur in the shallow sheen of water. The pavement glistens with puddles and streaks of reflected color, while the market continues around them in a soft, damp bustle.

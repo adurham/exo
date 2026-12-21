@@ -1,0 +1,14 @@
+# pencil_history [prose]
+PROMPT: Write about the history of the pencil, at least 200 words.
+
+The history of the pencil is closely tied to the discovery and use of graphite, a form of carbon that leaves dark marks on paper. The word “pencil” comes from the Latin *penicillus*, meaning “little tail” or “brush,” reflecting early writing tools that were brush-like. Pencils as we know them did not exist in antiquity; ancient writers used styluses, reeds, and brushes, and the “lead” in modern pencils is actually graphite, not lead.
+
+Graphite was discovered in England in the 16th century, most famously at Borrowdale in Cumberland. This deposit was unusually pure and could be sawed into solid sticks. Legend says local shepherds used graphite to mark sheep, and early users wrapped the brittle sticks in string, leather, or paper to keep them from breaking. Because Borrowdale graphite was so valuable, it was guarded and exported under restrictions. Craftsmen soon began placing graphite inside wooden holders, creating the first recognizable pencils.
+
+By the late 17th and 18th centuries, German craftsmen, especially around Nuremberg, were making pencils from powdered graphite mixed with substances such as sulfur and antimony and encased in wood. The Faber family began producing pencils in Nuremberg in 1761, and their firm became one of the most important pencil manufacturers in Europe.
+
+A major turning point came in 1795, when the French inventor Nicolas-Jacques Conté developed a process for mixing powdered graphite with clay and firing the mixture in a kiln. This allowed manufacturers to control the hardness and darkness of the pencil core and reduced dependence on high-quality solid graphite. The Conté process became the basis for modern pencil production.
+
+In the 19th century, pencil manufacturing became increasingly standardized. Cedar wood became a common casing because it is soft enough to sharpen but strong enough to hold the graphite core. In 1858, Hymen Lipman received a U.S. patent for attaching an eraser to the end of a pencil, a design that became widely popular. Mechanical pencils also appeared in the early 19th century, offering reusable holders and replaceable leads.
+
+Today, pencils are made from graphite-clay cores enclosed in wood or other materials. They remain simple, inexpensive, and reliable tools for writing, drawing, and sketching, with a history that stretches from Borrowdale’s graphite deposits to modern factories.

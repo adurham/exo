@@ -1,0 +1,13 @@
+# codeswitch_email [multilingual]
+PROMPT: Write a friendly email that opens with a Spanish greeting, includes a French compliment in the middle, and closes in English.
+
+¡Hola, [Name]!
+
+I hope you’re having a great week. I just wanted to send a quick note to thank you for your help with [project/task]. Your support made a real difference, and I really appreciated your patience and good humor.
+
+Au fait, ton travail sur la présentation était vraiment impressionnant — quel excellent boulot !
+
+Thanks again for being so generous with your time and ideas. Let me know if I can return the favor sometime.
+
+Best regards,
+[Your Name]

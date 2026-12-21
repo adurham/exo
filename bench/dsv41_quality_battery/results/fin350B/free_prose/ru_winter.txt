@@ -1,0 +1,6 @@
+# ru_winter [multilingual]
+PROMPT: Напиши короткий абзац на русском языке о зимнем утре, затем переведи его на английский.
+
+Зимнее утро начинается с тишины: снег укрывает землю мягким одеялом, и в холодном воздухе чувствуется свежесть. На окнах медленно тают узоры, а первые лучи солнца золотят заснеженные крыши. В такой утренний час мир кажется спокойным и чистым.
+
+A winter morning begins with silence: snow covers the ground with a soft blanket, and the cold air feels fresh. Frost patterns slowly melt on the windows, while the first rays of the sun gild the snow-covered roofs. At such an early hour, the world seems calm and pure.

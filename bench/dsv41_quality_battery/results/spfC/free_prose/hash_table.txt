@@ -1,0 +1,45 @@
+# hash_table [technical]
+PROMPT: Explain how a hash table works, in plain language, as if to a curious teenager.
+
+A hash table is a way to store **key → value** pairs so you can find things fast. Think of it like a wall of numbered lockers.
+
+### The basic idea
+
+Suppose you want to store:
+
+- `"apple" → 3`
+- `"banana" → 7`
+
+A hash table has a **hash function**. You give it a key, like `"apple"`, and it turns that key into a number. That number is then used to pick a locker, usually by doing something like:
+
+`locker_number = hash("apple") % number_of_lockers`
+
+So `"apple"` might land in locker 2, and `"banana"` might land in locker 9.
+
+To look up `"apple"`, the table doesn’t search every locker. It hashes `"apple"` again, goes straight to locker 2, and checks what’s there. That’s why hash tables are usually very fast.
+
+### Collisions
+
+Here’s the catch: two different keys can end up in the same locker. That’s called a **collision**. It’s normal — there are way more possible keys than lockers.
+
+Hash tables handle collisions in a couple of common ways:
+
+- **Chaining:** each locker holds a small list. If `"apple"` and `"cherry"` both land in locker 2, the locker contains both entries. A lookup checks the list and compares the actual keys.
+- **Open addressing:** if a locker is full, the table tries another nearby locker using a fixed rule. Lookup follows the same rule.
+
+Collisions don’t mean data is lost. They just mean the table has to do a little extra checking.
+
+### Why it stays fast
+
+A good hash function spreads keys out evenly. If too many keys pile into the same lockers, lookups get slower. So hash tables watch how full they are — called the **load factor** — and when they get too crowded, they make a bigger locker wall and re-place every entry. That’s called **resizing** or **rehashing**.
+
+### The honest limits
+
+- Average lookup, insert, and delete are roughly **constant time** — basically “one step.”
+- Worst case can be **linear time** if tons of keys collide and pile into one bucket.
+- Hash tables don’t keep keys sorted. They’re great for “find this key,” not “give me everything between A and M.”
+- Keys need to behave consistently. If a key changes after you insert it, its hash may change and the table may not find it.
+- A hash function here is for lookup, not encryption.
+- Attackers can sometimes craft many colliding keys to slow a table down; good implementations randomize things to make that harder.
+
+So: a hash table is like a filing cabinet that computes where a file should go instead of searching shelf by shelf. It trades some memory and collision-handling complexity for very fast lookups. That’s why dictionaries, maps, sets, and caches use them everywhere.

@@ -1,0 +1,6 @@
+# sequences [continuation]
+PROMPT: Complete these sequences and then explain your reasoning in prose: [2,4,8,16, ...], [a,c,e,g, ...], [1,1,2,3,5, ...].
+
+The natural completions are: **[2,4,8,16,32, ...]**, **[a,c,e,g,i, ...]**, and **[1,1,2,3,5,8, ...]**.
+
+In prose: the first sequence doubles at each step, since 2×2=4, 4×2=8, 8×2=16, so the next term is 16×2=32. The second sequence lists every other letter of the alphabet, advancing by two letter positions each time: a to c to e to g, so the next letter is i. The third sequence is the Fibonacci pattern, where each term after the first two is the sum of the two preceding terms: 1+1=2, 1+2=3, 2+3=5, so the next term is 3+5=8. These completions assume the most obvious intended rules; without a stated rule, sequences can sometimes have other possible continuations.
