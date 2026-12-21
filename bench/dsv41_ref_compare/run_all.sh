@@ -1,7 +1,7 @@
 #!/bin/bash
-# run_all.sh -- the whole ours-vs-hosted benchmark with the sizes of the 2026-12-20 baseline. The DeepSeek lane must be UP (dsv-mode on; `dsv_deadline.py` shows the hours left: the lane part needs ~8 h) and must not be used by anything else.
+# run_all.sh -- the whole ours-vs-hosted benchmark with the sizes of the 2026-12-20 baseline. The DeepSeek lane must be UP (dsv-mode on; `dsv_deadline.py` shows the hours left: the lane part needs ~5.5 h) and must not be used by anything else.
 #   hosted1, hosted2   in the background (6 requests in flight, a few minutes each)
-#   ours               one request at a time (the lane serializes): ~5 h for round 1 + ~2.5 h for round 2
+#   ours               one request at a time (the lane serializes): ~3 h for round 1 + ~1.3 h for round 2 + ~0.7 h for the uncensor-off subset (measured 2026-12-20)
 #   nohook             the same lane with the uncensor projection OFF on a subset (attribution), the flag is restored ON afterwards
 #   analyze            results/report_all/report.md
 # Everything is resumable: a second call continues where the first stopped. A task missing from SIZES runs ALL its questions: list every task (a forgotten `gpqa=` once cost 90 lane minutes).
