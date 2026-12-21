@@ -1,0 +1,199 @@
+#!/usr/bin/env bash
+# dsv-mode: time-share the two Mac Studios between their normal state (the Qwen4 lanes) and the DeepSeek-V4.1-Flash-1214 cluster lane
+# (all-resident, both Studios, TP=2 over RDMA, DSpark speculation, uncensor hook ON): 21-22 tok/s on prose, 28-31 on agent traffic, byte-identical to the
+# reference runs. Why a switch and not "beside": the resident lane needs ~109 GiB of each Studio's 117 GiB wired budget, and streamed experts beside a live
+# Qwen4 measured 12-15 tok/s (BESIDE_RESULT_20261217.md in the vault window dir).
+#
+#   dsv-mode status                                   what runs now, since when, how long it has been idle
+#   dsv-mode on  [--idle MIN=30] [--max-hours H=8] [--step N] [--probe] [--dry-run]
+#                pause both Qwen4 lanes (drained, guarded), start the resident lane, enable the hook, arm the watchers
+#   dsv-mode off                                      stop the lane, restore both Qwen4 lanes and prove they generate (idempotent)
+#
+# Backstops while the lane is up (each one restores the Qwen4 lanes by itself): the idle watcher (unit dsv-mode-idle: IDLE minutes without a chat request, or the lane
+# died), the rig watcher (unit dsv-mode-rig: a game rig on Studio 2 always wins), a workstation dead-man (unit dsv-mode-deadman: MAX-HOURS), and the Studio-local cron
+# guard installed by r1_quiesce.sh (survives a dead workstation; MAX-HOURS + 1 h).
+set -u
+HERE="$(cd "$(dirname "$(readlink -f "$0")")" && pwd)"
+R1="$HERE/m0"
+export R1_BRANCH="${DSV_BRANCH:-stream/engine-20261217}"
+source "$R1/r1_env.sh"
+STATE="$HOME/.hermes/dsv-mode"
+mkdir -p "$STATE"
+NEEDED_GIB=95   # reclaimable memory (free + inactive + speculative) required on BOTH Studios before the lane may start
+
+die() { echo "dsv-mode: $*" >&2; exit 1; }
+note() { echo "$(date '+%F %T') [dsv-mode] $*" | tee -a "$STATE/dsv-mode.log" >&2; mkdir -p "$R1_VAULT" && echo "$(date '+%F %T') [dsv-mode] $*" >> "$R1_VAULT/window.log"; }
+
+scp_to() {   # N LOCAL REMOTE   (same options as m0_window.scp_to)
+  if [ "$1" = 1 ]; then scp -q -o BatchMode=yes -o HostKeyAlias=macstudio-m4-1 -o IdentitiesOnly=yes -i "$HOME/.ssh/id_mac_fleet" "$2" "adam.durham@$S1_IP:$3"
+  else scp -q -o BatchMode=yes "$2" "macstudio-m4-2:$3"; fi
+}
+
+write_state() {   # MODE
+  printf '{"mode":"%s","since":"%s","idle_min":%s,"max_hours":%s,"api":"%s","model":"%s","branch":"%s"}\n' \
+    "$1" "$(date '+%F %T')" "${IDLE_MIN:-0}" "${MAX_HOURS:-0}" "${API_URL:-}" "$MODEL" "$BRANCH" > "$STATE/mode.json"
+}
+
+state_field() { sed -n "s/.*\"$1\":\"\\([^\"]*\\)\".*/\\1/p" "$STATE/mode.json" 2>/dev/null | head -1; }
+
+live_mode() {   # deepseek | qwen | both | down
+  local e q1 q2
+  e=$(s1 'lsof -nP -iTCP:52415 -sTCP:LISTEN >/dev/null 2>&1 && echo up || echo down' 2>/dev/null | tail -1)
+  q1=$(q4_up 1); q2=$(q4_up 2)
+  if [ "$e" = up ]; then if [ "$q1" = 200 ] || [ "$q2" = 200 ]; then echo both; else echo deepseek; fi
+  elif [ "$q1" = 200 ] && [ "$q2" = 200 ]; then echo qwen
+  else echo down; fi
+}
+
+avail_gib() { on "$1" "vm_stat | awk '/page size of/{ps=\$8} /^Pages free/{f=\$3} /^Pages inactive/{i=\$3} /^Pages speculative/{s=\$3} END{printf \"%.0f\", (f+i+s)*ps/1073741824}'"; }
+
+preflight() {   # read-only; prints what is wrong, returns non-zero on any problem
+  local ok=0 u rig g h1 h2 rest n mod rd free
+  for u in dsv41-stream-window dsv41-m0-window dsv41-stream-beside dsv41-stream-beside2; do
+    if systemctl --user is-active --quiet "$u.service" 2>/dev/null; then note "preflight: $u.service is running (a window holds the Studios)"; ok=1; fi
+  done
+  rig=$(s2 '~/bin/studio-llm-rig-check.sh 2>&1; echo rc=$?' 2>/dev/null | tr '\n' ' ')
+  case "$rig" in *"rc=0"*) ;; *) note "preflight: a game rig or a console session is present on Studio 2 ($rig)"; ok=1;; esac
+  g=$(s1 "cd ~/repos/exo && git fetch -q origin && echo \$(git rev-parse HEAD) \$(git rev-parse origin/$BRANCH) && grep -q EXPERTS_FACTORY mlx-lm/mlx_lm/models/deepseek_v41/exl3_build.py && echo hook-ok && test -f resources/inference_model_cards/LibertAIDAI--DeepSeek-V4.1-Flash-1214-EXL3-2.9bpw.toml && echo card-ok" 2>/dev/null | tr '\n' ' ')
+  read -r h1 h2 rest <<< "$g"
+  if [ -z "$h1" ] || [ "$h1" != "$h2" ]; then note "preflight: Studio 1 is not on the pushed $BRANCH ($g)"; ok=1; fi
+  case "$g" in *hook-ok*card-ok*) ;; *) note "preflight: the loader hook or the model card is missing on Studio 1"; ok=1;; esac
+  for n in 1 2; do
+    mod=$(on "$n" "ls ~/.exo/models/LibertAIDAI--DeepSeek-V4.1-Flash-1214-EXL3-2.9bpw/model.safetensors.index.json ~/.exo/models/deepseek-ai--DeepSeek-V4.1-Flash-engram/model-00047-of-00048.safetensors 2>&1 | wc -l")
+    [ "$(echo "$mod" | tr -d ' ')" = 2 ] || { note "preflight: Studio $n is missing model files ($mod)"; ok=1; }
+    rd=$(on "$n" 'for d in rdma_en1 rdma_en2 rdma_en3 rdma_en4 rdma_en5; do ibv_devinfo -d $d 2>/dev/null | grep -c PORT_ACTIVE; done | paste -sd+ - | bc')
+    case "$(echo "$rd" | tr -d ' ')" in ''|0) note "preflight: Studio $n has no active RDMA port"; ok=1;; esac
+    free=$(on "$n" "df -g / | awk 'NR==2{print \$4}'" | tr -d ' ')
+    [ "${free:-0}" -ge 12 ] 2>/dev/null || { note "preflight: Studio $n has only ${free:-?} GiB free on /"; ok=1; }
+  done
+  return $ok
+}
+
+push_helpers() {
+  local n f
+  for n in 1 2; do
+    on "$n" 'mkdir -p ~/exo-r1-traces/bin'
+    scp_to "$n" "$R1/piecrust_edit.npz" exo-r1-traces/abliteration-edit.npz
+    for f in "$R1"/remote/*; do scp_to "$n" "$f" "exo-r1-traces/bin/$(basename "$f")"; done
+    on "$n" 'chmod +x ~/exo-r1-traces/bin/*.sh'
+  done
+}
+
+enable_hook() {   # the uncensor hook applies while ~/exo-r1-traces/HOOK exists; prove it ran on both ranks
+  local n c1 c2
+  for n in 1 2; do on "$n" 'rm -f ~/exo-r1-traces/hook_calls_rank*.txt; touch ~/exo-r1-traces/HOOK'; done
+  sleep 1
+  python3 "$R1/r1_ping.py" "$API_URL" "$MODEL" >/dev/null 2>&1 || { note "hook check: the ping failed"; return 1; }
+  sleep 1
+  c1=$(s1 'cat ~/exo-r1-traces/hook_calls_rank*.txt 2>/dev/null | awk "{print \$1}" | head -1')
+  c2=$(s2 'cat ~/exo-r1-traces/hook_calls_rank*.txt 2>/dev/null | awk "{print \$1}" | head -1')
+  note "hook check: applied calls Studio 1 = ${c1:-none}, Studio 2 = ${c2:-none}"
+  [ "${c1:-0}" -ge 1 ] 2>/dev/null && [ "${c2:-0}" -ge 1 ] 2>/dev/null
+}
+
+arm_watchers() {
+  local t_dead
+  systemctl --user reset-failed 'dsv-mode-*' 2>/dev/null
+  systemd-run --user --unit=dsv-mode-idle --collect --description="dsv-mode: back to Qwen4 after ${IDLE_MIN} idle minutes" \
+    -p StandardOutput=append:"$STATE/idle.out" -p StandardError=append:"$STATE/idle.out" -p WorkingDirectory="$HOME" \
+    /usr/bin/bash "$HERE/dsv_mode_idle.sh" "$IDLE_MIN" 60 >/dev/null || note "WARNING: the idle watcher did not start"
+  systemd-run --user --unit=dsv-mode-rig --collect --description="dsv-mode: a game rig on Studio 2 wins" \
+    -p StandardOutput=append:"$STATE/rig.out" -p StandardError=append:"$STATE/rig.out" -p WorkingDirectory="$HOME" \
+    /usr/bin/bash "$R1/r1_rigwatch.sh" 20 >/dev/null || note "WARNING: the rig watcher did not start"
+  t_dead=$(( $(date +%s) + MAX_HOURS * 3600 ))
+  systemd-run --user --unit=dsv-mode-deadman --collect --description="dsv-mode dead-man: restore the Qwen4 lanes" \
+    --on-calendar="$(date -d "@$t_dead" '+%F %T')" --timer-property=AccuracySec=1s \
+    -p StandardOutput=append:"$STATE/deadman.out" -p StandardError=append:"$STATE/deadman.out" -p WorkingDirectory="$HOME" \
+    /usr/bin/bash "$R1/r1_restore.sh" >/dev/null || note "WARNING: the dead-man timer did not start"
+  note "watchers armed: idle ${IDLE_MIN} min, rig watch, dead-man at $(date -d "@$t_dead" '+%F %T')"
+}
+
+disarm_watchers() {
+  systemctl --user stop dsv-mode-rig.service dsv-mode-deadman.timer dsv-mode-deadman.service 2>/dev/null
+  # the idle watcher calls `off` itself and exits afterwards: never stop the caller
+  [ -n "${DSV_FROM_WATCHER:-}" ] || systemctl --user stop dsv-mode-idle.service 2>/dev/null
+  systemctl --user reset-failed 'dsv-mode-*' 2>/dev/null
+  return 0
+}
+
+take_lock() { exec 8> "$STATE/lock"; flock -n 8 || die "another dsv-mode command is running"; }
+
+cmd_status() {
+  local lm since idle q1 q2
+  lm=$(live_mode); since=$(state_field since)
+  q1=$(q4_up 1); q2=$(q4_up 2)
+  echo "now: $lm   (state file: $(state_field mode) since ${since:-?})"
+  echo "Qwen4 lanes answering: Studio 1 = ${q1:-?}, Studio 2 = ${q2:-?}"
+  if [ "$lm" = deepseek ] || [ "$lm" = both ]; then
+    idle=$(s1 'bash ~/exo-r1-traces/bin/api_idle.sh' 2>/dev/null | tail -1)
+    echo "DeepSeek endpoint: $(state_field api)/v1/chat/completions   model: $MODEL"
+    echo "idle: $(( ${idle:-0} / 60 )) min (the lane hands back to Qwen4 at $(sed -n 's/.*"idle_min":\([0-9]*\).*/\1/p' "$STATE/mode.json" 2>/dev/null) min); watchers: $(systemctl --user is-active dsv-mode-idle.service dsv-mode-rig.service dsv-mode-deadman.timer 2>/dev/null | tr '\n' ' ')"
+  fi
+}
+
+cmd_on() {
+  IDLE_MIN=30; MAX_HOURS=8; STEP=""; PROBE=0; DRY=0
+  while [ $# -gt 0 ]; do
+    case "$1" in
+      --idle) IDLE_MIN=${2:?--idle MIN}; shift 2;;
+      --max-hours) MAX_HOURS=${2:?--max-hours H}; shift 2;;
+      --step) STEP=${2:?--step N}; shift 2;;
+      --probe) PROBE=1; shift;;
+      --dry-run) DRY=1; shift;;
+      *) die "unknown option $1";;
+    esac
+  done
+  case "$IDLE_MIN$MAX_HOURS" in *[!0-9]*|'') die "--idle and --max-hours take whole numbers";; esac
+  take_lock
+  local lm rc m1 m2 maxage
+  lm=$(live_mode)
+  if [ "$lm" = deepseek ]; then echo "already on"; cmd_status; return 0; fi
+  [ "$lm" = both ] && die "the cluster lane is up next to the Qwen4 lanes (a --beside window?): not touching it"
+  note "ON requested: idle ${IDLE_MIN} min, cap ${MAX_HOURS} h, prefill step ${STEP:-default}, branch $BRANCH (live: $lm)"
+  preflight || die "preflight failed; nothing was paused or changed"
+  if [ "$DRY" = 1 ]; then
+    echo "dry run: preflight is clean. It would pause both Qwen4 lanes (drain up to 8 min), start the resident lane on $BRANCH, enable the hook, arm idle ${IDLE_MIN} min / cap ${MAX_HOURS} h."
+    return 0
+  fi
+  push_helpers
+  write_state switching
+  maxage=$(( MAX_HOURS * 3600 + 3600 ))
+  if ! bash "$R1/r1_quiesce.sh" "$maxage"; then note "quiesce failed: restoring"; bash "$R1/r1_restore.sh"; write_state qwen; die "could not pause the Qwen4 lanes"; fi
+  m1=$(avail_gib 1); m2=$(avail_gib 2)
+  note "reclaimable memory after the pause: Studio 1 ${m1:-?} GiB, Studio 2 ${m2:-?} GiB (need ${NEEDED_GIB})"
+  if [ "${m1:-0}" -lt "$NEEDED_GIB" ] || [ "${m2:-0}" -lt "$NEEDED_GIB" ]; then
+    note "not enough memory came back: restoring"; bash "$R1/r1_restore.sh"; write_state qwen; die "memory did not come back after stopping Qwen4"
+  fi
+  local envs=()
+  [ -n "$STEP" ] && envs+=("EXO_PREFILL_STEP_SIZE=$STEP")
+  bash "$R1/r1_launch.sh" BDSV "${envs[@]+"${envs[@]}"}"; rc=$?
+  if [ "$rc" != 0 ] && [ "$rc" != 8 ]; then note "the lane did not come up (rc=$rc): restoring"; bash "$R1/r1_restore.sh"; write_state qwen; die "launch failed"; fi
+  API_URL=$(cat "$R1_VAULT/api_url" 2>/dev/null)
+  if ! enable_hook; then note "the uncensor hook is not proven on both ranks: restoring"; bash "$R1/r1_restore.sh"; write_state qwen; die "hook not proven"; fi
+  s1 'touch ~/exo-r1-traces/DSV_READY'
+  arm_watchers
+  write_state deepseek
+  note "DeepSeek lane is UP at $API_URL (model $MODEL)"
+  if [ "$PROBE" = 1 ]; then
+    python3 "$R1/stream_probe.py" --api "$API_URL" --model "$MODEL" --out "$STATE/probe" --label serve --salt serve --only prose2,agent1k --timeout 600 2>&1 | tail -4
+  fi
+  echo "UP: $API_URL/v1/chat/completions  model $MODEL  (returns to Qwen4 after ${IDLE_MIN} idle minutes or ${MAX_HOURS} h; 'dsv-mode off' returns now)"
+}
+
+cmd_off() {
+  take_lock
+  note "OFF requested (live before: $(live_mode))"
+  disarm_watchers
+  bash "$R1/r1_restore.sh"; local rc=$?
+  s1 'rm -f ~/exo-r1-traces/DSV_READY ~/exo-r1-traces/HOOK' >/dev/null 2>&1
+  write_state qwen
+  note "OFF done (restore rc=$rc)"
+  return $rc
+}
+
+case "${1:-}" in
+  status) cmd_status;;
+  on) shift; cmd_on "$@";;
+  off) cmd_off;;
+  *) sed -n '2,16p' "$0" | sed 's/^# \{0,1\}//'; exit 1;;
+esac

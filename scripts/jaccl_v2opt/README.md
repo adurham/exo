@@ -17,11 +17,11 @@ Review (2026-12-19, independent consult, no real hazard found in bits 1/2/4): wi
 assembly buffer is no longer zero-filled, so a short chunk would otherwise leave stale bytes); the reduce functor is stateless and `has_native_bf16_support()` initialises a function-local static, so the four-block
 reduce is race-free; `post_send` sends the whole 16 KB frame, so every received message overwrites the whole receive frame.
 
-Verification (lane stopped): `depth/jaccl_bench_run.sh LABEL MLX_JACCL_V2_OPT=<n> BENCH_VERIFY=1` gives every call DISTINCT random data (a pool of 6 tensors per rank and size, cycled; a constant tensor cannot expose a stale
-byte), compares every result bitwise with the sum both ranks compute locally, for plain and donated inputs, from 10 KB (decode-sized) to 18 MB; `depth/jaccl_verify_report.py JV0 JV7 JV23 ...` checks that all arms agree
+Verification (lane stopped): `bench/dsv41_scripts_20261221/depth/jaccl_bench_run.sh LABEL MLX_JACCL_V2_OPT=<n> BENCH_VERIFY=1` gives every call DISTINCT random data (a pool of 6 tensors per rank and size, cycled; a constant tensor cannot expose a stale
+byte), compares every result bitwise with the sum both ranks compute locally, for plain and donated inputs, from 10 KB (decode-sized) to 18 MB; `bench/dsv41_scripts_20261221/depth/jaccl_verify_report.py JV0 JV7 JV23 ...` checks that all arms agree
 (sha over all results) and that no call differs.
 
-**OPT=7: 3.15 ms per call (5.8 GB/s), bit-identical sums.** Measured with `~/.hermes/scripts/dsv41/depth/jaccl_bench_run.sh` (lane stopped; `BENCH_DONATE=1` = a fresh temporary, the model's collectives are donated).
+**OPT=7: 3.15 ms per call (5.8 GB/s), bit-identical sums.** Measured with `bench/dsv41_scripts_20261221/depth/jaccl_bench_run.sh` (lane stopped; `BENCH_DONATE=1` = a fresh temporary, the model's collectives are donated).
 
 `jaccl_patch_all.py` also adds per-call phase timers to the `JACCL_TRACE_TIMING` trace line (`pre_us loop_us red_us aor polls empty`).
 
