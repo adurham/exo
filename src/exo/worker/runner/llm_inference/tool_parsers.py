@@ -1,5 +1,7 @@
 import json
 import math
+import os
+import re
 from dataclasses import dataclass
 from typing import Any, Callable
 
@@ -108,6 +110,14 @@ def _coerce_tool_arg_with_schema(value: Any, schema: dict[str, Any]) -> Any:  # 
             try:
                 return int(value.strip())
             except ValueError:
+                # Qwen3-Coder/Qwen4 emit integer params like "4.0" occasionally;
+                # the fork's parser accepts those too (int(float(...))).
+                try:
+                    as_float = float(value.strip())
+                except ValueError:
+                    return value
+                if as_float.is_integer():
+                    return int(as_float)
                 return value
         return value
 
@@ -242,3 +252,100 @@ def infer_tool_parser(chat_template: str) -> ToolParser | None:
     if "<tool_call>" in chat_template and "tool_call.name" in chat_template:
         return make_json_parser()
     return None
+
+
+# ── Qwen4 / Qwen3-Coder XML tool calls ──────────────────────────────────────
+#
+# Qwen4's tokenizer renders and expects tool calls as XML-ish plain text
+# wrapped in its dedicated <tool_call> / </tool_call> boundary tokens:
+#
+#   <tool_call>
+#   <function=name>
+#   <parameter=key>
+#   value
+#   </parameter>
+#   </function>
+#   </tool_call>
+#
+# (see encoding_qwen4.py in the checkpoint; the model emits exactly this, one
+# <tool_call> block per call). Qwen4 leaves tokenizer_config.chat_template
+# unset, so mlx_lm's infer_tool_parser finds nothing and exo's builder wired
+# no parser -- every tool call came back as raw text. The fork's mlx-vlm
+# "qwen3_coder" parser is the reference implementation; the version below is
+# adapted from it (and from mlx_lm.tool_parsers.qwen3_coder) with two fixes
+# Qwen4 needs: trailing newlines after </function> are tolerated, and a
+# parameter that is the last thing in the body (unclosed </parameter>) still
+# parses instead of raising.
+_QWEN_FUNCTION_RE = re.compile(
+    r"<function=([^<>\s]+)\s*>\s*(.*?)(?:</function>|\Z)", re.DOTALL
+)
+_QWEN_PARAMETER_RE = re.compile(
+    r"<parameter=([^<>\s]+)\s*>(.*?)(?:</parameter>|\Z)", re.DOTALL
+)
+
+
+def _trim_qwen_param_value(value: str) -> str:
+    """Drop the single newline Qwen4's template puts after <parameter=k> and
+    before </parameter>, keeping any other whitespace in the value."""
+    if value.startswith("\r\n"):
+        value = value[2:]
+    elif value.startswith("\n"):
+        value = value[1:]
+    if value.endswith("\r\n"):
+        value = value[:-2]
+    elif value.endswith("\n"):
+        value = value[:-1]
+    return value
+
+
+def parse_qwen4_tool_call(text: str) -> dict[str, Any] | list[dict[str, Any]]:
+    """Parse the body of one Qwen4 <tool_call> block into OpenAI-shaped tool
+    call dicts ({name, arguments}).
+
+    Parameter values are kept as RAW strings here: the shared ``ToolParser``
+    then coerces them against the request's tool schema (string stays
+    verbatim -- so a query of "2024" is not turned into a number -- while
+    integer/number/boolean/object/array params are converted).  This matches
+    the fork's qwen3_coder parser; without a schema every argument arrives as
+    a string, as it does there.  Returns a single dict for one call, a list
+    for several; raises ValueError when no function block is present (-> the
+    streaming parser reports a malformed tool call instead of leaking raw
+    markup as content)."""
+    calls: list[dict[str, Any]] = []
+    for match in _QWEN_FUNCTION_RE.finditer(text):
+        name = match.group(1)
+        body = match.group(2)
+        arguments: dict[str, Any] = {}
+        for param in _QWEN_PARAMETER_RE.finditer(body):
+            key = param.group(1)
+            arguments[key] = _trim_qwen_param_value(param.group(2))
+        calls.append({"name": name, "arguments": arguments})
+    if not calls:
+        raise ValueError("No function provided.")
+    return calls[0] if len(calls) == 1 else calls
+
+
+QWEN4_TOOL_PARSER_ENV = "EXO_QWEN4_TOOL_PARSER"
+_QWEN4_TOOL_PARSER_NAMES = ("qwen3_coder", "qwen4")
+
+
+def qwen4_tool_parser_kwargs() -> dict[str, Any]:
+    """TokenizerWrapper kwargs wiring Qwen4's tool parser.
+
+    EXO_QWEN4_TOOL_PARSER (default ``qwen3_coder`` -- the parser name the fork's
+    MLX_VLM_TOOL_PARSER_DEFAULT uses) selects the parser; set it to ``none``
+    (or ``off``/``0``) to leave Qwen4's tokenizer without one (raw text), as
+    exo shipped before. A bad name raises loudly."""
+    name = os.environ.get(QWEN4_TOOL_PARSER_ENV, "qwen3_coder").strip().lower()
+    if name in ("", "0", "none", "off", "false", "disabled"):
+        return {}
+    if name not in _QWEN4_TOOL_PARSER_NAMES:
+        raise ValueError(
+            f"{QWEN4_TOOL_PARSER_ENV}={name!r} is not a known Qwen4 tool parser "
+            f"(expected one of {_QWEN4_TOOL_PARSER_NAMES} or 'none')"
+        )
+    return {
+        "tool_call_start": "<tool_call>",
+        "tool_call_end": "</tool_call>",
+        "tool_parser": parse_qwen4_tool_call,
+    }

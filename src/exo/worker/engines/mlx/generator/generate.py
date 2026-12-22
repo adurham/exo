@@ -1253,6 +1253,189 @@ def prefill(
     return tokens_per_sec, num_tokens, _final_snapshots
 
 
+class LocalChunkedPrefill:
+    """Resumable single-rank chunked prefill for ONE request.
+
+    Decode-during-prefill primitive (``EXO_DECODE_PER_PREFILL`` /
+    ``EXO_PREFILL_CAP_ACTIVE``): the mlx-vlm fork runs K decode steps per
+    prefill chunk so already-decoding streams keep a share of the GPU while a
+    peer's prompt is prefilled.  exo's serial ``submit()`` instead runs
+    ``prefill()`` (``stream_generate`` over the whole prompt) synchronously,
+    blocking every other stream for the full prefill.  This class is the
+    single-rank half of ``prefill()`` turned inside out: identical math and
+    bookkeeping, but ONE chunk per :meth:`advance` call so the caller can run
+    decode steps between chunks.
+
+    What it reproduces from ``prefill()``'s single-rank (``stream_generate``)
+    branch, byte-for-byte where it matters:
+
+    * chunk loop over ``prompt[:-1]`` tokens in steps of ``budget`` (the last
+      token is held back and folded in at the end), calling
+      ``model(chunk[None], cache=cache)``, then quantize (``KV_BITS`` is None
+      so a no-op), then ``mx.eval([c.state for c in cache])``;
+    * the progress callback (distributed/cancel probe first, then the
+      retained snapshot_ssm_states(cache, snapshot_offset + processed) at the
+      last chunk boundary -- prefill() keeps _SNAPSHOT_RETENTION=2 and returns
+      all but the last, i.e. exactly the snapshot at num_tokens-1, so
+      intermediate copies are skipped here -- then ``on_prefill_progress``),
+      starting with ``(0, total)``;
+    * the tail: roll non-trimmable entries back to the last pre-trim snapshot
+      (``snapshots[-2]``) and trim the rest, returning
+      ``(tokens_per_sec, num_tokens, snapshots[:-1])``.
+
+    One deliberate difference: ``prefill()`` samples one throwaway token and
+    feeds it back before trimming TWO entries (``stream_generate(max_tokens=1)``);
+    this driver has no use for that sampled token, so it trims ONE entry
+    (the held-back final prompt token it just folded in).  The resulting cache
+    (``len(prompt) - 1`` entries, i.e. all but the last two tokens of the full
+    prompt) and the returned snapshot list are identical -- the mlx-lm
+    BatchGenerator then decodes the last two prompt tokens exactly as it does
+    after ``prefill()``.
+
+    Single-rank only: no pipeline layers, no distributed collectives.  The
+    caller gates on ``group is None or group.size() == 1`` and
+    ``not _has_pipeline_communication_layer(model)``; chunked-image prompts
+    are not supported here (caller gates on ``vision is None``).
+    """
+
+    def __init__(
+        self,
+        model: Model,
+        prompt_inputs: mx.array,
+        cache: KVCacheType,
+        group: mx.distributed.Group | None,
+        on_prefill_progress: Callable[[int, int], None] | None = None,
+        distributed_prompt_progress_callback: Callable[[], None] | None = None,
+        prefill_step_size: int | None = None,
+        snapshot_offset: int = 0,
+    ) -> None:
+        self.model = model
+        self.prompt = prompt_inputs
+        self.cache = cache
+        self.group = group
+        self.on_prefill_progress = on_prefill_progress
+        self.distributed_prompt_progress_callback = (
+            distributed_prompt_progress_callback
+        )
+        if prefill_step_size is None:
+            prefill_step_size = int(os.environ.get("EXO_PREFILL_STEP_SIZE", "4096"))
+        self.prefill_step_size = max(1, int(prefill_step_size))
+        self.snapshot_offset = int(snapshot_offset)
+        self.num_tokens = int(len(prompt_inputs))
+        self.has_ssm = has_non_kv_caches(cache)
+        self.snapshots: list[CacheSnapshot] = []
+        self.processed = 0
+        self.done = False
+        self.start_time = time.perf_counter()
+        self._chunk_idx = 0
+        self._started = False
+        self._clear_interval = int(os.environ.get("EXO_PREFILL_CLEAR_CACHE_INTERVAL", "1"))
+        self._result: tuple[float, int, list[CacheSnapshot]] | None = None
+        # Mirror prefill()'s outer setup for the non-pipeline branch. Both are
+        # no-ops on a single-rank model without pipeline layers.
+        set_pipeline_prefill(self.model, is_prefill=True)
+        if self.num_tokens > 0:
+            self._progress(0, self.num_tokens)
+
+    def _progress(self, processed: int, total: int) -> None:
+        if self.distributed_prompt_progress_callback is not None:
+            self.distributed_prompt_progress_callback()
+        # Only the last chunk-boundary snapshot is ever observable: with
+        # _SNAPSHOT_RETENTION=2 and the [:-1] return below the result is
+        # exactly the snapshot at processed == num_tokens - 1 (the post-trim
+        # cache offset), which the tail also uses for rollback (snapshots[-2]
+        # once the final (total) snapshot has been appended).  prefill() also
+        # snapshots every intermediate chunk; that is fine at its 4K chunk
+        # size but a 512-token interleaved chunk would copy the full QSA/indexer
+        # KV state ~60 times on a 30K prompt just to throw it away, so skip
+        # copies that retention would immediately drop.
+        if self.has_ssm and processed >= self.num_tokens - 1:
+            self.snapshots.append(
+                snapshot_ssm_states(self.cache, self.snapshot_offset + processed)
+            )
+            if len(self.snapshots) > _SNAPSHOT_RETENTION:
+                self.snapshots.pop(0)
+        if self.on_prefill_progress is not None:
+            self.on_prefill_progress(processed, total)
+
+    def _forward(self, tokens: mx.array) -> None:
+        with mx.stream(_mlx_lm_generation_stream):
+            self.model(tokens[None], cache=self.cache)
+            maybe_quantize_kv_cache(self.cache, 0, KV_GROUP_SIZE, KV_BITS)
+            mx.eval([c.state for c in self.cache])
+        self.processed += int(tokens.size)
+        self._progress(self.processed, self.num_tokens)
+        self._chunk_idx += 1
+        if self._clear_interval > 0 and self._chunk_idx % self._clear_interval == 0:
+            mx.clear_cache()
+
+    def advance(self, chunk_tokens: int | None = None) -> bool:
+        """Process at most ``chunk_tokens`` more prompt tokens (default the
+        configured prefill step).  Returns True once the prefill is complete
+        and :meth:`result` is available."""
+        if self.done:
+            return True
+        if self.num_tokens == 0:
+            set_pipeline_prefill(self.model, is_prefill=False)
+            self.snapshots = []
+            self._result = (0.0, 0, [])
+            self.done = True
+            return True
+        if not self._started:
+            self._started = True
+            # prefill() releases cached Metal buffers before a long prompt so
+            # the prefill's intermediates have headroom.  Done at first real
+            # chunk (not at submit) so a queued driver does not churn the
+            # allocator while other streams are decoding.
+            mx.clear_cache()
+        budget = self.prefill_step_size if chunk_tokens is None else int(chunk_tokens)
+        budget = max(1, budget)
+        remaining = self.num_tokens - self.processed
+        if remaining > 1:
+            n = min(budget, remaining - 1)
+            self._forward(self.prompt[self.processed : self.processed + n])
+            remaining = self.num_tokens - self.processed
+            if remaining > 1:
+                return False
+        if remaining == 1:
+            # Hold-back token: folded in, then trimmed back off in _finish.
+            self._forward(self.prompt[self.processed : self.processed + 1])
+        self._finish()
+        return True
+
+    def _finish(self) -> None:
+        # Same tail as prefill()'s single-rank branch: non-trimmable entries
+        # (ArraysCache / RotatingKVCache) roll back to the pre-trim snapshot
+        # (snapshots[-2]); everything else trims the one extra token we folded
+        # in (prefill() trims two because it also appended a sampled token).
+        pre_gen = (
+            deepcopy(self.snapshots[-2])
+            if self.has_ssm and len(self.snapshots) >= 2
+            else None
+        )
+        with mx.stream(_mlx_lm_generation_stream):
+            for i, c in enumerate(self.cache):
+                if self.has_ssm and isinstance(c, (ArraysCache, RotatingKVCache)):
+                    assert pre_gen is not None
+                    if pre_gen.states[i] is not None:
+                        self.cache[i] = deepcopy(pre_gen.states[i])  # type: ignore
+                else:
+                    assert not isinstance(c, (ArraysCache, RotatingKVCache))
+                    c.trim(1)  # type: ignore[reportUnknownMemberType]
+        set_pipeline_prefill(self.model, is_prefill=False)
+        elapsed = time.perf_counter() - self.start_time
+        tokens_per_sec = self.num_tokens / elapsed if elapsed > 0 else 0.0
+        final_snapshots = self.snapshots[:-1] if self.snapshots else []
+        self.snapshots = final_snapshots
+        self._result = (tokens_per_sec, self.num_tokens, final_snapshots)
+        self.done = True
+
+    def result(self) -> tuple[float, int, list[CacheSnapshot]]:
+        if self._result is None:
+            raise RuntimeError("LocalChunkedPrefill.result() called before completion")
+        return self._result
+
+
 @dataclass
 class ChunkedPrefillDrive:
     """Live cross-tick state for ONE request's real chunked-prefill drive

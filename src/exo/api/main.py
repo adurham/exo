@@ -37,6 +37,7 @@ from exo.api.adapters.chat_completions import (
     chat_request_to_text_generation,
     collect_chat_response,
     generate_chat_stream,
+    request_class_from_headers,
 )
 from exo.api.adapters.claude import (
     claude_request_to_text_generation,
@@ -1226,7 +1227,9 @@ class API:
         return command
 
     async def chat_completions(
-        self, payload: ChatCompletionRequest
+        self,
+        payload: ChatCompletionRequest,
+        request: Request = None,  # pyright: ignore[reportArgumentType]
     ) -> ChatCompletionResponse | StreamingResponse | Response:
         """OpenAI Chat Completions API - adapter."""
         # Round-11 a1 (handler_entered): first statement, AFTER pydantic
@@ -1237,7 +1240,16 @@ class API:
         # need hypercorn-level ASGI middleware hooks, out of scope this
         # round (see tmp/perf-campaign-2/round11/PHASE-MARKS-NOTES.md).
         _phase_recorder = new_recorder()
-        task_params = await chat_request_to_text_generation(payload)
+        # X-MLX-Class header -> request class (interactive | normal | background)
+        # so the worker can schedule a human's turn ahead of background jobs.
+        # `request` is injected by FastAPI on the HTTP route; direct Python
+        # callers (tests) omit it and get the unlabelled stream-flag rule.
+        request_class = request_class_from_headers(
+            request.headers if request is not None else None
+        )
+        task_params = await chat_request_to_text_generation(
+            payload, request_class=request_class
+        )
         if _phase_recorder is not None:
             # Round-11 a2 (messages_serialized): covers the full
             # chat_request_to_text_generation call -- the ~55-message walk
@@ -1279,9 +1291,25 @@ class API:
             )
 
     async def bench_chat_completions(
-        self, payload: BenchChatCompletionRequest
+        self,
+        payload: BenchChatCompletionRequest,
+        request: Request = None,  # pyright: ignore[reportArgumentType]
     ) -> BenchChatCompletionResponse | StreamingResponse:
-        task_params = await chat_request_to_text_generation(payload)
+        request_class = request_class_from_headers(
+            request.headers if request is not None else None
+        )
+        task_params = await chat_request_to_text_generation(
+            payload, request_class=request_class
+        )
+        if not task_params.request_class:
+            # /bench is a throughput benchmark, not user/background traffic:
+            # default it to the interactive lane so the priority reserves
+            # (EXO_INTERACTIVE_RESERVE / EXO_SHORT_RESERVE) never throttle a
+            # benchmark's unlabelled concurrent streams below
+            # EXO_MAX_CONCURRENT_REQUESTS.
+            task_params = task_params.model_copy(
+                update={"request_class": "interactive"}
+            )
         validated_model = await self._validate_model_has_instance(
             ModelId(task_params.model)
         )
