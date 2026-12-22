@@ -3067,6 +3067,10 @@ class ExoBatchGenerator:
                         request_temperature=task_params.temperature,
                         instance_temperature=self.default_temperature,
                     )["temp"]
+            if hasattr(self._mlx_gen, "_request_logprobs"):
+                self._mlx_gen._request_logprobs[uid] = bool(
+                    getattr(task_params, "logprobs", False)
+                )
 
             self._active_tasks[uid] = _EngineTask(
                 uid=uid,
@@ -3610,6 +3614,10 @@ class ExoBatchGenerator:
                         request_temperature=task_params.temperature,
                         instance_temperature=self.default_temperature,
                     )["temp"]
+            if hasattr(self._mlx_gen, "_request_logprobs"):
+                self._mlx_gen._request_logprobs[uid] = bool(
+                    getattr(task_params, "logprobs", False)
+                )
 
             per_stream_meta.append((uid, task_params, on_generation_token))
 

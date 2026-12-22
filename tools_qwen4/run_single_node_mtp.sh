@@ -123,7 +123,7 @@ if not mlx_lm.__file__.startswith(exo_dir):
     raise SystemExit(f"mlx_lm resolved to {mlx_lm.__file__}, expected under {exo_dir}")
 if not hasattr(q.Model, "shard"):
     raise SystemExit("mlx_lm.models.qwen4_moe.Model.shard missing (mlx-lm not at ce493bc?)")
-if not hasattr(mtp, "Model") or not hasattr(mtp, "Qwen4VerifyTransaction"):
+if not hasattr(mtp, "Model") or not hasattr(mtp, "Qwen4HiddenCapture"):
     raise SystemExit("mlx_lm.models.qwen4_exp_mtp incomplete (mlx-lm not at f639a92?)")
 cfg = json.loads((pathlib.Path(draft_dir) / "config.json").read_text())
 if cfg.get("model_type") != "qwen4_exp_mtp":

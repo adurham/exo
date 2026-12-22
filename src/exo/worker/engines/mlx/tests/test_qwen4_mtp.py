@@ -19,6 +19,7 @@ from mlx_lm.models.qwen4_moe import ModelArgs as TargetArgs
 from exo.worker.engines.mlx.speculative.qwen4_mtp import (
     Qwen4MTPBatchGenerator,
     Qwen4MTPPredictor,
+    _speculative_walk,
     build_qwen4_mtp_generator,
     is_qwen4_moe_model,
     resolve_qwen4_draft_model_path,
@@ -254,3 +255,34 @@ def test_is_qwen4_moe_model():
         SimpleNamespace(args=SimpleNamespace(model_type="qwen3_5_moe"))
     )
     assert not is_qwen4_moe_model(SimpleNamespace(args=None, model=None))
+
+
+def test_speculative_walk_single_sync_accept_path():
+    """Greedy acceptance converts draft/target to host lists once each."""
+
+    class _FakeTokens:
+        def __init__(self, values):
+            self.values = values
+            self.shape = (1, len(values))
+            self.tolist_calls = 0
+
+        def reshape(self, *_shape):
+            return self
+
+        def tolist(self):
+            self.tolist_calls += 1
+            return list(self.values)
+
+    draft = _FakeTokens([11, 12, 13])
+    target = _FakeTokens([11, 12, 99, 7])
+    accepted, new_tokens = _speculative_walk(draft, target, budget=4)
+    assert accepted == 2
+    assert new_tokens == [11, 12, 99]
+    # One host conversion per tensor (one sync point), no per-position .item().
+    assert draft.tolist_calls == 1
+    assert target.tolist_calls == 1
+    # Budget truncation mirrors the fork walk.
+    accepted, new_tokens = _speculative_walk(
+        _FakeTokens([1, 2, 3]), _FakeTokens([1, 2, 3, 4]), budget=2
+    )
+    assert accepted == 3 and new_tokens == [1, 2]
