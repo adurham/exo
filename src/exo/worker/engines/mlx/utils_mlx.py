@@ -1606,12 +1606,46 @@ def get_eos_token_ids_for_model(model_id: ModelId) -> list[int] | None:
         or "qwen-3.5" in model_id_lower
         or "qwen3.6" in model_id_lower
         or "qwen-3.6" in model_id_lower
+        or "qwen4" in model_id_lower
+        or "qwen-4" in model_id_lower
     ):
-        # For Qwen3.5 / Qwen3.6: 248046 (<|im_end|>), 248044 (<|endoftext|>)
+        # For Qwen3.5 / Qwen3.6 / Qwen4: 248046 (<|im_end|>), 248044 (<|endoftext|>)
         return [248046, 248044]
     elif "gemma-4" in model_id_lower or "gemma-3" in model_id_lower:
         return [1, 106, 50]
     return None
+
+
+def _load_qwen4_tokenizer(
+    model_path: Path, eos_token_ids: list[int] | None
+) -> TokenizerWrapper:
+    """Load Qwen4's dynamic tokenizer directly, bypassing AutoTokenizer.
+
+    tokenization_qwen4.py imports ``from .encoding_qwen4 import ...`` and also
+    (inside an optional grammar helper) ``xgrammar``; transformers' dynamic
+    module import check rejects that import when xgrammar isn't installed, so
+    load the two sibling files as an explicit package instead.
+    """
+    import importlib.util
+    import types
+
+    package_name = "exo_qwen4_tokenizer"
+    package = types.ModuleType(package_name)
+    package.__path__ = [str(model_path)]  # type: ignore[attr-defined]
+    sys.modules[package_name] = package
+    for module_name in ("encoding_qwen4", "tokenization_qwen4"):
+        module_path = model_path / f"{module_name}.py"
+        spec = importlib.util.spec_from_file_location(
+            f"{package_name}.{module_name}", module_path
+        )
+        if spec is None or spec.loader is None:
+            raise ImportError(f"Could not load Qwen4 tokenizer module: {module_path}")
+        module = importlib.util.module_from_spec(spec)
+        sys.modules[f"{package_name}.{module_name}"] = module
+        spec.loader.exec_module(module)
+    tokenizer_cls = sys.modules[f"{package_name}.tokenization_qwen4"].Qwen4Tokenizer
+    hf_tokenizer: Any = tokenizer_cls.from_pretrained(str(model_path))  # type: ignore[attr-defined]
+    return TokenizerWrapper(hf_tokenizer, eos_token_ids=eos_token_ids)
 
 
 def load_tokenizer_for_model_id(
@@ -1632,6 +1666,22 @@ def load_tokenizer_for_model_id(
     """
     model_id_lower = model_id.lower()
     eos_token_ids = get_eos_token_ids_for_model(model_id)
+
+    # Qwen4 ships a custom tiktoken tokenizer with relative imports and an
+    # optional xgrammar import that AutoTokenizer's dynamic-module check trips on.
+    is_qwen4 = "qwen4" in model_id_lower or "qwen-4" in model_id_lower
+    if not is_qwen4:
+        qwen4_config_path = model_path / "tokenizer_config.json"
+        if qwen4_config_path.exists():
+            try:
+                qwen4_config = json.loads(qwen4_config_path.read_text())
+                is_qwen4 = "Qwen4Tokenizer" in str(
+                    qwen4_config.get("tokenizer_class")
+                ) or "tokenization_qwen4" in str(qwen4_config.get("auto_map"))
+            except (OSError, json.JSONDecodeError):
+                pass
+    if is_qwen4:
+        return _load_qwen4_tokenizer(model_path, eos_token_ids)
 
     # Kimi uses a custom TikTokenTokenizer that transformers 5.x can't load via AutoTokenizer
     if "kimi-k2" in model_id_lower:

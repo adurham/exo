@@ -72,6 +72,7 @@ from mlx_lm.models.qwen3_next import (
 )
 from mlx_lm.models.qwen3_next import Qwen3NextModel as Qwen3NextInnerModel
 from mlx_lm.models.qwen3_vl import Model as Qwen3VLModel
+from mlx_lm.models.qwen4_moe import Model as Qwen4MoeModel
 from mlx_lm.models.step3p5 import Model as Step35Model
 from mlx_lm.models.step3p5 import Step3p5MLP as Step35MLP
 from mlx_lm.models.step3p5 import Step3p5Model as Step35InnerModel
@@ -810,6 +811,14 @@ def tensor_auto_parallel(
         )
     elif isinstance(model, Glm4MoeModel):
         tensor_parallel_sharding_strategy = Glm4MoeShardingStrategy(
+            group,
+            all_to_sharded_linear,
+            sharded_to_all_linear,
+            all_to_sharded_linear_in_place,
+            sharded_to_all_linear_in_place,
+        )
+    elif isinstance(model, Qwen4MoeModel):
+        tensor_parallel_sharding_strategy = Qwen4MoeShardingStrategy(
             group,
             all_to_sharded_linear,
             sharded_to_all_linear,
@@ -1902,6 +1911,30 @@ class QwenShardingStrategy(TensorParallelShardingStrategy):
             mx.clear_cache()
 
             yield ModelLoadingResponse(layers_loaded=i, total=total)
+        return model
+
+
+class Qwen4MoeShardingStrategy(TensorParallelShardingStrategy):
+    """Qwen4-MoE: Model.shard() owns the tensor sharding plan.
+
+    The sharding logic (hybrid linear attention, QSA indexer/attention, MoE with
+    shared expert, replicated norms/PLE/QSA state) lives in
+    mlx_lm/models/qwen4_moe.py Model.shard(group); exo only drives progress and
+    materializes lazy weights layer-by-layer before sharding, like the other
+    strategies, to avoid FAST_SYNCH load-order deadlocks.
+    """
+
+    def shard_model(
+        self,
+        model: nn.Module,
+    ) -> Generator[ModelLoadingResponse, None, nn.Module]:
+        model = cast(Qwen4MoeModel, model)
+        total = len(model.layers)
+        for i, layer in enumerate(model.layers):
+            mx.eval(layer.parameters())
+            yield ModelLoadingResponse(layers_loaded=i, total=total)
+        model.shard(self.group)
+        mx.eval(model.parameters())
         return model
 
 

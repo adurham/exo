@@ -367,6 +367,7 @@ class ConfigData(BaseModel):
             ["Qwen3_5MoeForConditionalGeneration"],
             ["Qwen3_5ForConditionalGeneration"],
             ["Qwen3VLForConditionalGeneration"],
+            ["Qwen4MoeForConditionalGeneration"],
             ["MiniMaxM2ForCausalLM"],
             ["LlamaForCausalLM"],
             ["GptOssForCausalLM"],
@@ -401,6 +402,10 @@ class ConfigData(BaseModel):
             model_type = str(
                 data.get("model_type", vision_config.get("model_type", ""))  # pyright: ignore[reportAny]
             )
+            # The mlx_lm Qwen4-MoE port is text-only: its sanitize() drops the
+            # vision_tower weights, so the card must not advertise/load vision.
+            if model_type == "qwen4_moe":
+                return data
             assert info.context is not None
 
             data["vision"] = VisionCardConfig(
