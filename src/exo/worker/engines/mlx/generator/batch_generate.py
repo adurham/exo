@@ -62,6 +62,7 @@ from exo.worker.engines.mlx.generator.remote_prefill import (
 )
 from exo.worker.engines.mlx.phase_marks import runner_phase_marks
 from exo.worker.engines.mlx.sampling import card_sampling_values, resolve_sampling
+from exo.worker.engines.mlx.speculative.qwen4_mtp import is_qwen4_moe_model
 from exo.worker.engines.mlx.types import KVCacheType, Model
 from exo.worker.engines.mlx.utils_mlx import (
     detect_thinking_prompt_suffix,
@@ -924,6 +925,38 @@ class ExoBatchGenerator:
                         model=self.model,
                         stop_tokens=stop_tokens_seq,
                         prefill_step_size=prefill_step_size,
+                    )
+                elif is_qwen4_moe_model(self.model):
+                    # Qwen4-MoE native hyper-connection MTP drafter. The
+                    # drafter weights live in a separate extracted folder
+                    # (EXO_QWEN4_DRAFT_MODEL); EXO_SPECULATIVE stays the master
+                    # switch, and group.size() > 1 falls back to plain decode.
+                    from exo.worker.engines.mlx.speculative.qwen4_mtp import (
+                        build_qwen4_mtp_generator,
+                    )
+
+                    qwen4_gen = None
+                    try:
+                        qwen4_gen = build_qwen4_mtp_generator(
+                            self.model,
+                            model_id=getattr(self, "model_id", None),
+                            group=getattr(self, "group", None),
+                            stop_tokens=stop_tokens_seq,
+                            prefill_step_size=prefill_step_size,
+                        )
+                    except Exception as e:
+                        logger.warning(
+                            f"Failed to init Qwen4 MTP speculative: {e}. "
+                            "Falling back."
+                        )
+                    self._mlx_gen = (
+                        qwen4_gen
+                        if qwen4_gen is not None
+                        else MlxBatchGenerator(
+                            model=self.model,
+                            stop_tokens=stop_tokens_seq,
+                            prefill_step_size=prefill_step_size,
+                        )
                     )
                 else:
                     # Qwen3.5-style path: separate MTP weights file.

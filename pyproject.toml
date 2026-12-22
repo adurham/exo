@@ -117,7 +117,7 @@ mlx-cuda-13 = [
 # `mlx-lm` gitlink and the `uv.lock` pin must be the SAME sha. Advancing the
 # submodule WITHOUT `uv lock --upgrade-package mlx-lm` leaves the lock behind
 # and makes CI validate an mlx-lm the cluster does not run.
-mlx-lm = { git = "https://github.com/adurham/mlx-lm.git", rev = "f44a81e9986646cb023a8259cd8f9d91345cc7f7" }
+mlx-lm = { git = "https://github.com/adurham/mlx-lm.git", rev = "9a8f286323eaa8b70792ae614ecde63e3f2dad79" }
 mflux = { git = "https://github.com/evanev7/mflux", branch = "exo2" }
 torch = [
   { index = "pytorch-cpu", marker = "sys_platform == 'linux' and extra == 'mlx-cpu' and extra != 'mlx-cuda13' and extra != 'mlx-cuda12'" },
