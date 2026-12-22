@@ -27,6 +27,14 @@ from exo.api.types import (
     TopLogprobItem,
     Usage,
 )
+from exo.shared.request_priority import (
+    choose_chunk_budget,
+    classify_task,
+    decode_per_prefill,
+    pick_pending_prefill,
+    protect_decode_for,
+    request_class_of,
+)
 from exo.shared.types.memory import Memory
 from exo.shared.types.text_generation import TextGenerationTaskParams
 from exo.shared.types.worker.runner_response import GenerationResponse
@@ -44,6 +52,8 @@ from exo.worker.engines.mlx.constants import (
 )
 from exo.worker.engines.mlx.generator.generate import (
     ChunkedPrefillDrive,
+    LocalChunkedPrefill,
+    _has_pipeline_communication_layer,
     ban_token_ids,
     eos_ids_from_tokenizer,
     extract_top_logprobs,
@@ -688,6 +698,30 @@ class _DeferredPrefill:
 
 
 @dataclass
+class _PendingInterleavedPrefill:
+    """One request whose prefill is being driven chunk-by-chunk alongside
+    decoding streams (``LocalChunkedPrefill``; decode-during-prefill).
+
+    Created by ``ExoBatchGenerator.submit()`` when other rows are active, so
+    ``submit()`` can return a uid right away (the uid was reserved from
+    mlx-lm's counter).  ``ExoBatchGenerator.step()`` advances the chosen
+    driver's next chunk every ``EXO_DECODE_PER_PREFILL`` (or
+    ``EXO_BG_DECODE_PER_PREFILL``) decode steps; on completion it runs
+    ``finalize`` -- the same post-prefill tail (cache save, mlx-lm insert,
+    MTP/DSpark warm-up, ``_active_tasks`` registration) the synchronous path
+    uses -- and the request starts decoding.
+    """
+
+    uid: int
+    driver: LocalChunkedPrefill
+    finalize: Callable[[float, int, list[CacheSnapshot]], None]
+    request_class: str
+    is_short: bool
+    prompt_tokens: int
+    queued_at: float
+
+
+@dataclass
 class _EngineTask:
     uid: int
     task_params: TextGenerationTaskParams
@@ -855,6 +889,16 @@ class ExoBatchGenerator:
     _deferred_prefill_by_uid: dict[int, "_DeferredPrefill"] = field(
         init=False, default_factory=dict
     )
+    # Decode-during-prefill (EXO_DECODE_PER_PREFILL / EXO_PREFILL_CAP_ACTIVE):
+    # requests whose prefill is being advanced chunk-by-chunk in step() while
+    # other rows decode.  Ordered by submission time; the next chunk always
+    # goes to the highest-priority entry (request_priority.pick_pending_prefill).
+    _pending_prefills: list[_PendingInterleavedPrefill] = field(
+        init=False, default_factory=list
+    )
+    # Decode steps since the last prefill chunk was advanced (the
+    # decode_steps_per_chunk budget in request_priority.choose_chunk_budget).
+    _interleave_decode_steps: int = field(init=False, default=0)
 
     def __post_init__(self) -> None:
         use_speculative = os.environ.get("EXO_SPECULATIVE", "0") == "1"
@@ -2259,6 +2303,7 @@ class ExoBatchGenerator:
             or has_unprocessed
             or has_generation
             or bool(self._pp_spec_gen_by_uid)
+            or bool(getattr(self, "_pending_prefills", ()))
         )
 
     def _set_fence_async_engine(self, arm: bool) -> None:
@@ -2281,10 +2326,13 @@ class ExoBatchGenerator:
 
     def _update_fence_arming(self) -> None:
         """Arm the engine key iff the active-request count is within the
-        async-fence limit (1 unless EXO_DSV4_FENCE_ASYNC_C2 raises it)."""
+        async-fence limit (1 unless EXO_DSV4_FENCE_ASYNC_C2 raises it).
+        Pending interleaved prefills count as active: their chunk forwards run
+        between decode steps, so the c=1 async fence must stay disarmed."""
         limit = max(1, int(os.environ.get("EXO_DSV4_FENCE_ASYNC_C2", "0") or "0") or 1)
+        in_flight = len(self._active_tasks) + len(getattr(self, "_pending_prefills", ()))
         self._set_fence_async_engine(
-            1 <= len(self._active_tasks) <= limit and not self._pp_spec_active
+            1 <= in_flight <= limit and not self._pp_spec_active
         )
 
     def set_prefill_cancel_probe(self, probe: "Callable[[], bool] | None") -> None:
@@ -2298,6 +2346,117 @@ class ExoBatchGenerator:
         invoked, here.
         """
         self._prefill_cancel_probe = probe
+
+    # ── decode-during-prefill (EXO_DECODE_PER_PREFILL) ──────────────────
+    def _interleave_prefill_supported(self) -> bool:
+        """Whether this generator can defer a serial prefill into the
+        chunked driver: single rank, no pipeline layers, no vision, no
+        MTP/PP-spec/batched-decode, and EXO_DECODE_PER_PREFILL > 1.
+        Anything else keeps the stock synchronous prefill()."""
+        try:
+            if decode_per_prefill() <= 1:
+                return False
+            if self.group is not None and self.group.size() > 1:
+                return False
+            if self._pp_spec_active or self._batched_decode_active:
+                return False
+            if hasattr(self._mlx_gen, "mtp"):
+                return False
+            if not hasattr(self._mlx_gen, "_uid_count"):
+                return False
+            if _has_pipeline_communication_layer(self.model):
+                return False
+        except Exception:
+            return False
+        return True
+
+    def _interleave_deferral(
+        self,
+        *,
+        task_params: TextGenerationTaskParams,
+        prompt_tokens_len: int,
+        vision: VisionResult | None,
+        use_remote: bool,
+    ) -> tuple[str, bool] | None:
+        """Classify a submit() request for deferred interleaved prefill.
+
+        Returns ``(resolved request class, is_short_job)`` when this request's
+        prefill should be deferred, else None (run it synchronously --
+        unchanged stock path)."""
+        if not self._interleave_prefill_supported():
+            return None
+        if vision is not None or use_remote:
+            return None
+        if not (self._active_tasks or getattr(self, "_pending_prefills", ())):
+            # Nothing is decoding: a synchronous prefill is just as fast and
+            # finishes in one step instead of one chunk per step() call.
+            return None
+        return classify_task(task_params, prompt_tokens_len)
+
+    def _reserve_mlx_uid(self) -> int:
+        """Reserve the uid mlx-lm's BatchGenerator will assign to this
+        sequence.  mlx-lm hands out uids sequentially from ``_uid_count`` at
+        insert(); a deferred prefill must return its uid from submit() long
+        before that insert, so bump the counter now and rewind it around the
+        one insert in submit()'s finish_submit() (single-threaded runner:
+        later reservations take higher uids and keep them)."""
+        uid = int(self._mlx_gen._uid_count)  # pyright: ignore[reportAttributeAccessIssue]
+        self._mlx_gen._uid_count = uid + 1  # pyright: ignore[reportAttributeAccessIssue]
+        return uid
+
+    def _active_decoder_classes(self) -> list[str]:
+        return [
+            request_class_of(state.task_params)
+            for state in self._active_tasks.values()
+        ]
+
+    def _advance_interleaved_prefill(self) -> None:
+        """Advance one chunk of the highest-priority pending prefill when its
+        decode budget is due.  Called once per ExoBatchGenerator.step() after
+        the decode step: every ``EXO_DECODE_PER_PREFILL`` decode steps (or
+        ``EXO_BG_DECODE_PER_PREFILL`` when only background rows decode) the
+        chosen driver consumes up to ``EXO_PREFILL_CAP_ACTIVE`` tokens (full
+        prefill_step_size when no interactive row is decoding)."""
+        if not getattr(self, "_pending_prefills", None):
+            return
+        decoder_classes = self._active_decoder_classes()
+        step_size = (
+            getattr(self._mlx_gen, "prefill_step_size", None)
+            or self.prefill_step_size
+            or 4096
+        )
+        budget, decode_steps = choose_chunk_budget(
+            step_size,
+            active_decoders=len(decoder_classes),
+            protect_decode=protect_decode_for(decoder_classes),
+        )
+        self._interleave_decode_steps += 1
+        if self._interleave_decode_steps < decode_steps:
+            return
+        idx = pick_pending_prefill(self._pending_prefills, time.monotonic())
+        if idx is None:
+            return
+        entry = self._pending_prefills[idx]
+        self._interleave_decode_steps = 0
+        try:
+            done = entry.driver.advance(budget)
+        except BaseException:
+            # Drop the failed/cancelled pending prefill before propagating:
+            # the caller's PrefillCancelled / runner error path reports the
+            # outcome, and a dead driver left here would block every later
+            # prefill behind it.
+            self._pending_prefills = [
+                p for p in self._pending_prefills if p is not entry
+            ]
+            self._update_fence_arming()
+            raise
+        if done:
+            self._pending_prefills = [
+                p for p in self._pending_prefills if p is not entry
+            ]
+            prefill_tps, num_tokens, snapshots = entry.driver.result()
+            entry.finalize(prefill_tps, num_tokens, snapshots)
+            self._update_fence_arming()
 
     def submit(
         self,
@@ -2660,15 +2819,324 @@ class ExoBatchGenerator:
             has_vision=vision is not None,
         )
 
-        _prefill_tps: float = 0.0
-        _prefill_tokens: int = 0
-        cache_snapshots: list[CacheSnapshot] = []
-        remote_prefilled = False
+        # ── decode-during-prefill: maybe defer this request's prefill ────
+        #
+        # The serial path runs prefill() synchronously inside submit(), which
+        # monopolises the GPU: already-decoding streams freeze for the whole
+        # prefill (fair-bench measured 25 s background gaps while an 8k/30k
+        # prompt prefilled).  When other rows are active we instead build a
+        # LocalChunkedPrefill driver, reserve this request's uid and return;
+        # ExoBatchGenerator.step() then advances one chunk every
+        # EXO_DECODE_PER_PREFILL decode steps (or EXO_BG_DECODE_PER_PREFILL
+        # when only background rows decode), so the new prompt still gets
+        # exo's prefill speed while live streams keep generating.  Everything
+        # after the prefill lives in finish_submit() so the synchronous and
+        # deferred paths share it verbatim.
         # Round-11 b6 (prefill_start): delta since b5 kv_restored_lazy_no_eval
         # (or since b3 tokenized on a cold miss where b4/b5 never fired --
         # mark() is a no-op sequence-wise, each mark is simply relative to
         # whichever mark preceded it).
         runner_phase_marks.mark("prefill_start_ms")
+
+        def finish_submit(
+            prefill_tps: float,
+            prefill_tokens_count: int,
+            cache_snapshots: list[CacheSnapshot],
+            *,
+            reserved_uid: int | None = None,
+        ) -> int:
+            del prefill_tokens_count  # kept for parity with prefill()'s return shape
+            # Round-11 b7 (prefill_done): delta since b6 prefill_start. G1: no
+            # mx.eval added here -- prefill()/remote_prefill() already force
+            # whatever evaluation the arm's implementation performs; this mark
+            # observes that Python-level return, it does not force one.
+            runner_phase_marks.mark("prefill_done_ms")
+            # We need to clamp rotating kv caches to max size so that mlx lm's _merge_caches behaves
+            with T("submit.clamp_rotating_caches"):
+                for c in cache:
+                    if (
+                        isinstance(c, RotatingKVCache)
+                        and c.keys is not None
+                        and c.values is not None
+                        and c.keys.shape[2] > c.max_size
+                    ):
+                        trim_size = c.keys.shape[2] - c.max_size
+                        c.keys = c._trim(trim_size, c.keys)
+                        c.values = c._trim(trim_size, c.values)
+                        c._idx = c.max_size
+
+            with T("submit.save_prefix_cache"):
+                if not is_bench:
+                    min_prefix_hit_length = max(
+                        1000, system_prompt_token_count(task_params, self.tokenizer)
+                    )
+                    self._save_prefix_cache(
+                        all_prompt_tokens,
+                        list(cache),
+                        cache_snapshots,
+                        prefix_hit_length,
+                        matched_index,
+                        min_prefix_hit_length,
+                        media_regions,
+                        task_params.low_priority,
+                        task_params.high_priority,
+                    )
+            # Round-11 b8 (cache_commit_pre_first_token_ms): delta since b7
+            # prefill_done. Named to make the ordering explicit -- CODE-READ
+            # established _save_prefix_cache runs INSIDE submit(), i.e. AFTER
+            # prefill but BEFORE decode/first token. This is a pre-first-token
+            # TTFT term, not a tail cost after generation; do not rename this
+            # field to something implying "committed" without preserving that
+            # ordering signal.
+            runner_phase_marks.mark("cache_commit_pre_first_token_ms")
+
+            last_tokens = prompt_tokens[-2:]
+
+            max_tokens = task_params.max_output_tokens or MAX_TOKENS
+
+            with T("submit.make_logits_processors"):
+                # 1.0 is a no-op for repetition_penalty — collapse to None so mlx-lm
+                # skips the processor instead of running per-token mul-by-1 work.
+                # Passing context_size=None to mlx-lm's processor crashes inside it
+                # (`tokens[-None:]`), so always coerce to its default 20.
+                _rp = _resolved["repetition_penalty"]
+                if _rp == 1.0:
+                    _rp = None
+                logits_processors: list[Callable[[mx.array, mx.array], mx.array]] = (
+                    make_logits_processors(
+                        repetition_penalty=_rp,
+                        repetition_context_size=task_params.repetition_context_size or 20,
+                        presence_penalty=_resolved["presence_penalty"],
+                        presence_context_size=task_params.presence_context_size or 20,
+                        frequency_penalty=_resolved["frequency_penalty"],
+                    )
+                )
+                # Bench mode (/bench/chat/completions) deliberately bans EOS to
+                # force exactly max_tokens of output for consistent throughput
+                # timing (see bench/METHODOLOGY.md) and does not grade output
+                # correctness at all -- the reasoning-budget limiter has nothing
+                # to protect there and forcing an early think_end would only
+                # perturb the very decode-length/timing profile bench mode
+                # exists to measure. Skip it for bench requests.
+                if not is_bench:
+                    _reasoning_budget = make_reasoning_budget_limiter(
+                        think_start_id=safe_think_token_id(
+                            self.tokenizer, "think_start_id"
+                        ),
+                        think_end_id=safe_think_token_id(self.tokenizer, "think_end_id"),
+                        budget_tokens=min(
+                            int(max_tokens * _REASONING_BUDGET_FRACTION),
+                            _REASONING_BUDGET_MAX_TOKENS,
+                        ),
+                        max_seconds=_REASONING_BUDGET_MAX_SECONDS,
+                        starts_in_thinking=detect_thinking_prompt_suffix(
+                            prompt, self.tokenizer
+                        ),
+                        prompt_token_count=int(all_prompt_tokens.size),
+                    )
+                    if _reasoning_budget is not None:
+                        logits_processors = logits_processors + [_reasoning_budget]
+                if is_bench:
+                    eos_ids = eos_ids_from_tokenizer(self.tokenizer)
+                    logits_processors = [ban_token_ids(eos_ids)] + logits_processors
+
+            if self._pp_spec_active:
+                with T("submit.pp_spec_setup"):
+                    return self._submit_pp_spec(
+                        task_params,
+                        all_prompt_tokens,
+                        prefix_hit_length,
+                        matched_index,
+                        is_exact_hit,
+                        cache_snapshots,
+                        cache,
+                        last_tokens,
+                        sampler,
+                        logits_processors,
+                        max_tokens,
+                        on_generation_token,
+                        prefill_tps,
+                    )
+
+            # A deferred prefill reserved its uid from mlx-lm's counter
+            # (_reserve_mlx_uid) so submit() could return it before this insert
+            # existed. Rewind the counter to the reserved value for this one
+            # insert (single-threaded runner: later reservations took uids >
+            # reserved_uid; saved_uid_count is the old max+1 -- restore it).
+            saved_uid_count = int(self._mlx_gen._uid_count)  # pyright: ignore[reportAttributeAccessIssue]
+            if reserved_uid is not None:
+                self._mlx_gen._uid_count = reserved_uid  # pyright: ignore[reportAttributeAccessIssue]
+            uids = self._mlx_gen.insert(
+                prompts=[last_tokens.tolist()],
+                max_tokens=[max_tokens],
+                caches=[list(cache)],
+                samplers=[sampler],
+                logits_processors=[logits_processors],
+            )
+
+            assert len(uids) == 1
+
+            uid = uids[0]
+            if reserved_uid is not None:
+                assert uid == reserved_uid, (
+                    f"reserved mlx uid {reserved_uid} but insert() assigned {uid}"
+                )
+                self._mlx_gen._uid_count = max(  # pyright: ignore[reportAttributeAccessIssue]
+                    saved_uid_count, uid + 1
+                )
+
+            # MTP prefill: build MTP cache from prompt hidden states.
+            #
+            # 2026-05-20 c>=2 fix: each new submission gets a FRESH RotatingKVCache
+            # (B=1) via reset_cache(), prefills into it, then snapshots it under
+            # this uid via snapshot_for_uid(uid). The shared `mtp._cache` is now
+            # ONLY ever a single-stream cache between submit() and the next
+            # spec-cycle entry. DSv4MTPBatchGenerator rebuilds the active
+            # multi-stream cache from per-uid snapshots at every BS-transition.
+            # The old code's `mtp.reset_cache()` (no snapshot) clobbered stream
+            # 1's MTP K/V whenever stream 2 arrived → catastrophic c>=2 regression.
+            if hasattr(self._mlx_gen, "mtp"):
+                prompt_pre_norm = self._mlx_gen._captured.get("prompt_pre_norm")
+                if prompt_pre_norm is not None:
+                    mx.eval(prompt_pre_norm)
+                    # submit() handles exactly ONE stream, so the MTP cache it
+                    # prefills + snapshots MUST be batch-1. The shared `_captured`
+                    # dict holds the pre_norm from the most recent prefill forward;
+                    # when two independent requests arrive close enough that their
+                    # prefills batch, that capture is (N>1, S, hidden). Feeding a
+                    # batched pre_norm into predict() builds a batch-N MTP cache,
+                    # whose snapshot later fails BatchRotatingKVCache.merge with
+                    # `Cannot broadcast (N,1,2,512) into (1,1,2,512)` and crashes
+                    # the runner (fatal c>=2 concurrent regression). Take this
+                    # stream's own (last) row. No-op at c=1: a (1,S,H) tensor
+                    # slices to itself, so the champion path stays bit-exact.
+                    if prompt_pre_norm.shape[0] != 1:
+                        prompt_pre_norm = prompt_pre_norm[-1:, :, :]
+                    self._mlx_gen.mtp.reset_cache()
+                    s_pre = prompt_pre_norm.shape[1]
+                    if s_pre > 1:
+                        toks_list = (
+                            all_prompt_tokens.tolist()
+                            if hasattr(all_prompt_tokens, "tolist")
+                            else list(all_prompt_tokens)
+                        )
+                        mtp_tokens = toks_list[1:s_pre]
+                        _ = self._mlx_gen.mtp.predict(
+                            prompt_pre_norm[:, :-1, :], mx.array([mtp_tokens])
+                        )
+                        mx.eval(_)
+                        logger.info(f"MTP cache prefilled ({s_pre} positions)")
+                    # Snapshot for this uid. Safe even when s_pre==1 (empty cache
+                    # is a valid snapshot — subsequent draft will start from
+                    # zero MTP history, same as the pre-fix c=1 short-prompt case).
+                    if hasattr(self._mlx_gen.mtp, "snapshot_for_uid"):
+                        self._mlx_gen.mtp.snapshot_for_uid(uid)
+
+            # DSpark ctx warm-up + per-request reset. The draft module's rotating
+            # ctx-KV window must (a) NOT carry the previous request's context —
+            # stale ctx never breaks correctness (verification rejects bad
+            # drafts) but silently depresses acceptance — and (b) start warm
+            # from this prompt's tail: the capture side channel holds the
+            # hc-means from the most recent prefill forward (the last chunk /
+            # the incremental suffix on a prefix-cache hit). RoPE positions are
+            # window-relative (constant absolute shift cancels in q·k), matching
+            # how the per-cycle appends extend the same cache.
+            _dspark_mod = getattr(getattr(self._mlx_gen, "model", None), "model", None)
+            _dspark_mod = getattr(_dspark_mod, "dspark", None)
+            if _dspark_mod is not None:
+                from mlx_lm.models.deepseek_v4 import get_dspark_ctx
+
+                self._mlx_gen._dspark_caches = _dspark_mod.make_cache()
+                _ds_ctx = get_dspark_ctx(_dspark_mod.target_layer_ids)
+                if _ds_ctx is not None:
+                    if _ds_ctx.shape[0] != 1:
+                        _ds_ctx = _ds_ctx[-1:, :, :]
+                    _dspark_mod.append_ctx(_ds_ctx, self._mlx_gen._dspark_caches)
+                    mx.eval([c.keys for c in self._mlx_gen._dspark_caches])
+                    logger.info(f"DSpark ctx warmed ({_ds_ctx.shape[1]} positions)")
+
+            # Set per-request temperature for speculative. EXO_SPECULATIVE_TEMP
+            # overrides everything; otherwise fall through the same resolution
+            # chain (request → instance → cluster → hardcoded) as the sampler.
+            if hasattr(self._mlx_gen, "_request_temp"):
+                env_temp = os.environ.get("EXO_SPECULATIVE_TEMP")
+                if env_temp is not None:
+                    self._mlx_gen._request_temp[uid] = float(env_temp)
+                else:
+                    self._mlx_gen._request_temp[uid] = resolve_sampling(
+                        request_temperature=task_params.temperature,
+                        instance_temperature=self.default_temperature,
+                    )["temp"]
+
+            self._active_tasks[uid] = _EngineTask(
+                uid=uid,
+                task_params=task_params,
+                all_prompt_tokens=all_prompt_tokens,
+                prefix_hit_length=prefix_hit_length,
+                matched_index=matched_index,
+                is_exact_hit=is_exact_hit,
+                cache_snapshots=cache_snapshots or None,
+                detokenizer=self.tokenizer.detokenizer,
+                on_generation_token=on_generation_token,
+                generation_start_time=time.perf_counter(),
+                prefill_tps=prefill_tps,
+                # New mlx-lm BatchGenerator removed `_stats` cumulative counters
+                # (generation_time lived on a stats context manager instead). Wall
+                # clock is an acceptable proxy for tok/s here since the active task
+                # is almost always generating or waiting on agree_on_tasks.
+                generation_time_at_start=_mlx_gen_elapsed_seconds(self._mlx_gen),
+                media_regions=media_regions,
+            )
+            self._update_fence_arming()
+
+            return uid
+
+        deferral = self._interleave_deferral(
+            task_params=task_params,
+            prompt_tokens_len=len(all_prompt_tokens),
+            vision=vision,
+            use_remote=use_remote,
+        )
+        if deferral is not None:
+            request_class, is_short = deferral
+            driver = LocalChunkedPrefill(
+                self.model,
+                prompt_tokens[:-1],
+                cache,
+                self.group,
+                on_prefill_progress,
+                distributed_prompt_progress_callback,
+                prefill_step_size=self.prefill_step_size,
+                snapshot_offset=prefix_hit_length,
+            )
+            reserved_uid = self._reserve_mlx_uid()
+            self._pending_prefills.append(
+                _PendingInterleavedPrefill(
+                    uid=reserved_uid,
+                    driver=driver,
+                    finalize=lambda tps, n, snaps, _uid=reserved_uid: finish_submit(
+                        tps, n, snaps, reserved_uid=_uid
+                    ),
+                    request_class=request_class,
+                    is_short=is_short,
+                    prompt_tokens=len(all_prompt_tokens),
+                    queued_at=time.monotonic(),
+                )
+            )
+            self._update_fence_arming()
+            logger.info(
+                f"prefill deferred (decode-during-prefill): uid={reserved_uid} "
+                f"class={request_class}{' short' if is_short else ''} "
+                f"prompt_tokens={len(all_prompt_tokens)} "
+                f"active={len(self._active_tasks)} "
+                f"pending={len(self._pending_prefills)}"
+            )
+            return reserved_uid
+
+        _prefill_tps: float = 0.0
+        _prefill_tokens: int = 0
+        cache_snapshots: list[CacheSnapshot] = []
+        remote_prefilled = False
         with vision_ctx, T("submit.prefill"):
             if use_remote and task_params.prefill_endpoint is not None:
                 try:
@@ -2713,236 +3181,8 @@ class ExoBatchGenerator:
                     media_regions=media_regions,
                 )
 
-        # Round-11 b7 (prefill_done): delta since b6 prefill_start. G1: no
-        # mx.eval added here -- prefill()/remote_prefill() already force
-        # whatever evaluation the arm's implementation performs; this mark
-        # observes that Python-level return, it does not force one.
-        runner_phase_marks.mark("prefill_done_ms")
 
-        # We need to clamp rotating kv caches to max size so that mlx lm's _merge_caches behaves
-        with T("submit.clamp_rotating_caches"):
-            for c in cache:
-                if (
-                    isinstance(c, RotatingKVCache)
-                    and c.keys is not None
-                    and c.values is not None
-                    and c.keys.shape[2] > c.max_size
-                ):
-                    trim_size = c.keys.shape[2] - c.max_size
-                    c.keys = c._trim(trim_size, c.keys)
-                    c.values = c._trim(trim_size, c.values)
-                    c._idx = c.max_size
-
-        with T("submit.save_prefix_cache"):
-            if not is_bench:
-                min_prefix_hit_length = max(
-                    1000, system_prompt_token_count(task_params, self.tokenizer)
-                )
-                self._save_prefix_cache(
-                    all_prompt_tokens,
-                    list(cache),
-                    cache_snapshots,
-                    prefix_hit_length,
-                    matched_index,
-                    min_prefix_hit_length,
-                    media_regions,
-                    task_params.low_priority,
-                    task_params.high_priority,
-                )
-        # Round-11 b8 (cache_commit_pre_first_token_ms): delta since b7
-        # prefill_done. Named to make the ordering explicit -- CODE-READ
-        # established _save_prefix_cache runs INSIDE submit(), i.e. AFTER
-        # prefill but BEFORE decode/first token. This is a pre-first-token
-        # TTFT term, not a tail cost after generation; do not rename this
-        # field to something implying "committed" without preserving that
-        # ordering signal.
-        runner_phase_marks.mark("cache_commit_pre_first_token_ms")
-
-        last_tokens = prompt_tokens[-2:]
-
-        max_tokens = task_params.max_output_tokens or MAX_TOKENS
-
-        with T("submit.make_logits_processors"):
-            # 1.0 is a no-op for repetition_penalty — collapse to None so mlx-lm
-            # skips the processor instead of running per-token mul-by-1 work.
-            # Passing context_size=None to mlx-lm's processor crashes inside it
-            # (`tokens[-None:]`), so always coerce to its default 20.
-            _rp = _resolved["repetition_penalty"]
-            if _rp == 1.0:
-                _rp = None
-            logits_processors: list[Callable[[mx.array, mx.array], mx.array]] = (
-                make_logits_processors(
-                    repetition_penalty=_rp,
-                    repetition_context_size=task_params.repetition_context_size or 20,
-                    presence_penalty=_resolved["presence_penalty"],
-                    presence_context_size=task_params.presence_context_size or 20,
-                    frequency_penalty=_resolved["frequency_penalty"],
-                )
-            )
-            # Bench mode (/bench/chat/completions) deliberately bans EOS to
-            # force exactly max_tokens of output for consistent throughput
-            # timing (see bench/METHODOLOGY.md) and does not grade output
-            # correctness at all -- the reasoning-budget limiter has nothing
-            # to protect there and forcing an early think_end would only
-            # perturb the very decode-length/timing profile bench mode
-            # exists to measure. Skip it for bench requests.
-            if not is_bench:
-                _reasoning_budget = make_reasoning_budget_limiter(
-                    think_start_id=safe_think_token_id(
-                        self.tokenizer, "think_start_id"
-                    ),
-                    think_end_id=safe_think_token_id(self.tokenizer, "think_end_id"),
-                    budget_tokens=min(
-                        int(max_tokens * _REASONING_BUDGET_FRACTION),
-                        _REASONING_BUDGET_MAX_TOKENS,
-                    ),
-                    max_seconds=_REASONING_BUDGET_MAX_SECONDS,
-                    starts_in_thinking=detect_thinking_prompt_suffix(
-                        prompt, self.tokenizer
-                    ),
-                    prompt_token_count=int(all_prompt_tokens.size),
-                )
-                if _reasoning_budget is not None:
-                    logits_processors = logits_processors + [_reasoning_budget]
-            if is_bench:
-                eos_ids = eos_ids_from_tokenizer(self.tokenizer)
-                logits_processors = [ban_token_ids(eos_ids)] + logits_processors
-
-        if self._pp_spec_active:
-            with T("submit.pp_spec_setup"):
-                return self._submit_pp_spec(
-                    task_params,
-                    all_prompt_tokens,
-                    prefix_hit_length,
-                    matched_index,
-                    is_exact_hit,
-                    cache_snapshots,
-                    cache,
-                    last_tokens,
-                    sampler,
-                    logits_processors,
-                    max_tokens,
-                    on_generation_token,
-                    _prefill_tps,
-                )
-
-        uids = self._mlx_gen.insert(
-            prompts=[last_tokens.tolist()],
-            max_tokens=[max_tokens],
-            caches=[list(cache)],
-            samplers=[sampler],
-            logits_processors=[logits_processors],
-        )
-
-        assert len(uids) == 1
-
-        uid = uids[0]
-
-        # MTP prefill: build MTP cache from prompt hidden states.
-        #
-        # 2026-05-20 c>=2 fix: each new submission gets a FRESH RotatingKVCache
-        # (B=1) via reset_cache(), prefills into it, then snapshots it under
-        # this uid via snapshot_for_uid(uid). The shared `mtp._cache` is now
-        # ONLY ever a single-stream cache between submit() and the next
-        # spec-cycle entry. DSv4MTPBatchGenerator rebuilds the active
-        # multi-stream cache from per-uid snapshots at every BS-transition.
-        # The old code's `mtp.reset_cache()` (no snapshot) clobbered stream
-        # 1's MTP K/V whenever stream 2 arrived → catastrophic c>=2 regression.
-        if hasattr(self._mlx_gen, "mtp"):
-            prompt_pre_norm = self._mlx_gen._captured.get("prompt_pre_norm")
-            if prompt_pre_norm is not None:
-                mx.eval(prompt_pre_norm)
-                # submit() handles exactly ONE stream, so the MTP cache it
-                # prefills + snapshots MUST be batch-1. The shared `_captured`
-                # dict holds the pre_norm from the most recent prefill forward;
-                # when two independent requests arrive close enough that their
-                # prefills batch, that capture is (N>1, S, hidden). Feeding a
-                # batched pre_norm into predict() builds a batch-N MTP cache,
-                # whose snapshot later fails BatchRotatingKVCache.merge with
-                # `Cannot broadcast (N,1,2,512) into (1,1,2,512)` and crashes
-                # the runner (fatal c>=2 concurrent regression). Take this
-                # stream's own (last) row. No-op at c=1: a (1,S,H) tensor
-                # slices to itself, so the champion path stays bit-exact.
-                if prompt_pre_norm.shape[0] != 1:
-                    prompt_pre_norm = prompt_pre_norm[-1:, :, :]
-                self._mlx_gen.mtp.reset_cache()
-                s_pre = prompt_pre_norm.shape[1]
-                if s_pre > 1:
-                    toks_list = (
-                        all_prompt_tokens.tolist()
-                        if hasattr(all_prompt_tokens, "tolist")
-                        else list(all_prompt_tokens)
-                    )
-                    mtp_tokens = toks_list[1:s_pre]
-                    _ = self._mlx_gen.mtp.predict(
-                        prompt_pre_norm[:, :-1, :], mx.array([mtp_tokens])
-                    )
-                    mx.eval(_)
-                    logger.info(f"MTP cache prefilled ({s_pre} positions)")
-                # Snapshot for this uid. Safe even when s_pre==1 (empty cache
-                # is a valid snapshot — subsequent draft will start from
-                # zero MTP history, same as the pre-fix c=1 short-prompt case).
-                if hasattr(self._mlx_gen.mtp, "snapshot_for_uid"):
-                    self._mlx_gen.mtp.snapshot_for_uid(uid)
-
-        # DSpark ctx warm-up + per-request reset. The draft module's rotating
-        # ctx-KV window must (a) NOT carry the previous request's context —
-        # stale ctx never breaks correctness (verification rejects bad
-        # drafts) but silently depresses acceptance — and (b) start warm
-        # from this prompt's tail: the capture side channel holds the
-        # hc-means from the most recent prefill forward (the last chunk /
-        # the incremental suffix on a prefix-cache hit). RoPE positions are
-        # window-relative (constant absolute shift cancels in q·k), matching
-        # how the per-cycle appends extend the same cache.
-        _dspark_mod = getattr(getattr(self._mlx_gen, "model", None), "model", None)
-        _dspark_mod = getattr(_dspark_mod, "dspark", None)
-        if _dspark_mod is not None:
-            from mlx_lm.models.deepseek_v4 import get_dspark_ctx
-
-            self._mlx_gen._dspark_caches = _dspark_mod.make_cache()
-            _ds_ctx = get_dspark_ctx(_dspark_mod.target_layer_ids)
-            if _ds_ctx is not None:
-                if _ds_ctx.shape[0] != 1:
-                    _ds_ctx = _ds_ctx[-1:, :, :]
-                _dspark_mod.append_ctx(_ds_ctx, self._mlx_gen._dspark_caches)
-                mx.eval([c.keys for c in self._mlx_gen._dspark_caches])
-                logger.info(f"DSpark ctx warmed ({_ds_ctx.shape[1]} positions)")
-
-        # Set per-request temperature for speculative. EXO_SPECULATIVE_TEMP
-        # overrides everything; otherwise fall through the same resolution
-        # chain (request → instance → cluster → hardcoded) as the sampler.
-        if hasattr(self._mlx_gen, "_request_temp"):
-            env_temp = os.environ.get("EXO_SPECULATIVE_TEMP")
-            if env_temp is not None:
-                self._mlx_gen._request_temp[uid] = float(env_temp)
-            else:
-                self._mlx_gen._request_temp[uid] = resolve_sampling(
-                    request_temperature=task_params.temperature,
-                    instance_temperature=self.default_temperature,
-                )["temp"]
-
-        self._active_tasks[uid] = _EngineTask(
-            uid=uid,
-            task_params=task_params,
-            all_prompt_tokens=all_prompt_tokens,
-            prefix_hit_length=prefix_hit_length,
-            matched_index=matched_index,
-            is_exact_hit=is_exact_hit,
-            cache_snapshots=cache_snapshots or None,
-            detokenizer=self.tokenizer.detokenizer,
-            on_generation_token=on_generation_token,
-            generation_start_time=time.perf_counter(),
-            prefill_tps=_prefill_tps,
-            # New mlx-lm BatchGenerator removed `_stats` cumulative counters
-            # (generation_time lived on a stats context manager instead). Wall
-            # clock is an acceptable proxy for tok/s here since the active task
-            # is almost always generating or waiting on agree_on_tasks.
-            generation_time_at_start=_mlx_gen_elapsed_seconds(self._mlx_gen),
-            media_regions=media_regions,
-        )
-        self._update_fence_arming()
-
-        return uid
+        return finish_submit(_prefill_tps, _prefill_tokens, cache_snapshots)
 
     def submit_batched(  # noqa: C901
         self,
@@ -2984,6 +3224,21 @@ class ExoBatchGenerator:
         if len(tasks) <= 1:
             # 2026-05-21 diag: log if we got len 1 despite rendezvous gathering 2.
             logger.info(f"submit_batched fallback gate-1: len(tasks)={len(tasks)}")
+            return [self.submit(*t) for t in tasks]
+
+        # Decode-during-prefill: when another row is active (or already
+        # pending) and this engine is in single-rank interleaved-prefill mode,
+        # per-task submit() defers each prefill into the chunked driver.  A
+        # synchronous prefill_batched pass would block the decoding streams for
+        # the entire batch prefill, defeating that, so fall back to per-task
+        # submit() (priority-ordered by the pending-prefill picker).
+        if self._interleave_prefill_supported() and (
+            self._active_tasks or getattr(self, "_pending_prefills", ())
+        ):
+            logger.info(
+                "submit_batched: decode-during-prefill active -- falling back "
+                "to per-task submit()"
+            )
             return [self.submit(*t) for t in tasks]
 
         # 2026-08-06 bug #7 fix (Attempt 1 root cause, see
@@ -5002,6 +5257,15 @@ class ExoBatchGenerator:
                     f"removed={sorted(_evict_from_generator_uids)}"
                 )
 
+        # Decode-during-prefill: after this step's decode, advance the chosen
+        # pending prefill by one chunk when its decode budget is due.  Done
+        # last so this step's decode tokens are already in `results`; the
+        # chunk's cost is amortised over EXO_DECODE_PER_PREFILL tokens (the
+        # fork's MLX_VLM_DECODE_PER_PREFILL=16 / PREFILL_CAP_ACTIVE=512
+        # pattern), keeping live streams' inter-token gap well under 1 s.
+        if getattr(self, "_pending_prefills", None):
+            self._advance_interleaved_prefill()
+
         return results
 
     def cancel(self, uids: list[int]) -> None:
@@ -5109,7 +5373,19 @@ class ExoBatchGenerator:
         MSG_KIND_EVICT branch the instant it arrives -- identical to
         how a natural EOS eviction already reaches rank 1 today.
         """
+        pending_prefills = getattr(self, "_pending_prefills", None)
         for uid in uids:
+            # Drop a request whose prefill is still pending in the
+            # decode-during-prefill driver (never inserted into mlx-lm; its
+            # reserved uid is simply skipped).  Must happen before the
+            # mlx-lm remove() below, which has nothing to find for this uid.
+            if pending_prefills and any(p.uid == uid for p in pending_prefills):
+                self._pending_prefills = [
+                    p for p in pending_prefills if p.uid != uid
+                ]
+                pending_prefills = self._pending_prefills
+                self._interleave_decode_steps = 0
+                self._update_fence_arming()
             # PP speculative-decode cancellation (2026-08-11, Section 43
             # ROOT-CAUSE FIX, supersedes the 2026-08-09 fix this comment
             # used to describe): a uid can be cancelled while it is
@@ -5327,6 +5603,12 @@ class ExoBatchGenerator:
         silently assumed clean.
         """
         uids = list(self._active_tasks.keys())
+        # Pending decode-during-prefill drivers hold pre-reconnect MLX arrays
+        # too; drop them (their reserved uids are reported as dropped).
+        pending_uids = [p.uid for p in getattr(self, "_pending_prefills", ())]
+        if pending_uids:
+            self._pending_prefills.clear()
+            self._interleave_decode_steps = 0
         if uids:
             try:
                 self._mlx_gen.remove(uids)
@@ -5437,9 +5719,12 @@ class ExoBatchGenerator:
             if uid not in dropped_uids:
                 dropped_uids.append(uid)
 
-        return uids + [u for u in dropped_uids if u not in uids]
+        return uids + [u for u in dropped_uids + pending_uids if u not in uids]
 
     def close(self) -> None:
+        pending = getattr(self, "_pending_prefills", None)
+        if pending is not None:
+            pending.clear()
         self._mlx_gen.close()
         mx.clear_cache()
 

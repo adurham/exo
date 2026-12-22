@@ -1645,7 +1645,17 @@ def _load_qwen4_tokenizer(
         spec.loader.exec_module(module)
     tokenizer_cls = sys.modules[f"{package_name}.tokenization_qwen4"].Qwen4Tokenizer
     hf_tokenizer: Any = tokenizer_cls.from_pretrained(str(model_path))  # type: ignore[attr-defined]
-    return TokenizerWrapper(hf_tokenizer, eos_token_ids=eos_token_ids)
+    # Qwen4 leaves tokenizer_config.chat_template unset (it renders the prompt
+    # in the tokenizer class), so mlx_lm's infer_tool_parser finds nothing and
+    # the builder wires no parser -> tool calls came back as raw <tool_call>
+    # text. Wire the Qwen3-Coder/Qwen4 XML parser explicitly (same parser name
+    # the fork's MLX_VLM_TOOL_PARSER_DEFAULT uses); EXO_QWEN4_TOOL_PARSER=none
+    # restores the old raw-text behaviour.
+    from exo.worker.runner.llm_inference.tool_parsers import qwen4_tool_parser_kwargs
+
+    return TokenizerWrapper(
+        hf_tokenizer, eos_token_ids=eos_token_ids, **qwen4_tool_parser_kwargs()
+    )
 
 
 def load_tokenizer_for_model_id(

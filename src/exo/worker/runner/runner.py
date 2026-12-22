@@ -4,7 +4,6 @@ import queue
 import sys
 import threading
 import time
-from collections import deque
 from dataclasses import dataclass
 from enum import Enum
 from typing import Any, BinaryIO
@@ -16,6 +15,14 @@ from exo.shared.constants import (
     EXO_BATCHED_PREFILL_RENDEZVOUS_MS,
     EXO_DSV4_BATCHED_PREFILL,
     EXO_MAX_CONCURRENT_REQUESTS,
+)
+from exo.shared.request_priority import (
+    PriorityTaskQueue,
+    admission_limits,
+    classify_task,
+    pop_rank_for_limits,
+    resolve_request_class,
+    small_prompt_tokens,
 )
 from exo.shared.types.chunks import Chunk
 from exo.shared.types.common import CommandId
@@ -150,7 +157,15 @@ class Runner:
         # bug in the exact code meant to prevent one. A local deque also
         # avoids a hot pop/requeue spin against _work_queue for however long
         # the gate stays closed (potentially minutes under PP).
-        self._deferred_gen_tasks: deque[GenerationTask] = deque()
+        # Priority-ordered (interactive > short background > long background,
+        # with reserves + background aging; see exo/shared/request_priority.py):
+        # EXO_PRIORITY_QUEUE=0 turns it into the stock FIFO deque.
+        self._deferred_gen_tasks: PriorityTaskQueue[GenerationTask] = (
+            PriorityTaskQueue()
+        )
+        # Cache of (resolved class, is_short_job) per task so an unlabelled
+        # task's prompt-token estimate is computed once, not per admission poll.
+        self._task_class_cache: dict[TaskId, tuple[str, bool]] = {}
 
         self._prefill_server: PrefillServer | None = None
         self._prefill_server_port: int | None = None
@@ -707,6 +722,73 @@ class Runner:
         self.active_tasks[task.task_id] = task
         self.generator.submit(task)
 
+    def _task_class_and_short(self, task: GenerationTask) -> tuple[str, bool]:
+        """Resolved ``(request class, is_short_job)`` for a task.
+
+        Uses the same rules as exo.shared.request_priority.classify_task so
+        the runner's admission queue, the engine's prefill picker and the
+        fork's mlx-vlm lane agree.  An unlabelled non-streaming request's
+        "short job" status needs its prompt token count; that is estimated
+        once via the engine's ``count_prompt_tokens`` hook when it is
+        available (EXO_SMALL_PROMPT_TOKENS, default 1500), otherwise such a
+        request is treated as long.  Labelled requests (Hermes sends
+        X-MLX-Class) never need the estimate: ``normal`` is always short,
+        ``background`` is always long, ``interactive`` is a user turn.
+        """
+        cached = self._task_class_cache.get(task.task_id)
+        if cached is not None:
+            return cached
+        params = getattr(task, "task_params", None)
+        if params is None:
+            result = ("background", False)
+        else:
+            label = getattr(params, "request_class", "") or ""
+            if label not in ("interactive", "normal", "background"):
+                label = ""
+            resolved = resolve_request_class(
+                label, bool(getattr(params, "stream", False))
+            )
+            prompt_tokens: int | None = None
+            if (
+                label == ""
+                and resolved != "interactive"
+                and small_prompt_tokens() > 0
+            ):
+                estimator = getattr(self.generator, "count_prompt_tokens", None)
+                if callable(estimator):
+                    try:
+                        prompt_tokens = estimator(params)
+                    except Exception:
+                        prompt_tokens = None
+            result = classify_task(params, prompt_tokens)
+        self._task_class_cache[task.task_id] = result
+        return result
+
+    def _running_class_pairs(self) -> list[tuple[str, bool]]:
+        return [
+            self._task_class_and_short(task) for task in self.active_tasks.values()
+        ]
+
+    def _queue_deferred_task(self, task: GenerationTask) -> None:
+        resolved, is_short = self._task_class_and_short(task)
+        self._deferred_gen_tasks.put(task, request_class=resolved, is_short=is_short)
+
+    def _take_next_deferred_task(self) -> GenerationTask | None:
+        """Pop the next admissible deferred task under the reserve rules.
+
+        Mirrors the fork's ``_collect_pending_requests._take``: once no
+        background slot is left only interactive work may pass (max_rank 0);
+        once the long-background quota is used up only interactive + short
+        jobs may pass (max_rank 1); otherwise anything (max_rank 2)."""
+        bg_capacity, long_capacity = admission_limits(
+            EXO_MAX_CONCURRENT_REQUESTS, self._running_class_pairs()
+        )
+        rank = pop_rank_for_limits(bg_capacity, long_capacity)
+        try:
+            return self._deferred_gen_tasks.pop(max_rank=rank)
+        except IndexError:
+            return None
+
     def _dispatch_generation_task(self, item: GenerationTask) -> None:
         """Acknowledge + submit a generation task that has cleared the
         concurrency-limit admission gate. Factored out (2026-07-19) so both
@@ -911,7 +993,10 @@ class Runner:
                 self._deferred_gen_tasks
                 and len(self.active_tasks) < EXO_MAX_CONCURRENT_REQUESTS
             ):
-                self._dispatch_generation_task(self._deferred_gen_tasks.popleft())
+                next_deferred = self._take_next_deferred_task()
+                if next_deferred is None:
+                    break
+                self._dispatch_generation_task(next_deferred)
 
             # Liveness heartbeat. Under sustained c>=2, when a request is
             # admitted into a running batch the batched generator can decode
@@ -1001,7 +1086,7 @@ class Runner:
                             f"limit ({len(self.active_tasks)}/"
                             f"{EXO_MAX_CONCURRENT_REQUESTS} active)"
                         )
-                        self._deferred_gen_tasks.append(item)
+                        self._queue_deferred_task(item)
                 case Shutdown():
                     self.shutdown(item)
                     return ExitCode.Shutdown
@@ -1017,6 +1102,7 @@ class Runner:
         # idle transition, never inside the per-token decode loop, so there is
         # no steady-state throughput cost. gc.collect() first breaks the MLX
         # array-graph ref cycles so clear_cache can actually release the buffers.
+        self._task_class_cache.clear()
         if _RECLAIM_ON_IDLE:
             try:
                 import mlx.core as mx

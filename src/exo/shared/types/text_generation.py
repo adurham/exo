@@ -188,6 +188,13 @@ class TextGenerationTaskParams(BaseModel, frozen=True):
     # Keeps a live 100K+ conversation's hot KV resident across turns against any
     # competing leaf and memory pressure, avoiding a multi-minute re-prefill.
     high_priority: bool = False
+    # Explicit request class from the ``X-MLX-Class`` header (or a service_tier
+    # fallback): "interactive" (a human waits), "normal" (a job with a deadline,
+    # e.g. memory extraction), "background" (nobody waits, e.g. a post-turn
+    # review). "" = the client sent none, so the worker's scheduler falls back to
+    # the stream flag rule (stream=True -> interactive, else background). See
+    # exo/shared/request_priority.py for how the lanes, reserves and aging use it.
+    request_class: str = ""
     top_k: int | None = None
     stop: str | list[str] | None = None
     seed: int | None = None

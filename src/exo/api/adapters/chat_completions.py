@@ -27,6 +27,7 @@ from exo.api.types import (
     Usage,
 )
 from exo.download.download_utils import create_http_session
+from exo.shared.request_priority import CLASS_HEADER, VALID_CLASSES, class_from_header
 from exo.shared.types.chunks import (
     ErrorChunk,
     PrefillProgressChunk,
@@ -82,8 +83,49 @@ def normalize_reasoning_pad(reasoning: str | None) -> str | None:
     return reasoning
 
 
+def request_class_from_headers(headers: Any) -> str:
+    """Read the explicit request class from an HTTP header mapping.
+
+    Accepts a Starlette ``Headers`` (case-insensitive ``.get``) or a plain
+    dict; a present-but-unknown value is ignored (treated as unlabelled),
+    matching the mlx-vlm fork's ``X-MLX-Class`` handling.
+    """
+    if headers is None:
+        return ""
+    value = None
+    getter = getattr(headers, "get", None)
+    if callable(getter):
+        value = getter(CLASS_HEADER)
+    if value is None and isinstance(headers, dict):
+        for key, item in headers.items():
+            if str(key).lower() == CLASS_HEADER:
+                value = item
+                break
+    return class_from_header(value)
+
+
+def _resolve_request_class_label(
+    request: ChatCompletionRequest, header_label: str
+) -> str:
+    """Explicit X-MLX-Class label wins; with no header, a non-default
+    OpenAI ``service_tier`` is mapped onto a class (flex/scale/batch ->
+    background, priority -> interactive) and anything else stays unlabelled
+    ("" -> the worker applies the stream rule)."""
+    label = header_label if header_label in VALID_CLASSES else ""
+    if label:
+        return label
+    tier = request.service_tier.lower() if request.service_tier else ""
+    if tier in LOW_PRIORITY_SERVICE_TIERS:
+        return "background"
+    if tier in HIGH_PRIORITY_SERVICE_TIERS:
+        return "interactive"
+    return ""
+
+
 async def chat_request_to_text_generation(
     request: ChatCompletionRequest,
+    *,
+    request_class: str = "",
 ) -> TextGenerationTaskParams:
     instructions: str | None = None
     input_messages: list[InputMessage] = []
@@ -255,6 +297,7 @@ async def chat_request_to_text_generation(
             request.service_tier is not None
             and request.service_tier.lower() in HIGH_PRIORITY_SERVICE_TIERS
         ),
+        request_class=_resolve_request_class_label(request, request_class),
         correlation_id=request.correlation_id,
     )
 

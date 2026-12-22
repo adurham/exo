@@ -28,7 +28,7 @@ from exo.shared.types.worker.runner_response import (
 from exo.utils.channels import MpReceiver, MpSender
 from exo.worker.disaggregated.server import PrefillRequest
 from exo.worker.engines.base import Engine
-from exo.worker.engines.mlx.cache import KVPrefixCache
+from exo.worker.engines.mlx.cache import KVPrefixCache, encode_prompt
 from exo.worker.engines.mlx.disaggregated.adapter import write_cache_to_wire
 from exo.worker.engines.mlx.disaggregated.serve import run_prefill_for_request
 from exo.worker.engines.mlx.generator.batch_generate import ExoBatchGenerator
@@ -493,6 +493,26 @@ class BatchGenerator(Engine):
         # split() runs in lockstep at a known sync point. See
         # `prewarm_coord_group` in utils_mlx.
         prewarm_coord_group(self.group)
+
+    def count_prompt_tokens(
+        self, task_params: TextGenerationTaskParams
+    ) -> int | None:
+        """Prompt token count for admission classification.
+
+        The runner calls this only for an UNLABELLED non-streaming request to
+        decide whether it is a short background job (<= EXO_SMALL_PROMPT_TOKENS
+        goes ahead of long jobs / may use the short lane).  Labelled requests
+        (X-MLX-Class: normal/background/interactive) never pay this.  Returns
+        None if the prompt cannot be rendered/tokenized (caller treats the
+        request as long)."""
+        tokenizer = getattr(self, "tokenizer", None)
+        if tokenizer is None:
+            return None
+        try:
+            prompt = apply_chat_template(tokenizer, task_params)
+            return int(encode_prompt(tokenizer, prompt).size)
+        except Exception:
+            return None
 
     def submit(
         self,
