@@ -541,7 +541,7 @@ requires-dist = [
     { name = "mlx-cuda-12", marker = "platform_machine != 'aarch64' and sys_platform == 'linux' and extra == 'mlx-cuda12'", url = "https://github.com/rltakashige/mlx-jaccl-fix-small-recv/releases/download/mlx_cuda/mlx_cuda_12-0.32.0-py3-none-manylinux_2_35_x86_64.whl" },
     { name = "mlx-cuda-13", marker = "platform_machine == 'aarch64' and sys_platform == 'linux' and extra == 'mlx-cuda13'", url = "https://github.com/rltakashige/mlx-jaccl-fix-small-recv/releases/download/mlx_cuda/mlx_cuda_13-0.32.0-py3-none-manylinux_2_35_aarch64.whl" },
     { name = "mlx-cuda-13", marker = "platform_machine != 'aarch64' and sys_platform == 'linux' and extra == 'mlx-cuda13'", url = "https://github.com/rltakashige/mlx-jaccl-fix-small-recv/releases/download/mlx_cuda/mlx_cuda_13-0.32.0-py3-none-manylinux_2_35_x86_64.whl" },
-    { name = "mlx-lm", marker = "extra == 'mlx'", git = "https://github.com/adurham/mlx-lm.git?rev=ce493bcebb7f48a4af4e2af5a08c9d39f520af35" },
+    { name = "mlx-lm", marker = "extra == 'mlx'", git = "https://github.com/adurham/mlx-lm.git?rev=f44a81e9986646cb023a8259cd8f9d91345cc7f7" },
     { name = "mlx-vlm", marker = "extra == 'mlx'", specifier = ">=0.3.11" },
     { name = "msgspec", specifier = ">=0.19.0" },
     { name = "nanobind", marker = "extra == 'build'" },
@@ -1547,8 +1547,8 @@ requires-dist = [
 
 [[package]]
 name = "mlx-lm"
-version = "20261017.dev111+gce493bceb"
-source = { git = "https://github.com/adurham/mlx-lm.git?rev=ce493bcebb7f48a4af4e2af5a08c9d39f520af35#ce493bcebb7f48a4af4e2af5a08c9d39f520af35" }
+version = "20261017.dev112+gf44a81e99"
+source = { git = "https://github.com/adurham/mlx-lm.git?rev=f44a81e9986646cb023a8259cd8f9d91345cc7f7#f44a81e9986646cb023a8259cd8f9d91345cc7f7" }
 dependencies = [
     { name = "jinja2", marker = "sys_platform == 'darwin' or sys_platform == 'linux' or (extra == 'extra-3-exo-mlx-cpu' and extra == 'extra-3-exo-mlx-cuda12') or (extra == 'extra-3-exo-mlx-cpu' and extra == 'extra-3-exo-mlx-cuda13') or (extra == 'extra-3-exo-mlx-cpu' and extra == 'extra-3-exo-mlx-none') or (extra == 'extra-3-exo-mlx-cuda12' and extra == 'extra-3-exo-mlx-cuda13') or (extra == 'extra-3-exo-mlx-cuda12' and extra == 'extra-3-exo-mlx-none') or (extra == 'extra-3-exo-mlx-cuda13' and extra == 'extra-3-exo-mlx-none')" },
     { name = "mlx", version = "0.32.5.dev20261221+4b4479d3", source = { git = "https://github.com/adurham/mlx.git?branch=main#4b4479d3b973f9f4278e3d55079c3e6c9cd7854b" }, marker = "sys_platform == 'darwin' or (extra == 'extra-3-exo-mlx-cpu' and extra == 'extra-3-exo-mlx-cuda12') or (extra == 'extra-3-exo-mlx-cpu' and extra == 'extra-3-exo-mlx-cuda13') or (extra == 'extra-3-exo-mlx-cpu' and extra == 'extra-3-exo-mlx-none') or (extra == 'extra-3-exo-mlx-cuda12' and extra == 'extra-3-exo-mlx-cuda13') or (extra == 'extra-3-exo-mlx-cuda12' and extra == 'extra-3-exo-mlx-none') or (extra == 'extra-3-exo-mlx-cuda13' and extra == 'extra-3-exo-mlx-none')" },

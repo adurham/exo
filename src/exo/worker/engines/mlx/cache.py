@@ -199,6 +199,52 @@ def copy_rotating_kv_cache(cache: RotatingKVCache) -> RotatingKVCache | None:
     return snap
 
 
+def _preserves_auxiliary_kv_state(c: object) -> bool:
+    """True for cache types whose state is more than position-sliceable K/V.
+
+    Qwen4's ``QSAKVCache`` / ``QSAQuantizedKVCache`` mark themselves with
+    ``preserve_auxiliary_kv_state = True``: besides keys/values they carry the
+    raw indexer keys/positions and block summaries. Exo's trie can only slice
+    plain K/V (``_slice_layer_kv``), so these caches must be treated as whole
+    non-sliceable layer states (leaf copy + snapshot restore) or the indexer
+    state is silently dropped and the next forward crashes in
+    ``update_indexer``. Any future cache type can opt in with the same marker.
+    """
+    return bool(getattr(c, "preserve_auxiliary_kv_state", False))
+
+
+def _copy_state_value(value: Any) -> Any:
+    """Detached copy of an mx.array / tuple / list / dict cache-state tree."""
+    if value is None or isinstance(value, (int, float, bool, str)):
+        return value
+    if isinstance(value, mx.array):
+        return _detached_copy(value)
+    if isinstance(value, tuple):
+        return tuple(_copy_state_value(v) for v in value)
+    if isinstance(value, list):
+        return [_copy_state_value(v) for v in value]
+    if isinstance(value, dict):
+        return {k: _copy_state_value(v) for k, v in value.items()}
+    return deepcopy(value)
+
+
+def _copy_aux_kv_cache(cache: Any) -> Any:
+    """Detached copy of a cache that preserves auxiliary KV state.
+
+    Generic over the ``.state`` property/setter contract that mlx-lm caches
+    implement (QSAKVCache, QSAQuantizedKVCache, BatchQSAKVCache, ...). Built via
+    ``__new__`` + the state setter so no class-specific constructor args are
+    needed; scalar metadata not covered by ``state`` (step, metadata_revision)
+    is copied explicitly.
+    """
+    copy = type(cache).__new__(type(cache))
+    copy.state = _copy_state_value(cache.state)
+    for attr in ("step", "metadata_revision"):
+        if hasattr(cache, attr):
+            setattr(copy, attr, getattr(cache, attr))
+    return copy
+
+
 def _copy_arrays_cache(ac: ArraysCache) -> ArraysCache:
     entries: list[mx.array | None] = []
     for entry in ac.cache:  # type: ignore[reportUnknownMemberType]
@@ -209,7 +255,23 @@ def _copy_arrays_cache(ac: ArraysCache) -> ArraysCache:
         entries.append(_detached_copy(entry))
     copy = ArraysCache(len(entries))
     copy.cache = entries  # type: ignore[reportUnknownMemberType]
+    # Preserve batching/window metadata (Qwen4LinearCache uses lengths and
+    # left_padding for batched causal-window updates; dropping them on copy made
+    # restored snapshots silently use the single-row window path).
+    copy.left_padding = (
+        _detached_copy(ac.left_padding) if ac.left_padding is not None else None
+    )
+    copy.lengths = _detached_copy(ac.lengths) if ac.lengths is not None else None
     return copy
+
+
+def _clone_snapshot_state(state: Any) -> Any:
+    """Copy one non-sliceable layer state chosen from a leaf/snapshot."""
+    if _preserves_auxiliary_kv_state(state):
+        return _copy_aux_kv_cache(state)
+    if isinstance(state, ArraysCache):
+        return _copy_arrays_cache(state)
+    return deepcopy(state)
 
 
 def _copy_pooling_cache(pc: "PoolingCache") -> "PoolingCache":
@@ -276,7 +338,9 @@ def _copy_cache_list(cl: CacheList) -> CacheList:
     inners: list[object] = list(cl)  # type: ignore[reportUnknownArgumentType]
     copied: list[object] = []
     for inner in inners:
-        if isinstance(inner, RotatingKVCache):
+        if _preserves_auxiliary_kv_state(inner):
+            copied.append(_copy_aux_kv_cache(inner))
+        elif isinstance(inner, RotatingKVCache):
             snap = copy_rotating_kv_cache(inner)
             copied.append(snap if snap is not None else deepcopy(inner))
         elif isinstance(inner, ArraysCache):
@@ -297,18 +361,20 @@ def _detached_copy_or_none(a: mx.array | None) -> mx.array | None:
 
 
 def copy_snapshot_entry(
-    entry: ArraysCache | RotatingKVCache | CacheList | None,
-) -> ArraysCache | RotatingKVCache | CacheList | None:
-    match entry:
-        case None:
-            return None
-        case RotatingKVCache():
-            snap = copy_rotating_kv_cache(entry)
-            return snap if snap is not None else deepcopy(entry)
-        case ArraysCache():
-            return _copy_arrays_cache(entry)
-        case CacheList():
-            return _copy_cache_list(entry)
+    entry: Any | None,
+) -> Any | None:
+    if entry is None:
+        return None
+    if _preserves_auxiliary_kv_state(entry):
+        return _copy_aux_kv_cache(entry)
+    if isinstance(entry, RotatingKVCache):
+        snap = copy_rotating_kv_cache(entry)
+        return snap if snap is not None else deepcopy(entry)
+    if isinstance(entry, ArraysCache):
+        return _copy_arrays_cache(entry)
+    if isinstance(entry, CacheList):
+        return _copy_cache_list(entry)
+    return None
 
 
 def snapshot_ssm_states(cache: KVCacheType, token_count: int) -> CacheSnapshot:
@@ -348,9 +414,11 @@ def snapshot_ssm_states(cache: KVCacheType, token_count: int) -> CacheSnapshot:
     See references/cache-list-structural-vs-state-non-trimmable-2026-07-23.md
     (exo-cluster-development skill) for the full investigation.
     """
-    states: list[RotatingKVCache | ArraysCache | CacheList | None] = []
+    states: list[Any | None] = []
     for c in cache:
-        if isinstance(c, ArraysCache):
+        if _preserves_auxiliary_kv_state(c):
+            states.append(_copy_aux_kv_cache(c))
+        elif isinstance(c, ArraysCache):
             states.append(_copy_arrays_cache(c))
         elif isinstance(c, RotatingKVCache):
             states.append(copy_rotating_kv_cache(c))
@@ -446,7 +514,16 @@ def _snapshot_nbytes(snap: CacheSnapshot) -> int:
 
     def _attr_bytes(obj: object) -> int:
         acc = 0
-        for attr in ("keys", "values", "_pool_storage", "buf_kv", "buf_gate"):
+        for attr in (
+            "keys",
+            "values",
+            "_pool_storage",
+            "buf_kv",
+            "buf_gate",
+            "index_keys",
+            "index_position_ids",
+            "index_block_keys",
+        ):
             arr = getattr(obj, attr, None)
             nb = getattr(arr, "nbytes", None)
             if isinstance(nb, int):
@@ -495,7 +572,10 @@ def is_non_trimmable_cache_entry(c: object) -> bool:
     references/cache-list-structural-vs-state-non-trimmable-2026-07-23.md
     (exo-cluster-development skill) for the full investigation.
     """
-    return isinstance(c, (ArraysCache, RotatingKVCache, CacheList))
+    return (
+        isinstance(c, (ArraysCache, RotatingKVCache, CacheList))
+        or _preserves_auxiliary_kv_state(c)
+    )
 
 
 def has_non_kv_caches(cache: KVCacheType) -> bool:
@@ -1885,7 +1965,7 @@ class KVPrefixCache:
                     snapshot.states[layer_idx] if snapshot is not None else None
                 )
                 if snap_state is not None:
-                    new_cache.append(deepcopy(snap_state))  # type: ignore[arg-type]
+                    new_cache.append(_clone_snapshot_state(snap_state))
                     continue
                 if strict_snapshot:
                     # No usable snapshot state for this non-sliceable layer.
@@ -1894,7 +1974,7 @@ class KVPrefixCache:
                     return None
                 # Diagnostics path (_materialize_full_leaf_cache): the leaf's
                 # final cache IS the state at target_depth == leaf depth.
-                new_cache.append(deepcopy(leaf_layer))  # type: ignore[arg-type]
+                new_cache.append(_clone_snapshot_state(leaf_layer))
                 continue
 
             ks = per_layer_keys[layer_idx]
@@ -2168,7 +2248,13 @@ def _sliceable_layer_mask(cache: KVCacheType) -> list[bool]:
     """
     mask: list[bool] = []
     for c in cache:
-        if isinstance(c, (ArraysCache, RotatingKVCache)):
+        if _preserves_auxiliary_kv_state(c):
+            # K/V may be sliceable in principle, but the layer's auxiliary
+            # state (QSA indexer keys/positions/block summaries) is not part of
+            # exo's trie edge format. Keep the whole cache on the leaf +
+            # snapshot instead of rebuilding a plain KVCache that would lose it.
+            mask.append(False)
+        elif isinstance(c, (ArraysCache, RotatingKVCache)):
             mask.append(False)
         elif isinstance(c, KVCache):
             mask.append(True)
@@ -2341,7 +2427,7 @@ def _extract_non_sliceable_layers(
         if sliceable_mask[i]:
             out.append(None)
         else:
-            out.append(deepcopy(c))
+            out.append(_clone_snapshot_state(c))
     return out
 
 
@@ -2383,14 +2469,21 @@ def trim_cache(
     snapshot: CacheSnapshot | None = None,
 ) -> None:
     for i, c in enumerate(cache):
-        non_trimmable = isinstance(c, (ArraysCache, RotatingKVCache)) or (
-            isinstance(c, CacheList) and not bool(c.is_trimmable())  # type: ignore[reportUnknownMemberType]
+        non_trimmable = (
+            isinstance(c, (ArraysCache, RotatingKVCache))
+            or (isinstance(c, CacheList) and not bool(c.is_trimmable()))  # type: ignore[reportUnknownMemberType]
+            or _preserves_auxiliary_kv_state(c)
         )
         if non_trimmable:
             if snapshot is not None and snapshot.states[i] is not None:
                 restored = copy_snapshot_entry(snapshot.states[i])
                 if restored is not None:
                     cache[i] = restored  # type: ignore
+            elif _preserves_auxiliary_kv_state(c):
+                # QSA/custom caches implement trim() over their auxiliary state
+                # (e.g. QSAKVCache.trim truncates index_keys/index_positions and
+                # clears block summaries); use it when no snapshot is available.
+                c.trim(num_tokens)
             elif isinstance(c, ArraysCache):
                 # mlx-lm 2026-09: ArraysCache.state is a 3-tuple; zero the
                 # array list directly.
@@ -2537,6 +2630,10 @@ def make_kv_cache(
         if max_kv_size is not None:
             replaced = 0
             for i, c in enumerate(caches):
+                if _preserves_auxiliary_kv_state(c):
+                    # Replacing QSA/custom caches with a bare RotatingKVCache
+                    # would drop indexer state; leave them whole/unbounded.
+                    continue
                 if isinstance(c, KVCache):
                     caches[i] = RotatingKVCache(max_size=max_kv_size, keep=keep)
                     replaced += 1
@@ -2561,6 +2658,8 @@ def make_kv_cache(
             )
             replaced = 0
             for i, c in enumerate(caches):
+                if _preserves_auxiliary_kv_state(c):
+                    continue
                 if isinstance(c, KVCache):
                     caches[i] = TurboQuantKVCache(tq_config)
                     replaced += 1
@@ -2578,6 +2677,12 @@ def make_kv_cache(
             quantized = 0
             skipped_types: set[str] = set()
             for i, c in enumerate(caches):
+                if _preserves_auxiliary_kv_state(c):
+                    # QSA/indexer caches keep their own aux state and merge
+                    # contract; exo leaves them (unquantized) rather than
+                    # swapping in a plain QuantizedKVCache that loses it.
+                    skipped_types.add(type(c).__name__)
+                    continue
                 if isinstance(c, KVCache):
                     qc = QuantizedKVCache(group_size=CACHE_GROUP_SIZE, bits=bits)
                     qc.step = 16384

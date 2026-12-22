@@ -1822,6 +1822,47 @@ def _needs_v4_encoding(task_params: TextGenerationTaskParams) -> bool:
     return "deepseek-v4" in task_params.model.lower()
 
 
+def _is_qwen4_tokenizer(
+    tokenizer: TokenizerWrapper, task_params: TextGenerationTaskParams
+) -> bool:
+    model_id = task_params.model.lower()
+    if "qwen4" in model_id or "qwen-4" in model_id:
+        return True
+    inner = getattr(tokenizer, "_tokenizer", None)
+    return type(inner).__name__ == "Qwen4Tokenizer"
+
+
+def _qwen4_thinking_kwargs(
+    task_params: TextGenerationTaskParams,
+) -> dict[str, Any]:
+    """Translate exo's reasoning vocabulary to Qwen4 tokenizer controls.
+
+    Exo's wire schema uses ``none/minimal/low/medium/high/xhigh`` while
+    Qwen4's Qwen4ChatEncoder accepts only ``xhigh/high/low/off`` (and raises
+    ValueError on anything else). Mapping:
+      * enable_thinking=False, or effort none/minimal -> enable_thinking=False,
+        reasoning_effort="off" (no thinking; closed  block)
+      * effort low -> low; xhigh -> xhigh
+      * effort medium/high (and default unset) -> high (Qwen4's default)
+    Both conflicting inputs (e.g. enable_thinking=False + effort low) resolve
+    toward no-thinking so ``enable_thinking: false`` always works cleanly.
+    """
+    effort = task_params.reasoning_effort
+    enabled = task_params.enable_thinking
+    if enabled is False or effort in ("none", "minimal"):
+        return {"enable_thinking": False, "reasoning_effort": "off"}
+    if effort == "low":
+        mapped = "low"
+    elif effort == "xhigh":
+        mapped = "xhigh"
+    else:
+        mapped = "high"
+    kwargs: dict[str, Any] = {"reasoning_effort": mapped}
+    if enabled is not None:
+        kwargs["enable_thinking"] = bool(enabled)
+    return kwargs
+
+
 def _v4_reasoning_effort(task_params: TextGenerationTaskParams) -> str | None:
     effort = task_params.reasoning_effort
     if effort == "xhigh":
@@ -1960,13 +2001,16 @@ def render_chat_template(
                     msg["thinking"] = rc
 
     extra_kwargs: dict[str, Any] = {}
-    if task_params.enable_thinking is not None:
-        # Qwen3 and GLM use "enable_thinking"; DeepSeek uses "thinking".
-        # Jinja ignores unknown variables, so passing both is safe.
-        extra_kwargs["enable_thinking"] = task_params.enable_thinking
-        extra_kwargs["thinking"] = task_params.enable_thinking
-    if task_params.reasoning_effort is not None:
-        extra_kwargs["reasoning_effort"] = task_params.reasoning_effort
+    if _is_qwen4_tokenizer(tokenizer, task_params):
+        extra_kwargs.update(_qwen4_thinking_kwargs(task_params))
+    else:
+        if task_params.enable_thinking is not None:
+            # Qwen3 and GLM use "enable_thinking"; DeepSeek uses "thinking".
+            # Jinja ignores unknown variables, so passing both is safe.
+            extra_kwargs["enable_thinking"] = task_params.enable_thinking
+            extra_kwargs["thinking"] = task_params.enable_thinking
+        if task_params.reasoning_effort is not None:
+            extra_kwargs["reasoning_effort"] = task_params.reasoning_effort
 
     patched_template: str | None = None
     if task_params.tools:
