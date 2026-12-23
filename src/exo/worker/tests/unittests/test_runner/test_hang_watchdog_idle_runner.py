@@ -22,15 +22,28 @@ from typing import BinaryIO, cast
 import anyio
 import pytest
 
+from exo.api.main import API
+from exo.api.recent_events import RecentEvents
 from exo.shared.models.model_cards import ModelId
-from exo.shared.types.common import CommandId, NodeId
+from exo.shared.types import commands
+from exo.shared.types.chunks import (
+    ErrorChunk,
+    PrefillProgressChunk,
+    TokenChunk,
+    ToolCallChunk,
+)
+from exo.shared.types.commands import ForwarderCommand
+from exo.shared.types.common import CommandId, NodeId, SystemId
 from exo.shared.types.events import (
     Event,
+    IndexedEvent,
     RunnerStatusUpdated,
+    StateSnapshot,
     TaskAcknowledged,
     TaskStatusUpdated,
     TestEvent,
 )
+from exo.shared.types.state import State
 from exo.shared.types.tasks import (
     GenerationTask,
     LoadModel,
@@ -82,13 +95,14 @@ INSTANCE = InstanceId("instance")
 Ending = tuple[TaskId, CancelledResponse | FinishedResponse]
 
 
-def bound() -> BoundInstance:
+def bound(device_rank: int = 0) -> BoundInstance:
+    shard = get_pipeline_shard_metadata(MODEL, device_rank, world_size=device_rank + 1)
     return BoundInstance(
         instance=get_mlx_ring_instance(
             instance_id=INSTANCE,
             model_id=MODEL,
             node_to_runner={NODE: RUNNER},
-            runner_to_shard={RUNNER: get_pipeline_shard_metadata(MODEL, device_rank=0)},
+            runner_to_shard={RUNNER: shard},
         ),
         bound_runner_id=RUNNER,
         bound_node_id=NODE,
@@ -240,6 +254,20 @@ def without_reporting_the_end_of(
     ]
 
 
+def failing_instead_of_finishing(
+    request: TextGeneration, events: list[Event]
+) -> list[Event]:
+    """What a runner says that had to drop a request, to reconnect a link, and carries on."""
+    return [
+        event.model_copy(update={"task_status": TaskStatus.Failed})
+        if isinstance(event, TaskStatusUpdated)
+        and event.task_id == request.task_id
+        and event.task_status == TaskStatus.Complete
+        else event
+        for event in events
+    ]
+
+
 class _AliveProcess:
     exitcode = None
     pid = 9999999  # not a real process; os.kill is replaced as well
@@ -279,17 +307,21 @@ class Supervised:
                 passed_on.append(event)
         return passed_on
 
+    def passed_on_by_itself(self) -> list[Event]:
+        """What it has sent to the cluster since, without a word from its runner."""
+        return self._to_cluster.collect()
+
 
 @asynccontextmanager
-async def supervised() -> AsyncIterator[Supervised]:
+async def supervised(device_rank: int = 0) -> AsyncIterator[Supervised]:
     event_sender, to_cluster = channel[Event]()
     task_sender, given_to_runner = mp_channel[Task]()
     cancel_sender, cancels = mp_channel[TaskId]()
     from_runner, to_supervisor = mp_channel[Event | RunnerTerminationError]()
     process = cast(AsyncProcess, cast(object, _AliveProcess()))
     supervisor = RunnerSupervisor(
-        shard_metadata=bound().bound_shard,
-        bound_instance=bound(),
+        shard_metadata=bound(device_rank).bound_shard,
+        bound_instance=bound(device_rank),
         runner_process=process,
         _runner_stdio_handler=await RunnerStdioHandler.create(
             stdout_rx=process.stdout, stderr_rx=process.stderr
@@ -395,22 +427,12 @@ async def test_idle_runner_survives_after_a_request_failed_in_place(
 ) -> None:
     """A jaccl reconnect fails the running requests and keeps the runner: same leak."""
     tasks, events = what_a_real_runner_says([NEXT], [[finished(NEXT)]])
-    events = [
-        event.model_copy(update={"task_status": TaskStatus.Failed})
-        if isinstance(event, TaskStatusUpdated)
-        and event.task_id == NEXT.task_id
-        and event.task_status == TaskStatus.Complete
-        else event
-        for event in events
-    ]
     async with supervised() as sup:
         sup.give(tasks)
-        passed_on = await sup.runner_says(events)
+        await sup.runner_says(failing_instead_of_finishing(NEXT, events))
         assert not sup.supervisor.in_progress
         when = await killed_at(sup.supervisor, monkeypatch)
         assert when is None, f"idle runner killed as hung after {when} s of silence"
-    # The API ends the client's stream on this one
-    assert TaskStatus.Failed in statuses_of(NEXT, passed_on)
 
 
 async def test_idle_runner_survives_a_request_whose_end_it_never_reported(
@@ -426,6 +448,125 @@ async def test_idle_runner_survives_a_request_whose_end_it_never_reported(
         assert when is None, f"idle runner killed as hung after {when} s of silence"
         assert not sup.supervisor.in_progress
         assert planned(sup.supervisor, DROPPED, TaskStatus.Running) is None
+
+
+# --- a client that still waits is told
+
+
+async def what_its_client_sees(
+    request: TextGeneration, events: Iterable[Event]
+) -> list[TokenChunk | ErrorChunk | ToolCallChunk | PrefillProgressChunk]:
+    """What a client waiting for this request gets from the real API, which hears these events
+    from the cluster. Fails if the client is left waiting."""
+    api = object.__new__(API)
+    api.node_id = api._master_node_id = NODE  # pyright: ignore[reportPrivateUsage]
+    api._system_id = SystemId()  # pyright: ignore[reportPrivateUsage]
+    api.state = State(
+        tasks={
+            request.task_id: request.model_copy(
+                update={"task_status": TaskStatus.Running}
+            )
+        }
+    )
+    api._text_generation_queues = {}  # pyright: ignore[reportPrivateUsage]
+    api._image_generation_queues = {}  # pyright: ignore[reportPrivateUsage]
+    api._cancelled_command_ids = set()  # pyright: ignore[reportPrivateUsage]
+    api._awaiting_acceptance = {}  # pyright: ignore[reportPrivateUsage]
+    api._finished_at = {}  # pyright: ignore[reportPrivateUsage]
+    api._recent_events = RecentEvents()  # pyright: ignore[reportPrivateUsage]
+    api.command_sender, _commands = channel[ForwarderCommand]()
+    from_cluster, api.event_receiver = channel[IndexedEvent | StateSnapshot]()
+    for idx, event in enumerate(events):
+        from_cluster.send_nowait(IndexedEvent(idx=idx, event=event))
+
+    seen: list[TokenChunk | ErrorChunk | ToolCallChunk | PrefillProgressChunk] = []
+
+    async def client() -> None:
+        async for chunk in api._token_chunk_stream(  # pyright: ignore[reportPrivateUsage]
+            commands.TextGeneration(
+                command_id=request.command_id, task_params=request.task_params
+            )
+        ):
+            seen.append(chunk)
+
+    waiting = asyncio.create_task(client())
+    while request.command_id not in api._text_generation_queues:  # pyright: ignore[reportPrivateUsage]
+        await anyio.sleep(0)
+    hearing = asyncio.create_task(api._apply_state())  # pyright: ignore[reportPrivateUsage]
+    try:
+        done, _ = await asyncio.wait([waiting], timeout=2)
+        assert done, "the client is left waiting: nobody told it that its request ended"
+        return seen
+    finally:
+        for task in (waiting, hearing):
+            task.cancel()
+            with contextlib.suppress(asyncio.CancelledError):
+                await task
+
+
+async def test_every_client_still_waiting_for_a_forgotten_request_is_told(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """The kill used to end their streams. Without one, nothing else would."""
+    tasks, events = what_a_real_runner_says(
+        [DROPPED, NEXT], [[cancelled(DROPPED)], [cancelled(NEXT)]]
+    )
+    for request in (DROPPED, NEXT):
+        events = without_reporting_the_end_of(request, events)
+    async with supervised() as sup:
+        sup.give(tasks)
+        await sup.runner_says(events)
+        assert await killed_at(sup.supervisor, monkeypatch) is None
+        assert not sup.supervisor.in_progress
+        told = sup.passed_on_by_itself()
+    for request in (DROPPED, NEXT):
+        seen = await what_its_client_sees(request, told)
+        assert [type(chunk) for chunk in seen] == [ErrorChunk]
+
+
+async def test_a_client_waiting_for_a_request_that_failed_in_place_is_told() -> None:
+    """The supervisor forgets that one too, so the API has to hear of the failure."""
+    tasks, events = what_a_real_runner_says([NEXT], [[finished(NEXT)]])
+    async with supervised() as sup:
+        sup.give(tasks)
+        passed_on = await sup.runner_says(failing_instead_of_finishing(NEXT, events))
+    assert [type(chunk) for chunk in await what_its_client_sees(NEXT, passed_on)] == [
+        ErrorChunk
+    ]
+
+
+async def test_only_the_rank_that_streams_a_request_tells_its_client(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Rank 0 may still be answering it: an error from another rank would cut that short."""
+    tasks, events = what_a_real_runner_says([DROPPED], [[cancelled(DROPPED)]])
+    async with supervised(device_rank=1) as sup:
+        sup.give(tasks)
+        await sup.runner_says(without_reporting_the_end_of(DROPPED, events))
+        assert await killed_at(sup.supervisor, monkeypatch) is None
+        assert not sup.supervisor.in_progress
+        assert sup.passed_on_by_itself() == []
+
+
+async def test_a_request_that_arrives_while_a_client_is_told_is_not_forgotten(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Telling a client yields to the event loop, where the worker may start the next request."""
+    tasks, events = what_a_real_runner_says([DROPPED], [[cancelled(DROPPED)]])
+    async with supervised() as sup:
+        sup.give(tasks)
+        await sup.runner_says(without_reporting_the_end_of(DROPPED, events))
+
+        class SenderDuringWhichARequestArrives:
+            async def send(self, _event: Event) -> None:
+                sup.give([NEXT])
+
+        monkeypatch.setattr(
+            sup.supervisor, "_event_sender", SenderDuringWhichARequestArrives()
+        )
+        assert await killed_at(sup.supervisor, monkeypatch, until=50) is None
+        assert list(sup.supervisor.in_progress) == [NEXT.task_id]
+        assert NEXT.task_id not in sup.supervisor.completed
 
 
 # --- a runner that hangs is still killed

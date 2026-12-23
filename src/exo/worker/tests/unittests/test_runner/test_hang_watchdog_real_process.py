@@ -10,20 +10,26 @@ import time
 from collections.abc import AsyncIterator, Callable, Generator, Iterable, Iterator
 from contextlib import asynccontextmanager
 from dataclasses import dataclass
-from typing import BinaryIO
+from typing import BinaryIO, cast
 
 import anyio
 import pytest
 
 from exo.shared.models.model_cards import ModelId
 from exo.shared.types.common import CommandId, NodeId
-from exo.shared.types.events import ChunkGenerated, Event, RunnerStatusUpdated
+from exo.shared.types.events import (
+    ChunkGenerated,
+    Event,
+    RunnerStatusUpdated,
+    TaskStatusUpdated,
+)
 from exo.shared.types.tasks import (
     GenerationTask,
     LoadModel,
     StartWarmup,
     Task,
     TaskId,
+    TaskStatus,
     TextGeneration,
 )
 from exo.shared.types.text_generation import (
@@ -137,6 +143,34 @@ def obedient_runner(
     task_receiver: MpReceiver[Task],
 ) -> None:
     Runner(bound_instance, ObedientBuilder(), event_sender, task_receiver).main()
+    event_sender.close()
+    event_sender.join()
+
+
+class SaysNothingOfAnEnd:
+    """In the place of the runner's event sender: whatever ends a request is not sent on."""
+
+    def __init__(self, event_sender: MpSender[Event]) -> None:
+        self._event_sender = event_sender
+
+    def send(self, event: Event) -> None:
+        if (
+            not isinstance(event, TaskStatusUpdated)
+            or event.task_status != TaskStatus.Cancelled
+        ):
+            self._event_sender.send(event)
+
+
+def forgetful_runner(
+    bound_instance: BoundInstance,
+    event_sender: MpSender[Event],
+    task_receiver: MpReceiver[Task],
+) -> None:
+    """Goes idle after a cancelled request without saying that it ended."""
+    says_too_little = cast(
+        MpSender[Event], cast(object, SaysNothingOfAnEnd(event_sender))
+    )
+    Runner(bound_instance, ObedientBuilder(), says_too_little, task_receiver).main()
     event_sender.close()
     event_sender.join()
 
@@ -268,6 +302,22 @@ async def test_an_idle_runner_outlives_the_watchdog_after_a_dropped_request(
         await running.serve("finish")
         assert process.is_alive()
         assert process.pid == pid
+
+
+async def test_a_client_still_waiting_for_a_forgotten_request_is_told(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """The runner lives on, so it is not the kill any more that ends the client's stream."""
+    async with a_running(forgetful_runner, monkeypatch) as running:
+        await brought_up(running)
+        process = running.supervisor.runner_process
+        forgotten = await running.serve("be cancelled")
+        assert forgotten.task_id in running.supervisor.in_progress
+        await anyio.sleep(QUIET_TIME)
+        assert process.is_alive(), f"killed: exit code {process.exitcode}"
+        assert not running.supervisor.in_progress
+        running.supervisor.shutdown()
+        assert await running.reported_lost() == [forgotten.command_id]
 
 
 async def test_a_generation_that_goes_silent_is_killed_after_a_dropped_request(

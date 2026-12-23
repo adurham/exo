@@ -56,6 +56,7 @@ from exo.utils.log_format import truncate_for_log
 from exo.utils.task_group import TaskGroup
 from exo.worker.runner.bootstrap import RunnerTerminationError, entrypoint
 from exo.worker.runner.diagnostics import (
+    KnownRunnerDiagnostic,
     RunnerDiagnosticCollector,
     RunnerRingTransportError,
     RunnerUnknown,
@@ -1083,12 +1084,22 @@ class RunnerSupervisor:
             # a request up still has it in `pending`, and one that hangs while generating
             # is Running, so both are still caught below.
             logger.warning(
-                f"Runner {self.bound_instance.bound_runner_id} is idle but "
-                f"{len(self.in_progress)} finished task(s) were still tracked as in "
-                "progress; forgetting them."
+                f"Runner {self.bound_instance.bound_runner_id} is idle but never said "
+                f"how {len(self.in_progress)} request(s) ended; forgetting them."
             )
+            # Forgotten first: each send yields to the event loop, where the next request
+            # may start, and that one has to stay
+            forgotten = list(self.in_progress.values())
             self.completed.update(self.in_progress)
             self.in_progress.clear()
+            if self.shard_metadata.device_rank != 0:
+                # Only rank 0 streams a request, and it may still be answering this one
+                return
+            for task in forgotten:
+                # Its client may still be waiting, and nothing else would tell it
+                await self._fail_request(
+                    task, "The model stopped unexpectedly before the reply finished."
+                )
             return
         if self.sibling_loading is not None and self.sibling_loading():
             # A sibling runner is mid-model-load on this node: silence here is
@@ -1399,6 +1410,28 @@ class RunnerSupervisor:
             for diagnostic in self._runner_stdio_handler.diagnostics.diagnostics()
         )
 
+    async def _fail_request(
+        self,
+        task: Task,
+        error_message: str,
+        diagnostics: list[KnownRunnerDiagnostic] | None = None,
+    ) -> None:
+        """End the stream of a request that this runner won't finish with an error, for the
+        client that may still be waiting for it. Does nothing for other tasks."""
+        if not isinstance(task, (TextGeneration, ImageGeneration, ImageEdits)):
+            return
+        with anyio.CancelScope(shield=True):
+            await self._event_sender.send(
+                ChunkGenerated(
+                    command_id=task.command_id,
+                    chunk=ErrorChunk(
+                        model=self.shard_metadata.model_card.model_id,
+                        diagnostics=diagnostics or [],
+                        error_message=error_message,
+                    ),
+                )
+            )
+
     async def _check_runner(
         self, e: RunnerTerminationError | Exception | None = None
     ) -> None:
@@ -1488,21 +1521,11 @@ class RunnerSupervisor:
         for task in list(self.in_progress.values()):
             if task.task_id not in self.in_progress:
                 continue
-            if isinstance(task, (TextGeneration, ImageGeneration, ImageEdits)):
-                with anyio.CancelScope(shield=True):
-                    await self._event_sender.send(
-                        ChunkGenerated(
-                            command_id=task.command_id,
-                            chunk=ErrorChunk(
-                                model=self.shard_metadata.model_card.model_id,
-                                diagnostics=diagnostics,
-                                error_message=(
-                                    "Runner shutdown before completing command "
-                                    f"({cause})"
-                                ),
-                            ),
-                        )
-                    )
+            await self._fail_request(
+                task,
+                f"Runner shutdown before completing command ({cause})",
+                diagnostics,
+            )
 
         try:
             self.status = RunnerFailed(
