@@ -12,6 +12,7 @@ from dataclasses import dataclass
 from typing import Any, Callable, Generator, Iterator, Literal, cast, get_args
 
 import mlx.core as mx
+import numpy as np
 from mlx_lm.generate import generation_stream as _mlx_lm_generation_stream
 from mlx_lm.generate import (
     maybe_quantize_kv_cache,
@@ -2416,19 +2417,32 @@ def make_reasoning_budget_limiter(
         return None
 
     _start_wall: list[float] = []  # single-element mutable cell (closure)
+    seen = 0  # history tokens that are already scanned
+    last_start = last_end = -1  # where the last delimiters are
 
     def proc(history: mx.array, logits: mx.array) -> mx.array:
-        # history is the full token sequence generated so far for this
-        # stream (prompt + completion). Find the most recent think_start;
-        # if a think_end occurs AFTER it, thinking has already closed and
-        # this is a no-op (covers the normal single-block case AND the
-        # legitimate re-entry case where the model reopens <think> itself).
-        ids: list[int] = [int(t) for t in history.reshape(-1).tolist()]  # type: ignore
-        start_idx = -1
-        for i in range(len(ids) - 1, -1, -1):
-            if ids[i] == think_start_id:
-                start_idx = i
-                break
+        # history is the token sequence of this stream so far (the end of the
+        # prompt + completion). Find the most recent think_start; if a think_end
+        # occurs AFTER it, thinking has already closed and this is a no-op
+        # (covers the normal single-block case AND the legitimate re-entry case
+        # where the model reopens <think> itself).
+        #
+        # This runs for every token, so it scans only the new ones. And it reads
+        # the array directly: it is on the host already, while any MLX op on it,
+        # even a reshape, waits for all the work that the GPU has queued.
+        nonlocal seen, last_start, last_end
+        ids = np.asarray(history).reshape(-1)
+        if len(ids) < seen:
+            seen, last_start, last_end = 0, -1, -1
+        new = ids[seen:]
+        starts = np.flatnonzero(new == think_start_id)
+        ends = np.flatnonzero(new == think_end_id)
+        if starts.size:
+            last_start = seen + int(starts[-1])
+        if ends.size:
+            last_end = seen + int(ends[-1])
+        seen = len(ids)
+        start_idx = last_start
         if start_idx < 0:
             if not starts_in_thinking:
                 return logits  # never entered thinking, and the prompt
@@ -2438,7 +2452,7 @@ def make_reasoning_budget_limiter(
             # GENERATED token, not token 0 of the whole prompt+completion
             # sequence, so a long prompt doesn't eat into the budget.
             start_idx = max(prompt_token_count - 1, -1)
-        if think_end_id in ids[start_idx + 1 :]:
+        if last_end > start_idx:
             _start_wall.clear()  # closed -- reset clock for any re-entry
             return logits  # already closed after that open -- no-op
         elapsed = (len(ids) - 1) - start_idx

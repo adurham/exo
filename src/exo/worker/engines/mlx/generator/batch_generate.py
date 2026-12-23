@@ -2966,7 +2966,11 @@ class ExoBatchGenerator:
                         starts_in_thinking=detect_thinking_prompt_suffix(
                             prompt, self.tokenizer
                         ),
-                        prompt_token_count=int(all_prompt_tokens.size),
+                        # mlx-lm gives the processor only these tokens of the
+                        # prompt. With the length of the full one, it never saw
+                        # that thinking had ended, and the time limit then banned
+                        # all tokens but think_end in the middle of the answer.
+                        prompt_token_count=int(last_tokens.size),
                     )
                     if _reasoning_budget is not None:
                         logits_processors = logits_processors + [_reasoning_budget]

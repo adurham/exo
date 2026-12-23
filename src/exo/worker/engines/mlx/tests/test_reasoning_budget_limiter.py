@@ -247,6 +247,55 @@ class TestReasoningBudgetLimiterPromptBakedInThinking:
         assert _is_forced_to_think_end(out)
 
 
+class TestReasoningBudgetLimiterStepByStep:
+    """The generator calls the processor for each token, with one more token each time."""
+
+    @staticmethod
+    def _forced_at(tokens: list[int], prompt: int, **kwargs: float) -> list[int]:
+        proc = make_reasoning_budget_limiter(
+            THINK_START, THINK_END, prompt_token_count=prompt, **kwargs
+        )
+        assert proc is not None
+        logits = _logits()
+        return [
+            n
+            for n in range(prompt, len(tokens) + 1)
+            if proc(mx.array(tokens[:n]), logits) is not logits
+        ]
+
+    def test_same_as_from_the_full_history(self):
+        text = [9, THINK_START] + [5] * 8 + [THINK_END] + [6] * 20
+        text += [THINK_START] + [5] * 14 + [THINK_END] + [6] * 5
+        # 10 tokens after the second block opens at 31, until it closes at 46
+        assert self._forced_at(text, 2, budget_tokens=10) == list(range(42, 47))
+
+    def test_a_shorter_history_starts_again(self):
+        proc = make_reasoning_budget_limiter(THINK_START, THINK_END, 10)
+        assert proc is not None
+        logits = _logits()
+        long = [THINK_START] + [5] * 5 + [THINK_END] + [6] * 9
+        assert proc(mx.array(long), logits) is logits
+        assert proc(mx.array([THINK_START, 5, 5]), logits) is logits
+        assert proc(mx.array([THINK_START] + [5] * 11), logits) is not logits
+
+    def test_a_long_answer_is_not_cut_by_the_time_limit(self, monkeypatch):
+        """submit() gives the last 2 prompt tokens. When it named the length of the
+        full prompt, the end of the thinking was not seen, and after 360 s all tokens
+        but think_end were banned in the middle of the answer."""
+        from exo.worker.engines.mlx.generator import generate
+
+        now = [0.0]
+
+        def clock() -> float:
+            now[0] += 1.0
+            return now[0]
+
+        monkeypatch.setattr(generate.time, "monotonic", clock)
+        answer = [7, 9] + [5] * 20 + [THINK_END] + [6] * 1000
+        kwargs = {"budget_tokens": 500, "max_seconds": 60, "starts_in_thinking": True}
+        assert self._forced_at(answer, 2, **kwargs) == []
+
+
 class TestReasoningBudgetLimiterMaxSeconds:
     """Regression coverage for the 2026-07-31 fix: budget_tokens alone could
     not bound wall-clock time when max_output_tokens resolved to a large
