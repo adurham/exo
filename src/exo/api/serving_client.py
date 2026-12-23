@@ -28,6 +28,7 @@ from anyio import BrokenResourceError, ClosedResourceError
 from loguru import logger
 from pydantic import BaseModel
 
+from exo.api.chat_places import ChatPlaces
 from exo.api.cluster_routes import SERVING_PATH
 from exo.routing.membership import STALL_THRESHOLD, Reachability
 from exo.shared import serving
@@ -51,6 +52,7 @@ from exo.shared.types.serving import (
 )
 from exo.shared.types.state import State
 from exo.shared.types.tasks import GenerationTask, TextGeneration
+from exo.shared.types.text_generation import TextGenerationTaskParams
 from exo.shared.types.worker.instances import Instance, InstanceId
 from exo.utils.channels import Receiver, Sender, channel
 from exo.utils.task_group import TaskGroup
@@ -152,6 +154,7 @@ class ServingClient:
         self._tg = TaskGroup()
         self._client: httpx.AsyncClient | None = None
         self._streams: dict[CommandId, ServeStream] = {}
+        self._chats = ChatPlaces()
 
     async def run(self) -> None:
         # A stream has no timeout of its own (see _end_silent_streams); connecting,
@@ -189,6 +192,13 @@ class ServingClient:
         for stream in self._streams.values():
             counts[stream.task.instance_id] = counts.get(stream.task.instance_id, 0) + 1
         return counts
+
+    def in_flight_for(self, task_params: object) -> Mapping[InstanceId, int]:
+        """The same, for the choice of an instance for this request: the one that has the
+        prompt of its chat comes first (exo.api.chat_places)."""
+        if not isinstance(task_params, TextGenerationTaskParams):
+            return self.in_flight()
+        return self._chats.as_seen_by(task_params, self.in_flight())
 
     async def runners_on(self, node_id: NodeId) -> set[str] | None:
         """The runners whose process exists on a node now (one being stopped stays until it
@@ -255,6 +265,8 @@ class ServingClient:
         if outcome and outcome[0] is not None:
             self._streams.pop(task.command_id, None)
             raise outcome[0]
+        if isinstance(task, TextGeneration):
+            self._chats.served(task.task_params, task.instance_id)
         return stream
 
     async def _pump(

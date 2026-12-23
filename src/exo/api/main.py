@@ -1270,7 +1270,7 @@ class API:
             candidates = candidate_instances(
                 self.state,
                 ModelId(task_params.model),
-                self._serving.in_flight(),
+                self._serving.in_flight_for(task_params),
                 lambda instance: self._can_serve(instance, images=images),
             )
         except NoInstanceForModelError as error:
