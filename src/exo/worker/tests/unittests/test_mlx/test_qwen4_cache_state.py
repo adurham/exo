@@ -33,6 +33,7 @@ from exo.worker.engines.mlx.cache import (
     _copy_arrays_cache,
     _copy_aux_kv_cache,
     _sliceable_layer_mask,
+    _snapshot_nbytes,
     is_non_trimmable_cache_entry,
     make_kv_cache,
     snapshot_ssm_states,
@@ -46,14 +47,19 @@ QWEN4_MODEL = ModelId("mlx-community/Qwen4-35B-A3B-oQ8e-mtp.REAL")
 def _qsa_cache(offset: int, head_dim: int = 8, kv_dim: int = 4) -> QSAKVCache:
     cache = QSAKVCache()
     if offset:
-        cache.keys = mx.zeros((1, 2, offset, kv_dim), dtype=mx.float32)
-        cache.values = mx.zeros((1, 2, offset, kv_dim), dtype=mx.float32)
-        cache.offset = offset
-        cache.update_indexer(
-            mx.zeros((1, offset, head_dim), dtype=mx.float32),
-            mx.arange(offset, dtype=mx.int32)[None],
-        )
+        _add_rows(cache, offset, head_dim, kv_dim)
     return cache
+
+
+def _add_rows(cache: QSAKVCache, rows: int, head_dim: int = 8, kv_dim: int = 4) -> None:
+    """What the attention layer does with ``rows`` new tokens."""
+    start = cache.offset
+    cache.update_indexer(
+        mx.zeros((1, rows, head_dim), dtype=mx.float32),
+        mx.arange(start, start + rows, dtype=mx.int32)[None],
+    )
+    new = mx.full((1, 2, rows, kv_dim), start + 1, dtype=mx.float32)
+    cache.update_and_fetch(new, new)
 
 
 def _linear_cache(offset: int) -> Qwen4LinearCache:
@@ -189,26 +195,95 @@ class TestQwen4AuxCacheSurvival:
         assert copied.group_size == 32 and copied.bits == 8
 
         # BatchQSAKVCache (mlx-lm BatchGenerator merged form).
-        batch = BatchQSAKVCache([0, 0])
-        batch.state = (
-            (
-                mx.zeros((2, 1, 4, 32), dtype=mx.float32),
-                mx.zeros((2, 1, 4, 32), dtype=mx.float32),
-                mx.array([4, 4], dtype=mx.int32),
-                mx.array([0, 0], dtype=mx.int32),
-                4,
-            ),
-            mx.zeros((2, 4, 8), dtype=mx.float32),
-            mx.zeros((2, 4), dtype=mx.int32),
-            None,
-            None,
-        )
+        batch = QSAKVCache.merge([_qsa_cache(4), _qsa_cache(6)])
         copied_batch = _copy_aux_kv_cache(batch)
         assert isinstance(copied_batch, BatchQSAKVCache)
-        assert int(copied_batch.index_offset) == 4
-        assert copied_batch.index_keys is not None
-        assert copied_batch.index_keys.shape == (2, 4, 8)
-        assert copied_batch.kv_cache.offset.tolist() == [4, 4]
+        assert copied_batch.offset.tolist() == [4, 6]
+        for row, source in zip(copied_batch.rows, batch.rows, strict=True):
+            assert row is not source
+            assert row.index_keys.shape == (1, row.offset, 8)
+
+
+class TestQwen4SnapshotsShareMemory:
+    """Before, every stored snapshot of a conversation held its own full copy of the K/V
+    buffers (13.6 GB for one 269K-token chat), and each turn made a new one."""
+
+    def _turn(self, prefix_cache: KVPrefixCache, tokens: list[int]):
+        """One request as submit() runs it: restore, prefill in chunks with a snapshot at
+        each boundary, store, then decode. Returns the restored length and its cache."""
+        prompt = mx.array(tokens, dtype=mx.int32)
+        model = SimpleNamespace(
+            layers=[None, None], make_cache=lambda: [_qsa_cache(0), _linear_cache(0)]
+        )
+        cache, remaining, leaf_id, _ = prefix_cache.get_kv_cache(model, prompt)
+        restored = len(tokens) - int(remaining.shape[0])
+        assert int(cache[0].offset) == restored
+        snapshots = []
+        while cache[0].offset < len(tokens):
+            _add_rows(cache[0], min(40, len(tokens) - cache[0].offset))
+            cache[1].cache = [mx.zeros((1, 3, 3)), mx.zeros((1, 4, 3))]
+            snapshots.append(snapshot_ssm_states(cache, cache[0].offset))
+        if leaf_id is None:
+            prefix_cache.add_kv_cache(prompt, cache, snapshots)
+        else:
+            prefix_cache.update_kv_cache(leaf_id, prompt, cache, snapshots, restored)
+        for _ in range(5):
+            _add_rows(cache[0], 1)
+        return restored, cache
+
+    def _histories(self, prefix_cache: KVPrefixCache) -> set[int]:
+        stored: list[Any] = []
+        for leaf in prefix_cache._leaves.values():
+            stored += leaf.leaf_layer_caches
+            for snapshot in leaf.leaf_snapshots or []:
+                stored += snapshot.states
+        return {id(c.history) for c in stored if isinstance(c, QSAKVCache)}
+
+    def test_all_turns_of_a_chat_use_one_buffer(self):
+        prefix_cache = KVPrefixCache(None)
+        chat = list(range(100, 200))
+        restored, cache = self._turn(prefix_cache, chat)
+        assert restored == 0
+        first = cache[0].history
+        for turn in range(6):
+            del cache  # the request is finished
+            old = len(chat)
+            chat = chat + list(range(1000 * turn, 1000 * turn + 90))
+            restored, cache = self._turn(prefix_cache, chat)
+            assert restored == old
+            assert cache[0].history is first
+        assert self._histories(prefix_cache) == {id(first)}
+
+        # The byte count has the one buffer once, not once per snapshot.
+        buffers = sum(int(a.nbytes) for a in first.arrays())
+        assert buffers <= prefix_cache._total_bytes() < 1.2 * buffers
+        leaf = next(iter(prefix_cache._leaves.values()))
+        assert len(leaf.leaf_snapshots) == 4
+        seen: set[int] = set()
+        assert sum(_snapshot_nbytes(s, seen) for s in leaf.leaf_snapshots) == buffers
+
+    def test_an_edited_chat_leaves_one_buffer_too(self):
+        prefix_cache = KVPrefixCache(None)
+        chat = list(range(100, 300))
+        _, cache = self._turn(prefix_cache, chat)
+        del cache
+        edited = chat[:130] + list(range(5000, 5090))
+        restored, cache = self._turn(prefix_cache, edited)
+        assert restored == 120  # the last snapshot before the edit
+        assert self._histories(prefix_cache) == {id(cache[0].history)}
+        # and the stored prompt is the edited one
+        keys = cache[0].keys_and_values()[0]
+        assert keys[0, 0, 119, 0].item() == 81 and keys[0, 0, 120, 0].item() == 121
+
+    def test_a_side_request_does_not_change_the_running_one(self):
+        prefix_cache = KVPrefixCache(None)
+        chat = list(range(100, 200))
+        _, live = self._turn(prefix_cache, chat)
+        before = mx.array(live[0].keys_and_values()[0])
+        _, side = self._turn(prefix_cache, chat + [1, 2, 3])
+        assert side[0].history is not live[0].history
+        _add_rows(live[0], 1)
+        assert mx.array_equal(live[0].keys_and_values()[0][:, :, :-1], before)
 
 
 class _FakeChatTokenizer:

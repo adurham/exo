@@ -100,15 +100,7 @@ class Qwen4MTPPredictor:
             "round_appended": d._round_appended,
         }
         if cache is not None:
-            snap["state"] = (
-                cache.keys,
-                cache.values,
-                cache.offset,
-                cache.index_keys,
-                cache.index_position_ids,
-                cache.index_block_keys,
-                cache.index_block_ratio,
-            )
+            snap["state"] = cache.share()
         self._snapshots[int(uid)] = snap
 
     def restore_for_uid(self, uid: int) -> bool:
@@ -118,17 +110,7 @@ class Qwen4MTPPredictor:
         d = self.drafter
         if not d._cache:
             return False
-        cache = d._cache[0]
-        (
-            cache.keys,
-            cache.values,
-            cache.offset,
-            cache.index_keys,
-            cache.index_position_ids,
-            cache.index_block_keys,
-            cache.index_block_ratio,
-        ) = snap["state"]
-        cache.offset = snap["state"][2]
+        d._cache[0].assign(snap["state"])
         d._next_position = snap["next_position"]
         d._seed_token = snap["seed_token"]
         d._seed_hidden = snap["seed_hidden"]

@@ -209,7 +209,15 @@ def _copy_aux_kv_cache(cache: Any) -> Any:
     ``__new__`` + the state setter so no class-specific constructor args are
     needed; scalar metadata not covered by ``state`` (step, metadata_revision)
     is copied explicitly.
+
+    A cache with ``share()`` (QSA) only ever adds rows, so all its copies can use the same
+    buffers, and it makes a real copy itself when two of them continue differently. An alias
+    of its arrays instead costs a full copy of the buffers (5.9 GB at 250K tokens) at the
+    next write of the live cache, for every snapshot.
     """
+    share = getattr(cache, "share", None)
+    if callable(share):
+        return share()
     copy = type(cache).__new__(type(cache))
     copy.state = _copy_state_value(cache.state)
     for attr in ("step", "metadata_revision"):
@@ -490,10 +498,26 @@ def _select_spaced_snapshots(
     return sorted(chosen.values(), key=lambda s: s.token_count)
 
 
-def _snapshot_nbytes(snap: CacheSnapshot) -> int:
-    """Best-effort live-array byte total of one snapshot's stored states.
-    Read-only; used for the [SNAPMEM] retention-cost log line. Never raises."""
+def _unseen_shared_nbytes(entry: object, seen: set[int]) -> int | None:
+    """Bytes of the buffers of a cache that shares them (QSA), without the ones in
+    ``seen``, which gets them. None for all other caches."""
+    history = getattr(entry, "history", None)
+    if history is None:
+        return None
     total = 0
+    for array in history.arrays():  # type: ignore[reportAny]
+        if id(array) not in seen:  # type: ignore[reportAny]
+            seen.add(id(array))  # type: ignore[reportAny]
+            total += int(array.nbytes)  # type: ignore[reportAny]
+    return total
+
+
+def _snapshot_nbytes(snap: CacheSnapshot, seen: set[int] | None = None) -> int:
+    """Best-effort live-array byte total of one snapshot's stored states.
+    Read-only; used for the [SNAPMEM] retention-cost log line. Never raises.
+    ``seen`` has the shared buffers that are already counted."""
+    total = 0
+    seen = set() if seen is None else seen
 
     def _attr_bytes(obj: object) -> int:
         acc = 0
@@ -515,6 +539,10 @@ def _snapshot_nbytes(snap: CacheSnapshot) -> int:
 
     for st in snap.states:
         if st is None:
+            continue
+        shared = _unseen_shared_nbytes(st, seen)
+        if shared is not None:
+            total += shared
             continue
         total += _attr_bytes(st)
         sub = getattr(st, "caches", None)
@@ -1065,7 +1093,8 @@ class KVPrefixCache:
             merged = _select_spaced_snapshots(merged, _LEAF_SNAPSHOT_RETENTION)
         if merged:
             try:
-                total_b = sum(_snapshot_nbytes(s) for s in merged)
+                seen: set[int] = set()
+                total_b = sum(_snapshot_nbytes(s, seen) for s in merged)
                 depths = ",".join(str(s.token_count) for s in merged)
                 logger.info(
                     f"[SNAPMEM] leaf {leaf_id}: {len(merged)} snapshots "
@@ -2020,9 +2049,17 @@ class KVPrefixCache:
             n = stack.pop()
             total += n.edge_nbytes()
             stack.extend(n.children.values())
+        seen: set[int] = set()
         for leaf in self._leaves.values():
+            for snapshot in leaf.leaf_snapshots or []:
+                for state in snapshot.states:
+                    total += _unseen_shared_nbytes(state, seen) or 0
             for layer in leaf.leaf_layer_caches:
                 if layer is None:
+                    continue
+                shared = _unseen_shared_nbytes(layer, seen)
+                if shared is not None:
+                    total += shared
                     continue
                 for attr in ("keys", "values", "state"):
                     t = getattr(layer, attr, None)
