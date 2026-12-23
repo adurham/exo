@@ -71,6 +71,8 @@ def config(**changes: object) -> ResidencyConfig:
                     max_prefix_sessions=4, max_kv_tokens=1048576, kv_cache_bits=0
                 ),
                 min_free_gib=110,
+                no_progress_s=120,
+                load_max_s=420,
             ),
             **changes,
         }
@@ -270,6 +272,16 @@ class FakeCluster(Cluster):
         it.fails_at = self.now()
         if dropped:
             del self.running[it.launch.deployment_id]
+
+    def fail(self, model: ModelId) -> None:
+        """Its runners report that they failed"""
+        it = next(it for it in self.running.values() if it.launch.model_id == model)
+        it.fails_at = self.now()
+
+    def start_again(self, model: ModelId, seconds: float) -> None:
+        """What exo does with a runner that died: another one in the same instance"""
+        it = next(it for it in self.running.values() if it.launch.model_id == model)
+        it.fails_at, it.ready_at = None, self.now() + seconds
 
     def lose_idle(self, node: NodeId) -> None:
         """As `lose`, of a node that runs nothing: requests elsewhere go on"""

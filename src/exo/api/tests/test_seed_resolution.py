@@ -33,7 +33,9 @@ def _make_api_with_send_capture() -> tuple[API, list[TextGenerationTaskParams]]:
     api = object.__new__(API)
     sent: list[TextGenerationTaskParams] = []
 
-    async def _fake_start(task_params: TextGenerationTaskParams) -> None:
+    async def _fake_start(
+        task_params: TextGenerationTaskParams, *_command_and_lease: object
+    ) -> None:
         sent.append(task_params)
 
     api._start = _fake_start  # pyright: ignore[reportPrivateUsage, reportAttributeAccessIssue]

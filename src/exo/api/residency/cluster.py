@@ -210,8 +210,13 @@ class ApiCluster(Cluster):
         return None if usage is None else usage.ram_available.in_bytes / _GIB
 
     def name_of(self, node: NodeId) -> str:
-        identity = self._state.node_identities.get(node)
-        return str(node) if identity is None else identity.friendly_name
+        names = {
+            it: identity.friendly_name
+            for it, identity in self._state.node_identities.items()
+        }
+        name = names.get(node, str(node))
+        # Two devices can go by the same name
+        return name if list(names.values()).count(name) < 2 else f"{name} {node[:6]}"
 
     async def plan(
         self, model: ManagedModel, node: NodeId | None, *, as_if_empty: bool

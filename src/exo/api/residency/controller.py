@@ -44,6 +44,11 @@ _POLL: Final = 0.25
 _TICK: Final = 1.0
 # Free memory has to stay above what a model needs for this long: a report can be a moment old
 _MEMORY_STEADY: Final = 1.0
+# A client that gives up waiting and asks again within this time goes on waiting
+_ASKS_AGAIN_WITHIN: Final = 10.0
+# How long what an operator asks for may take to begin: exo may have just started, or something
+# broken off
+_BY_HAND_WITHIN: Final = 30.0
 # The nodes check their links to each other every 10 s: after a start or a cut the wanted one is
 # known within this time
 _LINK_WAIT: Final = 45.0
@@ -108,6 +113,7 @@ class _Served:
     role: Role
     nodes: frozenset[NodeId]
     gone_from: float | None = None
+    why: str = "its process ended"
 
 
 @final
@@ -147,6 +153,11 @@ class ResidencyController:
         # The run of refusals of the home model
         self._refused_from: float | None = None
         self._refused_last: float = 0.0
+        # The run of requests that wait for the guest
+        self._guest_wanted_from: float | None = None
+        self._guest_wanted_last: float = 0.0
+        # When the home model last came up
+        self._home_up_from = 0.0
         self._swaps: deque[float] = deque()
         self._frozen_until = 0.0
         self._failures: dict[Role, int] = {"home": 0, "guest": 0}
@@ -162,6 +173,8 @@ class ResidencyController:
         self._short_from: float | None = None
         # A node with a runner that can't be stopped can't hold another model
         self._stuck: dict[NodeId, frozenset[str]] = {}
+        # Since when a node with no model of ours hasn't had the memory for the guest
+        self._crowded: dict[NodeId, float] = {}
         self._full_from: float | None = None
         self._replica_retry_at = 0.0
         # Since when a device of an instance can't be reached
@@ -286,7 +299,11 @@ class ResidencyController:
                 f"try in {self._minutes(self._retry_at['guest'] - now)}.",
             )
         if now < self._frozen_until:
-            return self._frozen(now)
+            return Refusal(
+                "swap_limit",
+                "the models were swapped too often. No swap for another "
+                f"{self._minutes(self._frozen_until - now)}.",
+            )
         return False
 
     def _judge_home(self, now: float) -> bool | Refusal:
@@ -305,8 +322,6 @@ class ResidencyController:
                 )
             return False
         self._home_was_wanted(now)
-        if now < self._frozen_until:
-            return self._frozen(now)
         quiet = self._quiet_for("guest", now)
         if quiet >= self.config.timers.guest_quiet_s or self._home_is_starved(now):
             return False
@@ -314,13 +329,6 @@ class ResidencyController:
             "other_model_in_use",
             "another model is in use on these devices. It makes room once it has been unused "
             f"for {self._minutes(self.config.timers.guest_quiet_s)}.",
-        )
-
-    def _frozen(self, now: float) -> Refusal:
-        return Refusal(
-            "swap_limit",
-            "the models were swapped too often. No swap for another "
-            f"{self._minutes(self._frozen_until - now)}.",
         )
 
     @staticmethod
@@ -427,6 +435,15 @@ class ResidencyController:
         problem: str | None = None
         if stuck := [self._cluster.name_of(node) for node in self._stuck]:
             problem = f"a model's process on {', '.join(stuck)} can't be stopped"
+        elif crowded := [
+            self._cluster.name_of(node)
+            for node, since in self._crowded.items()
+            if self._now() - since >= self.config.timers.memory_return_s
+        ]:
+            problem = (
+                f"something else on {', '.join(crowded)} has the memory it needs "
+                f"({self.config.guest.min_free_gib:.0f} GiB)"
+            )
         else:
             try:
                 await self._cluster.plan(self.config.guest, None, as_if_empty=True)
@@ -436,6 +453,19 @@ class ResidencyController:
                 logger.opt(exception=error).error("Residency: no plan for the guest")
                 problem = f"it can't be placed ({type(error).__name__})"
         self._guest_problem, self._looked_at = problem, self._now()
+
+    def _note_memory(self) -> None:
+        ours = {node for launch in self._cluster.launches() for node in launch.nodes}
+        there, now = self._cluster.nodes(), self._now()
+        for node in [*self._crowded]:
+            if node not in there:
+                del self._crowded[node]
+        for node in there:
+            free = self._cluster.free_gib(node)
+            if node in ours or free is None or free >= self.config.guest.min_free_gib:
+                self._crowded.pop(node, None)
+            else:
+                self._crowded.setdefault(node, now)
 
     # --- deciding --------------------------------------------------------------------------
 
@@ -453,29 +483,58 @@ class ResidencyController:
         self._change = anyio.Event()
 
     def _consider(self) -> None:
-        """Start what is wanted now. The model that has to go takes no request from here on."""
-        now = self._now()
+        """Start what is wanted now. The model that has to go takes no request from here on.
+
+        This runs wherever something changed, in the API's own loops too: a mistake in the rules
+        must not take exo down with it."""
+        if self._now() < self._rest_until:
+            return
+        try:
+            self._decide(self._now())
+        except Exception as error:
+            self._rest_until = self._now() + _REST
+            logger.opt(exception=error).error("Residency: the rules failed")
+            self.journal.note(
+                "the rules failed", alert=True, why=f"{type(error).__name__}: {error}"
+            )
+
+    def _decide(self, now: float) -> None:
         self._note_losses(now)
+        self._note_demand(now)
         if (
             self.transition is not None
             or self.paused
             or self.leaving
             or not self.started
-            or now < self._rest_until
             or not self._cluster.in_charge()
         ):
             return
         wanted = self._wanted(now)
         if wanted is None:
             return
-        self.transition = wanted
+        closed: set[Role] = set()
+        going: set[InstanceId] = set()
         if wanted.kind == "clean":
             gone = self._to_clean(now)
-            self._closed |= self._left_with_nothing(gone)
-            self._going |= {it.instance.instance_id for it in gone if it.instance}
+            closed = self._left_with_nothing(gone)
+            going = {it.instance.instance_id for it in gone if it.instance}
         elif wanted.kind == "load" and not wanted.mend:
-            self._closed.add("home" if wanted.to == "guest" else "guest")
+            closed = {"home" if wanted.to == "guest" else "guest"}
+        self.transition, self._closed, self._going = wanted, closed, going
         self._work.set()
+
+    def _note_demand(self, now: float) -> None:
+        if waiting := self._waiting("guest"):
+            gap = now - self._guest_wanted_last
+            if self._guest_wanted_from is None or gap > _ASKS_AGAIN_WITHIN:
+                self._guest_wanted_from = min(lease.since for lease in waiting)
+            self._guest_wanted_last = now
+
+    def _guest_waited(self, now: float) -> float:
+        """How long the guest has been waited for with the home model there. Time before that
+        doesn't count: the home model was just loaded for someone, who has to be served first."""
+        since = now if self._guest_wanted_from is None else self._guest_wanted_from
+        return now - max(since, self._home_up_from)
 
     def _wanted(self, now: float) -> Transition | None:
         if any(it.gone_from is not None for it in self._served.values()):
@@ -500,8 +559,10 @@ class ResidencyController:
             return Transition("load", "guest", "asked for by hand", now, by_hand=True)
         if waiting and guest_possible:
             patience = self.config.timers.guest_patience_s
-            waited = now - min(lease.since for lease in waiting)
-            if not self._usable("home"):
+            waited = self._guest_waited(now)
+            if not self._usable("home") and (
+                not self._waiting("home") or waited >= patience
+            ):
                 return Transition("load", "guest", "nothing else is loaded", now)
             if now >= self._frozen_until:
                 quiet = self._quiet_for("home", now)
@@ -549,10 +610,12 @@ class ResidencyController:
         if self._cluster.failure(guest) is not None:
             return Transition("clean", "guest", "it stopped working", now)
         if not self._cluster.usable(guest):
-            return Transition("load", "guest", "it isn't ready", now, mend=True)
+            if self._in_use("guest") or by_hand == "guest":
+                return Transition("load", "guest", "it isn't ready", now, mend=True)
+            return Transition("load", "home", "a guest nobody waits for", now)
         if by_hand == "home":
             return Transition("load", "home", "asked for by hand", now, by_hand=True)
-        if self._in_use("guest") or now < self._frozen_until:
+        if self._in_use("guest"):
             return None
         quiet = self._quiet_for("guest", now)
         if self._waiting("home") and quiet >= timers.guest_quiet_s:
@@ -563,11 +626,11 @@ class ResidencyController:
             reason = "the guest is unused"
         else:
             return None
-        return (
-            Transition("load", "home", reason, now) if self._swap_allowed(now) else None
-        )
+        return Transition("load", "home", reason, now)
 
     def _swap_allowed(self, now: float) -> bool:
+        """Whether the guest may be loaded in the home model's place once more. The way back is
+        always open: a cluster that stopped swapping has to rest with the home model."""
         while self._swaps and now - self._swaps[0] > self.config.swap_window_s:
             self._swaps.popleft()
         if len(self._swaps) < self.config.max_swaps:
@@ -665,6 +728,7 @@ class ResidencyController:
             await anyio.sleep(_TICK)
             self.beat_at = self._now()
             try:
+                self._note_memory()
                 moving = self.transition
                 if (
                     self._waiting("guest")
@@ -709,9 +773,7 @@ class ResidencyController:
         finally:
             if moving.kind == "load" and self._asked_by_hand == moving.to:
                 self._asked_by_hand = None
-            self.transition = None
-            self._closed.clear()
-            self._going.clear()
+            self.transition, self._closed, self._going = None, set(), set()
             moving.done.set()
         self.journal.note(
             "end",
@@ -727,14 +789,16 @@ class ResidencyController:
         """Until the last request to the model has ended. While nothing is unloaded yet, the whole
         thing is off as soon as there is a reason (`called_off`)."""
         while True:
-            if (why := self._paused() or called_off()) is not None:
+            if (why := self._not_ours() or called_off()) is not None:
                 raise _GivenUpError(why)
             if self._active(role) == 0:
                 return
             with anyio.move_on_after(_TICK):
                 await self._change.wait()
 
-    def _paused(self) -> str | None:
+    def _not_ours(self) -> str | None:
+        if not self._cluster.in_charge():
+            return "another device decides now"
         return "loading models is paused" if self.paused else None
 
     async def _bring_guest(self, moving: Transition) -> None:
@@ -773,14 +837,19 @@ class ResidencyController:
                     self._guest_problem is not None
                     or self.paused
                     or not error.worth_another
+                    or not (moving.by_hand or self._waiting("guest"))
                 ):
                     break
             else:
                 moving.outcome = "ready"
-                self._came_up("guest")
+                self._came_up("guest", by_hand=moving.by_hand)
                 return
         if self._guest_problem is None:
             self._failed("guest", self._last_failure["guest"])
+        else:
+            # A game took the device, say: no fault, but if it comes and goes the home model
+            # isn't sent away for it each time
+            self._retry_at["guest"] = self._now() + self.config.timers.guest_backoff_s
         moving.outcome = f"failed: {self._last_failure['guest']}"
 
     async def _bring_home(self, moving: Transition) -> None:
@@ -790,14 +859,16 @@ class ResidencyController:
             lost = not self._cluster.usable(guests[0])
 
             def called_off() -> str | None:
-                if moving.by_hand or lost:
+                if moving.by_hand:
                     return None
                 if waited_for:
                     waits = self._waiting("home")
                     return None if waits else "nobody waits for it any more"
                 return "the guest is wanted again" if self._waiting("guest") else None
 
-            await self._drain("guest", called_off)
+            # What it was working on when it lost a device can't be finished any more
+            if not lost:
+                await self._drain("guest", called_off)
             moving.phase = "unloading"
             await self._unload(guests)
             if not (moving.by_hand or lost):
@@ -842,9 +913,11 @@ class ResidencyController:
         try:
             await self._load(self.config.home, node, wanted)
         except (LoadFailedError, _GivenUpError) as error:
-            await self._unload(
-                [it for it in self._launches("home") if it.deployment_id not in first]
-            )
+            second = [
+                it for it in self._launches("home") if it.deployment_id not in first
+            ]
+            await self._until_unused(second)
+            await self._unload(second)
             if isinstance(error, _GivenUpError):
                 raise
             self._replica_retry_at = self._now() + self.config.timers.guest_backoff_s
@@ -874,9 +947,15 @@ class ResidencyController:
 
     async def _clean(self, moving: Transition) -> None:
         gone = self._to_clean(self._now())
-        going = {it.instance.instance_id for it in gone if it.instance is not None}
-        # Their requests end first. A model of nobody's takes new ones meanwhile, so there is an
-        # end to that
+        await self._until_unused(gone)
+        moving.phase = "cleaning"
+        await self._unload(gone)
+        moving.outcome = f"stopped {len(gone)}"
+
+    async def _until_unused(self, launches: Sequence[Launch]) -> None:
+        """Until the requests on these instances have ended. A model of nobody's takes new ones
+        meanwhile, so there is an end to that."""
+        going = {it.instance.instance_id for it in launches if it.instance is not None}
         give_up_at = self._now() + self.config.timers.hold_total_s
         while self._now() < give_up_at and (
             any(self._in_flight().get(it, 0) for it in going)
@@ -889,9 +968,6 @@ class ResidencyController:
         ):
             with anyio.move_on_after(_TICK):
                 await self._change.wait()
-        moving.phase = "cleaning"
-        await self._unload(gone)
-        moving.outcome = f"stopped {len(gone)}"
 
     async def _load(
         self,
@@ -952,7 +1028,6 @@ class ResidencyController:
         started = self._now()
         self._heard[launch.deployment_id] = started
         while True:
-            self._check_wanted(wanted)
             now = self._now()
             current = next(
                 (
@@ -962,6 +1037,10 @@ class ResidencyController:
                 ),
                 None,
             )
+            if current is not None and self._cluster.usable(current):
+                return
+            # Asked after that: one that is ready may be in use already
+            self._check_wanted(wanted)
             if current is None or (
                 current.instance is None and now - started >= _APPEARS_WITHIN
             ):
@@ -970,10 +1049,11 @@ class ResidencyController:
                 # The state has a new deployment a moment before its instance
                 await anyio.sleep(_POLL)
                 continue
+            if wanted is not None:
+                # Requests go to the one that is there until this one is here to stay
+                self._going.add(current.instance.instance_id)
             if self._is_away(current, now):
                 raise LoadFailedError("one of its devices can't be reached")
-            if self._cluster.usable(current):
-                return
             if (failure := self._cluster.failure(current)) is not None:
                 raise LoadFailedError(failure)
             silent = now - self._heard.get(launch.deployment_id, started)
@@ -1014,7 +1094,8 @@ class ResidencyController:
                         for it, gib in free.items()
                     )
                     raise LoadFailedError(
-                        f"it needs {needed:.0f} GiB free on each device: {said}"
+                        f"it needs {needed:.0f} GiB free on each device: {said}",
+                        worth_another=False,
                     )
             await anyio.sleep(_POLL)
 
@@ -1035,7 +1116,16 @@ class ResidencyController:
             ),
             default=self.config.home.unload_max_s,
         )
-        deadline = self._now() + longest
+        ids = {it.deployment_id for it in launches}
+        told_at = self._now()
+        while still := [
+            it for it in self._cluster.launches() if it.deployment_id in ids
+        ]:
+            if self._now() - told_at >= _APPEARS_WITHIN:
+                # Stopping it again at once wouldn't help
+                raise LaunchError(f"{still[0].model_id} was stopped and is still there")
+            await anyio.sleep(_POLL)
+        deadline = told_at + longest
         left: dict[NodeId, set[str]] = {}
         for launch in launches:
             self._heard.pop(launch.deployment_id, None)
@@ -1072,17 +1162,26 @@ class ResidencyController:
                 del self._stuck[node]
                 self.journal.note("gone after all", on=self._cluster.name_of(node))
 
-    def _came_up(self, role: Role) -> None:
+    def _came_up(self, role: Role, *, by_hand: bool = False) -> None:
+        now = self._now()
         self._failures[role] = 0
         self._retry_at[role] = 0.0
-        self._refused_from = None
         self._full_from = None
         # Unused from now on, unless someone waits for it
-        self._last_use[role] = self._now()
+        self._last_use[role] = now
+        if role == "home":
+            self._refused_from = None
+            self._home_up_from = now
+        else:
+            self._guest_wanted_from = None
+            if not (by_hand or self._waiting("guest")):
+                # Everyone who waited for it has given up: the home model may have the devices
+                # as soon as someone asks for it
+                self._last_use[role] = now - self.config.timers.guest_quiet_s
 
     def _note_losses(self, now: float) -> None:
         """Instances that served and went down without having been told to. One that lost a
-        device (to a game, say) didn't crash."""
+        device (to a game, say) didn't crash, though its other half fails first."""
         if self.paused or self.leaving:
             self._served.clear()
             return
@@ -1091,16 +1190,20 @@ class ResidencyController:
         there = set(self._cluster.nodes())
         for deployment_id, served in list(self._served.items()):
             launch = launches.get(deployment_id)
-            if launch is None:
+            failure = None if launch is None else self._cluster.failure(launch)
+            if failure is not None:
+                served.why = str(LoadFailedError(failure))
+            if launch is None or failure is not None:
                 served.gone_from = served.gone_from or now
-                if not served.nodes <= there:
-                    del self._served[deployment_id]
-                elif now - served.gone_from >= _CRASH_KNOWN_AFTER:
-                    del self._served[deployment_id]
-                    self._crashed(served.role, "its process ended", now)
-            elif (failure := self._cluster.failure(launch)) is not None:
+            if served.gone_from is None:
+                continue
+            # From here on it doesn't help that exo starts a runner again by itself, in the same
+            # instance: it went down. (It is followed again once it serves)
+            if not served.nodes <= there:
                 del self._served[deployment_id]
-                self._crashed(served.role, str(LoadFailedError(failure)), now)
+            elif now - served.gone_from >= _CRASH_KNOWN_AFTER:
+                del self._served[deployment_id]
+                self._crashed(served.role, served.why, now)
         for role in ("home", "guest"):
             for launch in self._usable(role):
                 if launch.deployment_id not in self._stopped:
@@ -1144,7 +1247,8 @@ class ResidencyController:
 
     async def go(self, role: Role) -> Transition | None:
         """What an operator asks for: this model now, once the requests in flight have ended.
-        Returns the transition once it is over, or None if it is loaded already."""
+        Returns the transition once it is over, or None if it is loaded already. Raises
+        RefusedError if it can't be begun, and then doesn't do it later either."""
         await self._idle()
         if self._usable(role):
             return None
@@ -1156,11 +1260,23 @@ class ResidencyController:
                 raise RefusedError(Refusal("device_away", f"{self._guest_problem}."))
         self._asked_by_hand = role
         self._retry_at[role] = 0.0
+        give_up_at = self._now() + _BY_HAND_WITHIN
         while True:
             self._consider()
             moving = self.transition
             if moving is None:
-                return None
+                if self._usable(role):
+                    return None
+                if self.leaving or self.paused or self._now() >= give_up_at:
+                    self._asked_by_hand = None
+                    raise RefusedError(
+                        Refusal(
+                            "hold_timeout",
+                            "loading it couldn't be begun. GET /residency says more.",
+                        )
+                    )
+                await anyio.sleep(_POLL)
+                continue
             await moving.done.wait()
             # Something else may have had to be done first
             if moving.kind == "load" and moving.to == role:

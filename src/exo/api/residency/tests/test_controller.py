@@ -4,6 +4,7 @@ that no request was cut off and that no two models ever shared a node)."""
 
 import pytest
 
+from exo.api.residency import controller
 from exo.api.residency.requests import RefusedError
 from exo.api.residency.tests.lab import (
     DEEPSEEK,
@@ -176,6 +177,67 @@ async def test_a_starved_home_model_gets_the_guests_next_gap(
         assert all(t.outcome in ("served", "open") for t in turns)
 
 
+async def test_the_home_model_serves_those_it_was_loaded_for(
+    monkeypatch: MonkeyPatch,
+) -> None:
+    """A guest request that comes while the home model is loaded has waited for three minutes by
+    the time it is there. It isn't sent away again before anyone had their turn."""
+    monkeypatch.setitem(LOAD_SECONDS, QWEN, 170.0)
+    async with lab(monkeypatch) as it:
+        # It writes its conversations to the SSD
+        it.cluster.exit_seconds[DEEPSEEK] = 30.0
+        await it.home()
+        guest = it.call("guest")
+        await it.until(lambda: guest.outcome == "served", 400)
+        await it.seconds(310)
+        home = it.call("home", 60)
+        await it.seconds(1)
+        late = it.call("guest")
+        await it.until(lambda: home.outcome == "served", 400)
+        await it.until(lambda: late.outcome == "served", 400)
+        assert home.ended is not None and late.admitted is not None
+        assert late.admitted > home.ended
+        assert it.cluster.launched == [QWEN, DEEPSEEK, QWEN, DEEPSEEK]
+
+
+async def test_a_home_model_that_is_waited_for_gets_its_second_try(
+    monkeypatch: MonkeyPatch,
+) -> None:
+    """Before a guest request that came later takes the devices"""
+    async with lab(monkeypatch) as it:
+        await it.home()
+        guest = it.call("guest")
+        await it.until(lambda: guest.outcome == "served", 400)
+        await it.seconds(310)
+        it.cluster.next_loads[QWEN] = ["fail"]
+        home = it.call("home")
+        await it.seconds(1)
+        late = it.call("guest")
+        await it.until(lambda: home.outcome == "served", 200)
+        await it.until(lambda: late.outcome == "served", 400)
+        assert it.cluster.launched == [QWEN, DEEPSEEK, QWEN, QWEN, DEEPSEEK]
+
+
+async def test_a_client_that_gives_up_and_asks_again_gets_its_turn(
+    monkeypatch: MonkeyPatch,
+) -> None:
+    """One with a short timeout: beside steady use of the home model no single try of its waits
+    for three minutes"""
+    async with lab(monkeypatch) as it:
+        await it.home()
+        began = it.now()
+        while DEEPSEEK not in it.cluster.launched:
+            assert it.now() - began < 260
+            guest = it.call("guest")
+            for _ in range(5):
+                it.call("home", 5)
+                await it.seconds(10)
+            guest.hang_up()
+            await it.seconds(3)
+        assert it.now() - began > 180
+        await it.guest()
+
+
 async def test_nobody_waiting_any_more_calls_it_off(monkeypatch: MonkeyPatch) -> None:
     async with lab(monkeypatch) as it:
         await it.home()
@@ -216,6 +278,24 @@ async def test_a_held_request_ends_after_fourteen_minutes(
         await it.until(lambda: later.outcome == "served", 300)
 
 
+async def test_a_load_is_waited_for_five_minutes(monkeypatch: MonkeyPatch) -> None:
+    """Then its request goes elsewhere. The load goes on, and the next one finds the model."""
+    monkeypatch.setitem(LOAD_SECONDS, DEEPSEEK, 350.0)
+    async with lab(monkeypatch) as it:
+        await it.home()
+        guest = it.call("guest")
+        await it.until(lambda: DEEPSEEK in it.cluster.launched, 200)
+        began = it.now()
+        await it.until(lambda: guest.ended is not None, 400)
+        assert guest.outcome == "hold_timeout"
+        assert guest.ended is not None
+        assert 290 < guest.ended - began < 315
+        await it.until(lambda: it.loaded() == {DEEPSEEK: 1}, 100)
+        later = it.call("guest")
+        await it.until(lambda: later.outcome == "served", 20)
+        assert it.cluster.launched == [QWEN, DEEPSEEK]
+
+
 async def test_a_seventh_swap_within_the_hour_waits(monkeypatch: MonkeyPatch) -> None:
     async with lab(monkeypatch) as it:
         await it.home()
@@ -237,6 +317,25 @@ async def test_a_seventh_swap_within_the_hour_waits(monkeypatch: MonkeyPatch) ->
         await it.until(lambda: later.outcome == "served", 300)
 
 
+async def test_the_way_home_is_open_whatever_the_count(
+    monkeypatch: MonkeyPatch,
+) -> None:
+    """A cluster that stops swapping stops with the home model there, not the guest"""
+    async with lab(monkeypatch, config(max_swaps=1)) as it:
+        await it.home()
+        guest = it.call("guest")
+        await it.until(lambda: guest.outcome == "served", 400)
+        await it.seconds(310)
+        home = it.call("home")
+        await it.until(lambda: home.outcome == "served", 100)
+        assert it.controller.journal.alerts == 0
+        await it.seconds(40)
+        refused = it.call("guest")
+        await it.seconds(5)
+        assert refused.outcome == "swap_limit"
+        assert it.controller.journal.alerts == 1
+
+
 async def test_a_full_home_model_gets_a_second_one_on_the_other_node(
     monkeypatch: MonkeyPatch,
 ) -> None:
@@ -252,6 +351,27 @@ async def test_a_full_home_model_gets_a_second_one_on_the_other_node(
         await it.until(lambda: all(c.outcome == "served" for c in calls), 400)
         await it.seconds(600)
         assert it.loaded() == {QWEN: 2}
+
+
+async def test_a_second_one_that_is_called_off_as_it_gets_ready_cuts_nothing_off(
+    monkeypatch: MonkeyPatch,
+) -> None:
+    """The controller looks every so often; requests come at any time in between"""
+    async with lab(monkeypatch) as it:
+        await it.home()
+        calls = [it.call("home", 100) for _ in range(4)]
+        await it.until(lambda: len(it.cluster.launched) == 2, 60)
+        await it.seconds(5)
+        # From here on it looks every 15 s
+        monkeypatch.setattr(controller, "_POLL", 0.05)
+        await it.until(lambda: it.loaded() == {QWEN: 2}, 60)
+        calls += [it.call("home", 100) for _ in range(4)]
+        await it.seconds(1)
+        guest = it.call("guest")
+        await it.seconds(30)
+        monkeypatch.setattr(controller, "_POLL", 0.002)
+        await it.until(lambda: guest.outcome == "served", 700)
+        assert {call.outcome for call in calls} == {"served"}
 
 
 async def test_helpers_never_bring_up_a_second_one(monkeypatch: MonkeyPatch) -> None:
@@ -444,14 +564,33 @@ async def test_without_the_link_nothing_is_unloaded(monkeypatch: MonkeyPatch) ->
 
 
 async def test_memory_that_does_not_come_back(monkeypatch: MonkeyPatch) -> None:
+    """It is waited for once, for two minutes; then the home model is back, and stays"""
     async with lab(monkeypatch) as it:
         await it.home()
         it.cluster.memory_lost[S2] = 40.0
         guest = it.call("guest")
-        await it.until(lambda: guest.ended is not None, 500)
-        assert guest.outcome in ("load_failed", "hold_timeout")
-        assert DEEPSEEK not in it.cluster.launched
+        await it.until(lambda: guest.ended is not None, 200)
+        assert guest.outcome == "device_away"
         await it.home()
+        assert it.cluster.launched == [QWEN, QWEN]
+
+
+async def test_memory_that_something_else_has_costs_the_home_model_nothing(
+    monkeypatch: MonkeyPatch,
+) -> None:
+    """What a game left behind, say, and known before the guest is asked for"""
+    async with lab(monkeypatch) as it:
+        await it.home()
+        it.cluster.memory_lost[S2] = 40.0
+        await it.seconds(130)
+        guest = it.call("guest")
+        await it.seconds(5)
+        assert guest.outcome == "device_away"
+        assert it.cluster.stopped == []
+        it.cluster.memory_lost.clear()
+        await it.seconds(5)
+        later = it.call("guest")
+        await it.until(lambda: later.outcome == "served", 300)
 
 
 async def test_a_runner_that_can_not_be_stopped(monkeypatch: MonkeyPatch) -> None:
@@ -548,6 +687,25 @@ async def test_a_home_model_that_goes_on_crashing_is_given_pauses(
         await it.home()
 
 
+async def test_a_runner_that_exo_starts_again_has_crashed_all_the_same(
+    monkeypatch: MonkeyPatch,
+) -> None:
+    """Before anyone knows whether it was a crash or a game. It needn't be loaded again then."""
+    async with lab(monkeypatch) as it:
+        await it.home()
+        for times in (1, 2, 3):
+            it.cluster.fail(QWEN)
+            it.controller.changed()
+            await it.seconds(1)
+            it.cluster.start_again(QWEN, 6)
+            await it.seconds(5)
+            assert it.controller.numbers().crashes["home"] == times
+            await it.home()
+            await it.seconds(5)
+        assert it.cluster.launched == [QWEN]
+        assert it.controller.journal.alerts == 1
+
+
 async def test_a_guest_that_goes_on_crashing_makes_room(
     monkeypatch: MonkeyPatch,
 ) -> None:
@@ -562,6 +720,61 @@ async def test_a_guest_that_goes_on_crashing_makes_room(
         await it.seconds(3)
         assert refused.outcome == "load_failed"
         await it.home()
+
+
+async def test_a_game_is_not_a_crash(monkeypatch: MonkeyPatch) -> None:
+    """The guest's half on the API's node fails before the other node is seen to be gone"""
+    async with lab(monkeypatch) as it:
+        await it.home()
+        for _ in range(4):
+            guest = it.call("guest")
+            await it.until(lambda g=guest: g.outcome == "served", 500)
+            it.cluster.fail(DEEPSEEK)
+            it.controller.changed()
+            await it.seconds(1)
+            it.cluster.lose(S2)
+            await it.home()
+            it.cluster.away.clear()
+            await it.seconds(30)
+        assert it.controller.journal.alerts == 0
+        assert it.controller.status()["models"]["guest"]["crashes"] == 0  # pyright: ignore[reportIndexIssue]
+
+
+async def test_a_guest_that_lost_a_device_is_not_waited_for(
+    monkeypatch: MonkeyPatch,
+) -> None:
+    """A request of its that hangs, waiting for the other half"""
+    async with lab(monkeypatch) as it:
+        await it.home()
+        guest = it.call("guest")
+        await it.until(lambda: guest.outcome == "served", 400)
+        hangs = it.controller.enter("guest", primary=True, conversation=None)
+        assert await it.controller.ask(hangs)
+        it.cluster.lose(S2)
+        began = it.now()
+        await it.home()
+        assert it.now() - began < 70
+        hangs.close()
+
+
+async def test_a_mistake_in_the_rules_does_not_reach_exo(
+    monkeypatch: MonkeyPatch,
+) -> None:
+    async with lab(monkeypatch) as it:
+        await it.home()
+
+        def broken(_now: float) -> None:
+            raise ZeroDivisionError("a mistake")
+
+        with monkeypatch.context() as patched:
+            patched.setattr(it.controller, "_wanted", broken)
+            # As when the API applies an event, and when a request comes and goes
+            it.controller.changed()
+            assert it.call("home", 5) is not None
+            await it.seconds(20)
+            assert 1 <= it.controller.journal.alerts <= 5
+        guest = it.call("guest")
+        await it.until(lambda: guest.outcome == "served", 400)
 
 
 async def test_nothing_is_loaded_once_exo_is_stopping(
@@ -633,12 +846,79 @@ async def _put(
     role: Role,
     node: NodeId | None = None,
     settings: InstanceSettings | None = None,
+    *,
+    ready: bool = True,
 ) -> None:
     model = it.controller.config.model(role)
     instance = await it.cluster.plan(model, node, as_if_empty=True)
     if settings is not None:
         instance = instance.with_settings(settings)
-    it.cluster.put(instance, ready=True)
+    it.cluster.put(instance, ready=ready)
+
+
+async def test_a_guest_everyone_gave_up_on_makes_room_at_once(
+    monkeypatch: MonkeyPatch,
+) -> None:
+    async with lab(monkeypatch) as it:
+        await it.home()
+        guest = it.call("guest")
+        await it.until(lambda: DEEPSEEK in it.cluster.launched, 200)
+        guest.hang_up()
+        await it.guest()
+        home = it.call("home")
+        await it.until(lambda: home.outcome == "served", 100)
+
+
+async def test_a_failed_load_that_nobody_waits_for_is_not_repeated(
+    monkeypatch: MonkeyPatch,
+) -> None:
+    async with lab(monkeypatch) as it:
+        await it.home()
+        it.cluster.next_loads[DEEPSEEK] = ["fail"]
+        guest = it.call("guest")
+        await it.until(lambda: DEEPSEEK in it.cluster.launched, 200)
+        guest.hang_up()
+        await it.home()
+        assert it.cluster.launched == [QWEN, DEEPSEEK, QWEN]
+
+
+@pytest.mark.parametrize("wanted", [True, False])
+async def test_a_guest_found_half_loaded(
+    monkeypatch: MonkeyPatch, wanted: bool
+) -> None:
+    """After the master changed in the middle of its load, say: waited for if somebody waits"""
+    async with lab(monkeypatch) as it:
+        await it.controller.pause()
+        for launch in it.cluster.launches():
+            it.cluster.remove(launch)
+        await it.seconds(10)
+        await _put(it, "guest", ready=False)
+        launched = len(it.cluster.launched)
+        # Time for a request to come in before the first decision
+        it.controller._rest_until = it.now() + 5  # pyright: ignore[reportPrivateUsage]
+        it.controller.resume()
+        guest = it.call("guest") if wanted else None
+        if guest is not None:
+            await it.until(lambda: guest.outcome == "served", 200)
+            assert len(it.cluster.launched) == launched
+        else:
+            await it.home()
+            assert it.cluster.launched[launched:] == [QWEN]
+
+
+async def test_what_can_not_be_removed_is_not_tried_without_end(
+    monkeypatch: MonkeyPatch,
+) -> None:
+    async with lab(monkeypatch) as it:
+        await it.home()
+        with monkeypatch.context() as patched:
+            patched.setattr(it.cluster, "remove", lambda launch: None)  # pyright: ignore[reportUnknownLambdaType, reportUnknownArgumentType]
+            guest = it.call("guest")
+            await it.seconds(100)
+            assert guest.outcome == "open"
+            assert 2 <= it.controller.journal.alerts <= 12
+            assert it.cluster.launched == [QWEN]
+        await it.until(lambda: guest.outcome == "served", 400)
 
 
 async def test_a_start_with_the_guest_left_over_from_before(
@@ -704,6 +984,34 @@ async def test_by_hand_goes_through_the_controller_and_counts_no_swap(
             assert it.loaded() == {QWEN: 1}
         assert it.controller.status()["swapsInWindow"] == 0
         assert await it.controller.go("home") is None
+
+
+async def test_by_hand_waits_for_what_is_over_in_a_moment(
+    monkeypatch: MonkeyPatch,
+) -> None:
+    """A model that just went down: whether it crashed is known 3 s later, and until then nothing
+    is begun. The operator isn't told that it failed, only to see it loaded after all."""
+    async with lab(monkeypatch) as it:
+        await it.home()
+        (home,) = it.cluster.launches()
+        it.cluster.remove(home)
+        it.controller.changed()
+        moved = await it.controller.go("guest")
+        assert moved is not None and moved.outcome == "ready"
+        assert it.loaded() == {DEEPSEEK: 1}
+
+
+async def test_by_hand_what_was_refused_is_not_done_later(
+    monkeypatch: MonkeyPatch,
+) -> None:
+    async with lab(monkeypatch) as it:
+        await it.home()
+        with monkeypatch.context() as patched:
+            patched.setattr(it.controller, "_wanted", lambda _now: None)  # pyright: ignore[reportUnknownLambdaType, reportUnknownArgumentType]
+            with pytest.raises(RefusedError):
+                await it.controller.go("guest")
+        await it.seconds(60)
+        assert it.cluster.launched == [QWEN]
 
 
 async def test_paused_nothing_is_loaded_or_unloaded(monkeypatch: MonkeyPatch) -> None:

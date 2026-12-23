@@ -238,6 +238,14 @@ async def test_the_guest_is_split_over_both_with_its_control_channel_on_the_cabl
     assert instance.settings == GUEST.settings
 
 
+def test_two_devices_of_one_name_are_told_apart() -> None:
+    state = studios()
+    assert cluster(state).name_of(ONE) == "Studio 1"
+    same = dict.fromkeys((ONE, TWO), NodeIdentity(friendly_name="Mac"))
+    both = cluster(state.model_copy(update={"node_identities": same}))
+    assert [both.name_of(node) for node in (ONE, TWO)] == ["Mac one", "Mac two"]
+
+
 async def test_the_settings_reach_the_launch() -> None:
     api = FakeApi(studios(), set())
     plans = ApiCluster(api)
