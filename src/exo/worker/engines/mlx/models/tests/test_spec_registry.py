@@ -139,13 +139,14 @@ _CLUSTER_CARDS = frozenset(
     {
         "LibertAIDAI--DeepSeek-V4.1-Flash-1214-EXL3-2.9bpw.toml",
         "dealignai--DeepSeek-V4.1-Flash-UNCENSORED-EXL3-2.9bpw.toml",
+        "mlx-community--Huihui-Qwen4-35B-A3B-abliterated-oQ8e-mtp.REAL.toml",
         "mlx-community--Qwen4-35B-A3B-oQ8e-mtp.REAL.toml",
     }
 )
 
 
 def test_there_are_builtin_cards() -> None:
-    assert len(_CARDS) == 167
+    assert len(_CARDS) == 168
     assert len({card.model_id for card in _CARDS}) == len(_CARDS)
 
 

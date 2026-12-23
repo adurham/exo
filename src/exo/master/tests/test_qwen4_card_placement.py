@@ -1,9 +1,11 @@
-"""The Qwen4-MoE model card must remain placeable with speculative enabled."""
+"""The Qwen4-MoE model cards must remain placeable with speculative enabled."""
 
 from __future__ import annotations
 
 import tomllib
 from pathlib import Path
+
+import pytest
 
 from exo.master.placement import place_instance
 from exo.master.tests.conftest import create_node_memory, create_node_network
@@ -16,19 +18,25 @@ from exo.shared.types.placement import PlacementRequest
 from exo.shared.types.worker.instances import InstanceMeta
 from exo.shared.types.worker.shards import Sharding
 
-QWEN4_CARD = (
-    Path(RESOURCES_DIR)
-    / "inference_model_cards"
-    / "mlx-community--Qwen4-35B-A3B-oQ8e-mtp.REAL.toml"
-)
+QWEN4_MODELS = [
+    "mlx-community/Qwen4-35B-A3B-oQ8e-mtp.REAL",
+    "mlx-community/Huihui-Qwen4-35B-A3B-abliterated-oQ8e-mtp.REAL",
+]
 
 
+@pytest.mark.parametrize("model_id", QWEN4_MODELS)
 def test_qwen4_card_is_placeable_with_speculative_enabled(
-    monkeypatch,
+    monkeypatch, model_id: str
 ) -> None:
     monkeypatch.setenv("EXO_SPECULATIVE", "1")
-    card = ModelCard.model_validate(tomllib.loads(QWEN4_CARD.read_text()))
-    assert card.model_id == ModelId("mlx-community/Qwen4-35B-A3B-oQ8e-mtp.REAL")
+    path = (
+        Path(RESOURCES_DIR)
+        / "inference_model_cards"
+        / f"{model_id.replace('/', '--')}.toml"
+    )
+    card = ModelCard.model_validate(tomllib.loads(path.read_text()))
+    assert card.model_id == ModelId(model_id)
+    assert card.model_type == "qwen4_moe"
     assert card.n_layers == 40
     assert card.hidden_size == 2048
 
