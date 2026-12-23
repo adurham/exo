@@ -970,6 +970,10 @@ class Runner:
                 _n_results_this_cycle += 1
                 match result:
                     case CancelledResponse():
+                        # Said once, so the supervisor can forget the request
+                        # (upstream #2580)
+                        if task_id in self.active_tasks:
+                            self.send_task_status(task_id, TaskStatus.Cancelled)
                         finished.append(task_id)
                     case FinishedResponse():
                         self.send_task_status(task_id, TaskStatus.Complete)

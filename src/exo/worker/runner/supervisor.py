@@ -901,6 +901,23 @@ class RunnerSupervisor:
                     if isinstance(event, TaskAcknowledged):
                         self.pending.pop(event.task_id).set()
                         continue
+                    if isinstance(event, TaskStatusUpdated) and event.task_status in (
+                        TaskStatus.Cancelled,
+                        TaskStatus.Failed,
+                    ):
+                        # A cancelled or failed request is done with, as a completed one
+                        # is (upstream #2580). Kept in in_progress it stayed for good, and
+                        # the hang watchdog killed the healthy runner the next time the
+                        # lane was idle for longer than its timeout.
+                        self.in_progress.pop(event.task_id, None)
+                        self.completed.add(event.task_id)
+                        if event.task_status == TaskStatus.Cancelled:
+                            # For this supervisor only. The runner cancels a request
+                            # because the master cancelled or deleted it, so the cluster
+                            # learns nothing from this, and keeping it here leaves what
+                            # nodes send each other unchanged: a node with this change
+                            # can run next to one without it.
+                            continue
                     if (
                         isinstance(event, TaskStatusUpdated)
                         and event.task_status == TaskStatus.Complete
@@ -1058,6 +1075,20 @@ class RunnerSupervisor:
             return
         silent_for = time.monotonic() - self._last_event_monotonic
         if silent_for < HANG_TIMEOUT_SECONDS:
+            return
+        if isinstance(self.status, RunnerReady) and not self.pending:
+            # The runner says it is idle and has acknowledged everything it was sent, so
+            # it has nothing to report: silence is normal. What is left in in_progress is
+            # a request whose end it never reported, not work. A runner that never picks
+            # a request up still has it in `pending`, and one that hangs while generating
+            # is Running, so both are still caught below.
+            logger.warning(
+                f"Runner {self.bound_instance.bound_runner_id} is idle but "
+                f"{len(self.in_progress)} finished task(s) were still tracked as in "
+                "progress; forgetting them."
+            )
+            self.completed.update(self.in_progress)
+            self.in_progress.clear()
             return
         if self.sibling_loading is not None and self.sibling_loading():
             # A sibling runner is mid-model-load on this node: silence here is
