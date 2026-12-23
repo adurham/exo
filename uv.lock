@@ -28,9 +28,11 @@ members = [
     "exo-tools",
 ]
 overrides = [
-    { name = "llguidance", marker = "python_version < '0'" },
-    { name = "mlx-audio", marker = "python_version < '0'" },
-    { name = "opencv-python", marker = "python_version < '0'" },
+    { name = "llguidance", marker = "python_full_version < '0'" },
+    { name = "mlx", marker = "sys_platform == 'darwin'", git = "https://github.com/adurham/mlx.git?rev=a4d84b7fb7da69bcafac7ceff78cf1149bcd2f0b" },
+    { name = "mlx", marker = "sys_platform == 'linux'", specifier = "==0.32.4" },
+    { name = "mlx-audio", marker = "python_full_version < '0'" },
+    { name = "opencv-python", marker = "python_full_version < '0'" },
     { name = "starlette", specifier = ">=0.50.0,<0.51.0" },
 ]
 
@@ -461,7 +463,7 @@ build = [
 mlx = [
     { name = "mflux" },
     { name = "mlx", version = "0.32.4", source = { registry = "https://pypi.org/simple" }, marker = "sys_platform == 'linux'" },
-    { name = "mlx", version = "0.32.5.dev20261222+4b4479d3", source = { git = "https://github.com/adurham/mlx.git?branch=main#4b4479d3b973f9f4278e3d55079c3e6c9cd7854b" }, marker = "sys_platform != 'linux'" },
+    { name = "mlx", version = "0.34.0.dev20261222+a4d84b7f", source = { git = "https://github.com/adurham/mlx.git?rev=a4d84b7fb7da69bcafac7ceff78cf1149bcd2f0b#a4d84b7fb7da69bcafac7ceff78cf1149bcd2f0b" }, marker = "sys_platform != 'linux'" },
     { name = "mlx-lm" },
     { name = "mlx-vlm" },
     { name = "torch", version = "2.10.0", source = { registry = "https://pypi.org/simple" }, marker = "sys_platform != 'linux'" },
@@ -474,7 +476,7 @@ mlx = [
 mlx-cpu = [
     { name = "mflux" },
     { name = "mlx", version = "0.32.4", source = { registry = "https://pypi.org/simple" }, marker = "sys_platform == 'linux' and extra == 'extra-3-exo-mlx-cpu' or extra == 'extra-3-exo-mlx-cpu' and (extra == 'extra-3-exo-mlx-cuda12' or extra == 'extra-3-exo-mlx-cuda13' or extra == 'extra-3-exo-mlx-none') or extra == 'extra-3-exo-mlx-cuda12' and (extra == 'extra-3-exo-mlx-cuda13' or extra == 'extra-3-exo-mlx-none') or extra == 'extra-3-exo-mlx-cuda13' and extra == 'extra-3-exo-mlx-none'" },
-    { name = "mlx", version = "0.32.5.dev20261222+4b4479d3", source = { git = "https://github.com/adurham/mlx.git?branch=main#4b4479d3b973f9f4278e3d55079c3e6c9cd7854b" }, marker = "sys_platform != 'linux' and extra == 'extra-3-exo-mlx-cpu' or extra == 'extra-3-exo-mlx-cpu' and (extra == 'extra-3-exo-mlx-cuda12' or extra == 'extra-3-exo-mlx-cuda13' or extra == 'extra-3-exo-mlx-none') or extra == 'extra-3-exo-mlx-cuda12' and (extra == 'extra-3-exo-mlx-cuda13' or extra == 'extra-3-exo-mlx-none') or extra == 'extra-3-exo-mlx-cuda13' and extra == 'extra-3-exo-mlx-none'" },
+    { name = "mlx", version = "0.34.0.dev20261222+a4d84b7f", source = { git = "https://github.com/adurham/mlx.git?rev=a4d84b7fb7da69bcafac7ceff78cf1149bcd2f0b#a4d84b7fb7da69bcafac7ceff78cf1149bcd2f0b" }, marker = "sys_platform != 'linux' and extra == 'extra-3-exo-mlx-cpu' or extra == 'extra-3-exo-mlx-cpu' and (extra == 'extra-3-exo-mlx-cuda12' or extra == 'extra-3-exo-mlx-cuda13' or extra == 'extra-3-exo-mlx-none') or extra == 'extra-3-exo-mlx-cuda12' and (extra == 'extra-3-exo-mlx-cuda13' or extra == 'extra-3-exo-mlx-none') or extra == 'extra-3-exo-mlx-cuda13' and extra == 'extra-3-exo-mlx-none'" },
     { name = "mlx-cpu", marker = "sys_platform == 'linux'" },
     { name = "mlx-lm" },
     { name = "mlx-vlm" },
@@ -488,7 +490,7 @@ mlx-cpu = [
 mlx-cuda12 = [
     { name = "mflux" },
     { name = "mlx", version = "0.32.4", source = { registry = "https://pypi.org/simple" }, marker = "sys_platform == 'linux' and extra == 'extra-3-exo-mlx-cuda12' or extra == 'extra-3-exo-mlx-cpu' and (extra == 'extra-3-exo-mlx-cuda12' or extra == 'extra-3-exo-mlx-cuda13' or extra == 'extra-3-exo-mlx-none') or extra == 'extra-3-exo-mlx-cuda12' and (extra == 'extra-3-exo-mlx-cuda13' or extra == 'extra-3-exo-mlx-none') or extra == 'extra-3-exo-mlx-cuda13' and extra == 'extra-3-exo-mlx-none'" },
-    { name = "mlx", version = "0.32.5.dev20261222+4b4479d3", source = { git = "https://github.com/adurham/mlx.git?branch=main#4b4479d3b973f9f4278e3d55079c3e6c9cd7854b" }, marker = "sys_platform != 'linux' and extra == 'extra-3-exo-mlx-cuda12' or extra == 'extra-3-exo-mlx-cpu' and (extra == 'extra-3-exo-mlx-cuda12' or extra == 'extra-3-exo-mlx-cuda13' or extra == 'extra-3-exo-mlx-none') or extra == 'extra-3-exo-mlx-cuda12' and (extra == 'extra-3-exo-mlx-cuda13' or extra == 'extra-3-exo-mlx-none') or extra == 'extra-3-exo-mlx-cuda13' and extra == 'extra-3-exo-mlx-none'" },
+    { name = "mlx", version = "0.34.0.dev20261222+a4d84b7f", source = { git = "https://github.com/adurham/mlx.git?rev=a4d84b7fb7da69bcafac7ceff78cf1149bcd2f0b#a4d84b7fb7da69bcafac7ceff78cf1149bcd2f0b" }, marker = "sys_platform != 'linux' and extra == 'extra-3-exo-mlx-cuda12' or extra == 'extra-3-exo-mlx-cpu' and (extra == 'extra-3-exo-mlx-cuda12' or extra == 'extra-3-exo-mlx-cuda13' or extra == 'extra-3-exo-mlx-none') or extra == 'extra-3-exo-mlx-cuda12' and (extra == 'extra-3-exo-mlx-cuda13' or extra == 'extra-3-exo-mlx-none') or extra == 'extra-3-exo-mlx-cuda13' and extra == 'extra-3-exo-mlx-none'" },
     { name = "mlx-cuda-12", marker = "sys_platform == 'linux'" },
     { name = "mlx-lm" },
     { name = "mlx-vlm" },
@@ -503,7 +505,7 @@ mlx-cuda12 = [
 mlx-cuda13 = [
     { name = "mflux" },
     { name = "mlx", version = "0.32.4", source = { registry = "https://pypi.org/simple" }, marker = "sys_platform == 'linux' and extra == 'extra-3-exo-mlx-cuda13' or extra == 'extra-3-exo-mlx-cpu' and (extra == 'extra-3-exo-mlx-cuda12' or extra == 'extra-3-exo-mlx-cuda13' or extra == 'extra-3-exo-mlx-none') or extra == 'extra-3-exo-mlx-cuda12' and (extra == 'extra-3-exo-mlx-cuda13' or extra == 'extra-3-exo-mlx-none') or extra == 'extra-3-exo-mlx-cuda13' and extra == 'extra-3-exo-mlx-none'" },
-    { name = "mlx", version = "0.32.5.dev20261222+4b4479d3", source = { git = "https://github.com/adurham/mlx.git?branch=main#4b4479d3b973f9f4278e3d55079c3e6c9cd7854b" }, marker = "sys_platform != 'linux' and extra == 'extra-3-exo-mlx-cuda13' or extra == 'extra-3-exo-mlx-cpu' and (extra == 'extra-3-exo-mlx-cuda12' or extra == 'extra-3-exo-mlx-cuda13' or extra == 'extra-3-exo-mlx-none') or extra == 'extra-3-exo-mlx-cuda12' and (extra == 'extra-3-exo-mlx-cuda13' or extra == 'extra-3-exo-mlx-none') or extra == 'extra-3-exo-mlx-cuda13' and extra == 'extra-3-exo-mlx-none'" },
+    { name = "mlx", version = "0.34.0.dev20261222+a4d84b7f", source = { git = "https://github.com/adurham/mlx.git?rev=a4d84b7fb7da69bcafac7ceff78cf1149bcd2f0b#a4d84b7fb7da69bcafac7ceff78cf1149bcd2f0b" }, marker = "sys_platform != 'linux' and extra == 'extra-3-exo-mlx-cuda13' or extra == 'extra-3-exo-mlx-cpu' and (extra == 'extra-3-exo-mlx-cuda12' or extra == 'extra-3-exo-mlx-cuda13' or extra == 'extra-3-exo-mlx-none') or extra == 'extra-3-exo-mlx-cuda12' and (extra == 'extra-3-exo-mlx-cuda13' or extra == 'extra-3-exo-mlx-none') or extra == 'extra-3-exo-mlx-cuda13' and extra == 'extra-3-exo-mlx-none'" },
     { name = "mlx-cuda-13", marker = "sys_platform == 'linux'" },
     { name = "mlx-lm" },
     { name = "mlx-vlm" },
@@ -547,7 +549,7 @@ requires-dist = [
     { name = "hypercorn", specifier = ">=0.18.0" },
     { name = "loguru", specifier = ">=0.7.3" },
     { name = "mflux", marker = "extra == 'mlx'", git = "https://github.com/evanev7/mflux?branch=exo2" },
-    { name = "mlx", marker = "sys_platform == 'darwin' and extra == 'mlx'", git = "https://github.com/adurham/mlx.git?branch=main" },
+    { name = "mlx", marker = "sys_platform == 'darwin' and extra == 'mlx'", git = "https://github.com/adurham/mlx.git?rev=a4d84b7fb7da69bcafac7ceff78cf1149bcd2f0b" },
     { name = "mlx", marker = "sys_platform != 'darwin' and extra == 'mlx'", specifier = ">=0.32.3" },
     { name = "mlx-cpu", marker = "sys_platform == 'linux' and extra == 'mlx-cpu'", specifier = "==0.32.4" },
     { name = "mlx-cuda-12", marker = "sys_platform == 'linux' and extra == 'mlx-cuda12'", specifier = "==0.32.4" },
@@ -1325,7 +1327,7 @@ dependencies = [
     { name = "huggingface-hub" },
     { name = "matplotlib" },
     { name = "mlx", version = "0.32.4", source = { registry = "https://pypi.org/simple" }, marker = "sys_platform == 'linux'" },
-    { name = "mlx", version = "0.32.5.dev20261222+4b4479d3", source = { git = "https://github.com/adurham/mlx.git?branch=main#4b4479d3b973f9f4278e3d55079c3e6c9cd7854b" }, marker = "sys_platform != 'linux'" },
+    { name = "mlx", version = "0.34.0.dev20261222+a4d84b7f", source = { git = "https://github.com/adurham/mlx.git?rev=a4d84b7fb7da69bcafac7ceff78cf1149bcd2f0b#a4d84b7fb7da69bcafac7ceff78cf1149bcd2f0b" }, marker = "sys_platform != 'linux'" },
     { name = "numpy" },
     { name = "piexif" },
     { name = "pillow" },
@@ -1369,8 +1371,8 @@ wheels = [
 
 [[package]]
 name = "mlx"
-version = "0.32.5.dev20261222+4b4479d3"
-source = { git = "https://github.com/adurham/mlx.git?branch=main#4b4479d3b973f9f4278e3d55079c3e6c9cd7854b" }
+version = "0.34.0.dev20261222+a4d84b7f"
+source = { git = "https://github.com/adurham/mlx.git?rev=a4d84b7fb7da69bcafac7ceff78cf1149bcd2f0b#a4d84b7fb7da69bcafac7ceff78cf1149bcd2f0b" }
 resolution-markers = [
     "sys_platform == 'darwin'",
 ]
@@ -1425,7 +1427,7 @@ version = "0.32.3.dev0+g65d307210"
 source = { git = "https://github.com/adurham/mlx-lm.git?rev=65d3072105b1a7b19a361396a69fc4a5ee75b31b#65d3072105b1a7b19a361396a69fc4a5ee75b31b" }
 dependencies = [
     { name = "jinja2" },
-    { name = "mlx", version = "0.32.5.dev20261222+4b4479d3", source = { git = "https://github.com/adurham/mlx.git?branch=main#4b4479d3b973f9f4278e3d55079c3e6c9cd7854b" }, marker = "sys_platform != 'linux'" },
+    { name = "mlx", version = "0.34.0.dev20261222+a4d84b7f", source = { git = "https://github.com/adurham/mlx.git?rev=a4d84b7fb7da69bcafac7ceff78cf1149bcd2f0b#a4d84b7fb7da69bcafac7ceff78cf1149bcd2f0b" }, marker = "sys_platform != 'linux'" },
     { name = "numpy" },
     { name = "pillow" },
     { name = "protobuf" },
@@ -1445,7 +1447,7 @@ dependencies = [
     { name = "jinja2" },
     { name = "miniaudio" },
     { name = "mlx", version = "0.32.4", source = { registry = "https://pypi.org/simple" }, marker = "sys_platform == 'linux'" },
-    { name = "mlx", version = "0.32.5.dev20261222+4b4479d3", source = { git = "https://github.com/adurham/mlx.git?branch=main#4b4479d3b973f9f4278e3d55079c3e6c9cd7854b" }, marker = "sys_platform != 'linux'" },
+    { name = "mlx", version = "0.34.0.dev20261222+a4d84b7f", source = { git = "https://github.com/adurham/mlx.git?rev=a4d84b7fb7da69bcafac7ceff78cf1149bcd2f0b#a4d84b7fb7da69bcafac7ceff78cf1149bcd2f0b" }, marker = "sys_platform != 'linux'" },
     { name = "numpy" },
     { name = "pillow" },
     { name = "python-multipart" },

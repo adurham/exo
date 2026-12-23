@@ -83,13 +83,10 @@ members = ["rust/exo_rs", "bench", "tools"]
 [tool.uv.sources]
 exo-rs = { workspace = true }
 mlx = [
-  # darwin: our fork's main (upstream-refactored lib/jaccl layout + adurham perf
-  # work + ack-qp-isolated barrier). main == former wip/try-ack-qp-isolated-ported
-  # (same SHA as of 2026-05-29); pin tracks main now so future fork work flows in
-  # via `git push adurham main`. To switch back to Leo's fork, replace with:
-  # { git = "https://github.com/rltakashige/mlx-jaccl-fix-small-recv.git", branch = "address-rdma-gpu-locks", marker = "sys_platform == 'darwin'" }
+  # darwin: our fork, at the commit the `mlx` gitlink names (see mlx-lm below). This one is the head of its
+  # integrate/upstream-20261222; back to `branch = "main"` once main has it.
   # Linux: PyPI's wheels, as upstream (the CUDA build it used to come from didn't match mlx-cpu).
-  { git = "https://github.com/adurham/mlx.git", branch = "main", marker = "sys_platform == 'darwin'" },
+  { git = "https://github.com/adurham/mlx.git", rev = "a4d84b7fb7da69bcafac7ceff78cf1149bcd2f0b", marker = "sys_platform == 'darwin'" },
 ]
 # mlx-lm: our fork. The committed `mlx-lm` gitlink and the `uv.lock` pin must be the SAME sha
 # (src/exo/shared/tests/test_submodule_lock_pin_alignment.py checks it): start_cluster.sh installs
@@ -189,6 +186,11 @@ required-version = ">=0.8.6"
 prerelease = "allow"
 environments = ["sys_platform == 'darwin'", "sys_platform == 'linux'"]
 override-dependencies = [
+  # mflux 0.17.5 (image models) asks for mlx < 0.33; our fork's merged branch, for the Macs, calls itself 0.34.
+  # An override replaces every requirement on mlx, so Linux needs its line too (the version of the mlx-cpu and
+  # mlx-cuda extras above).
+  "mlx>=0.32.3; sys_platform == 'darwin'",
+  "mlx==0.32.4; sys_platform == 'linux'",
   "opencv-python; python_version < '0'",
   # mlx-vlm asks for these for its own server, structured output and audio, which exo doesn't
   # use. Its starlette 1 would replace the web stack that exo's API is tested with.
