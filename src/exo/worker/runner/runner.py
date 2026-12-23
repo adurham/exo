@@ -823,8 +823,13 @@ class Runner:
         # can even reach the engine, and the batched-prefill gate at
         # ``BatchGenerator.step()`` never sees ``len(queue) >= 2``.
         # Latency cost: ``EXO_BATCHED_PREFILL_RENDEZVOUS_MS`` added to c=1
-        # first-token times when batched prefill is on.
-        if EXO_DSV4_BATCHED_PREFILL and EXO_BATCHED_PREFILL_RENDEZVOUS_MS > 0:
+        # first-token times when batched prefill is on. So an engine that reads
+        # prompts one by one anyway (``batches_prefill`` False) does not wait.
+        if (
+            EXO_DSV4_BATCHED_PREFILL
+            and EXO_BATCHED_PREFILL_RENDEZVOUS_MS > 0
+            and getattr(self.generator, "batches_prefill", True)
+        ):
             rendezvous_deadline = (
                 time.monotonic() + EXO_BATCHED_PREFILL_RENDEZVOUS_MS / 1000.0
             )

@@ -383,11 +383,18 @@ def pick_pending_prefill(
     """Index of the pending prefill to advance next, or None when empty.
 
     ``entries`` are objects with ``request_class``, ``is_short`` and
-    ``queued_at`` attributes, in submission order.  Selection follows the
-    same order as ``PriorityTaskQueue.pop``: an aged background entry first
-    (waited longer than ``max_bg_wait_s``), then interactive (FIFO), then
-    short background, then long background.  With priority disabled (or an
-    empty list) this is plain FIFO (index 0)."""
+    ``queued_at`` attributes, in submission order.  The order is interactive,
+    then short background, then long background.  With priority disabled (or
+    an empty list) this is plain FIFO (index 0).
+
+    Of the interactive entries, the one with the fewest ``remaining_tokens``
+    is next: a chat turn of 3K new tokens must not wait for all of a cold 45K
+    prompt (39 s).
+
+    No entry waits longer than ``max_bg_wait_s`` for a chunk: then it is next,
+    interactive ones before background ones.  It gets one chunk, and its wait
+    starts again (``last_advanced``).  A background prompt that had waited once
+    used to get all chunks from then on, 6 minutes for 343K tokens."""
     if not entries:
         return None
     is_enabled = priority_enabled() if enabled is None else enabled
@@ -406,16 +413,22 @@ def pick_pending_prefill(
             short_idx.append(i)
         else:
             long_idx.append(i)
+
+    def last_served(idx: int) -> float:
+        queued_at = float(getattr(entries[idx], "queued_at", now))
+        return max(queued_at, float(getattr(entries[idx], "last_advanced", 0.0)))
+
     if wait_limit > 0:
-        aged: list[tuple[float, int]] = []
-        for idx in short_idx + long_idx:
-            queued_at = float(getattr(entries[idx], "queued_at", now))
-            if now - queued_at > wait_limit:
-                aged.append((queued_at, idx))
-        if aged:
-            return min(aged)[1]
+        for group in (interactive_idx, short_idx + long_idx):
+            aged = [(last_served(idx), idx) for idx in group]
+            aged = [(since, idx) for since, idx in aged if now - since > wait_limit]
+            if aged:
+                return min(aged)[1]
     if interactive_idx:
-        return interactive_idx[0]
+        return min(
+            interactive_idx,
+            key=lambda idx: int(getattr(entries[idx], "remaining_tokens", 0)),
+        )
     if short_idx:
         return short_idx[0]
     if long_idx:

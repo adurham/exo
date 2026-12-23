@@ -223,16 +223,18 @@ def test_interleave_deferral_gate() -> None:
     gen = _bare_generator()
     params = SimpleNamespace(request_class="background", stream=False)
 
-    # Nothing active: synchronous prefill stays the fast path.
-    assert (
-        gen._interleave_deferral(
-            task_params=params,
-            prompt_tokens_len=5000,
-            vision=None,
-            use_remote=False,
+    # Nothing active: synchronous prefill stays the fast path, for one chunk.
+    for uncached, deferred in ((10, None), (4096, None), (4097, ("background", False))):
+        assert (
+            gen._interleave_deferral(
+                task_params=params,
+                prompt_tokens_len=5000,
+                vision=None,
+                use_remote=False,
+                uncached_tokens=uncached,
+            )
+            == deferred
         )
-        is None
-    )
 
     gen._active_tasks = {1: _task("interactive", True)}
     assert gen._interleave_deferral(
@@ -277,3 +279,34 @@ def test_interleave_deferral_gate() -> None:
         )
         is None
     )
+
+
+def test_prompts_that_arrive_together_use_the_prefix_cache() -> None:
+    """The batched pass starts from empty caches: on one rank it must never run."""
+    gen = _bare_generator()
+    gen._set_fence_async_engine = lambda arm: None  # type: ignore[method-assign]
+    submitted: list[str] = []
+    gen.submit = lambda name: submitted.append(name) or len(submitted)  # type: ignore
+
+    def batched(tasks: object) -> list[int]:
+        raise AssertionError("read again from the first token")
+
+    gen._submit_batched_eligible = batched  # type: ignore[method-assign]
+    assert gen.interleaves_prefill
+    assert gen.submit_batched([("a",), ("b",)]) == [1, 2]  # type: ignore[list-item]
+    assert submitted == ["a", "b"]
+
+
+@pytest.mark.parametrize("ranks", [1, 2])
+def test_only_an_engine_that_batches_prompts_waits_for_them(
+    monkeypatch: pytest.MonkeyPatch, ranks: int
+) -> None:
+    from exo.worker.runner.llm_inference import batch_generator
+
+    monkeypatch.setattr(batch_generator, "EXO_DSV4_BATCHED_PREFILL", True)
+    engine = object.__new__(batch_generator.BatchGenerator)
+    engine._gen = _bare_generator()
+    engine._gen.group = SimpleNamespace(size=lambda: ranks)
+    assert engine.batches_prefill is (ranks > 1)
+    monkeypatch.setattr(batch_generator, "EXO_DSV4_BATCHED_PREFILL", False)
+    assert engine.batches_prefill is False

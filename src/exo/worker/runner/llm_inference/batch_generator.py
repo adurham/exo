@@ -541,6 +541,12 @@ class BatchGenerator(Engine):
             context_length=self.context_length,
         )
 
+    @property
+    def batches_prefill(self) -> bool:
+        """Whether prompts that arrive together are read in one batched pass, so that it
+        pays to wait for them. Not on one rank, see ``ExoBatchGenerator.submit_batched``."""
+        return EXO_DSV4_BATCHED_PREFILL and not self._gen.interleaves_prefill
+
     def warmup(self):
         self.check_for_cancel_every = warmup_inference(
             model=self.model,
@@ -818,7 +824,8 @@ class BatchGenerator(Engine):
         # sequential prefill, collapsing per-stream throughput to ~7.7 tok/s.
         # See ``ExoBatchGenerator.submit_batched`` for the heterogeneity
         # gating (bench-only, no vision, no remote prefill, no MTP/PP-spec).
-        if EXO_DSV4_BATCHED_PREFILL:
+        # Without it, the loop below starts them one by one.
+        if self.batches_prefill:
             # COLLECTIVE GATE. The batched-prefill branch issues a single TP
             # forward across the popped tasks (``_batched_start_task`` ->
             # ``submit_batched`` -> model all_reduce). Both ranks MUST enter

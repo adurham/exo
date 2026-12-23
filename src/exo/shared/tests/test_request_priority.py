@@ -250,9 +250,7 @@ class TestPriorityTaskQueue:
         assert q.pop() == "b"
 
 
-def _entry(
-    request_class: str, is_short: bool, queued_at: float
-) -> SimpleNamespace:
+def _entry(request_class: str, is_short: bool, queued_at: float) -> SimpleNamespace:
     return SimpleNamespace(
         request_class=request_class, is_short=is_short, queued_at=queued_at
     )
@@ -291,10 +289,54 @@ class TestPickPendingPrefill:
     def test_empty(self) -> None:
         assert rp.pick_pending_prefill([], now=1.0) is None
 
+    def test_the_interactive_prompt_with_the_fewest_new_tokens(self) -> None:
+        cold, turn = (_entry("interactive", False, t) for t in (0.0, 5.0))
+        cold.remaining_tokens, turn.remaining_tokens = 45_000, 3_000
+        assert rp.pick_pending_prefill([cold, turn], now=6.0) == 1
+        cold.remaining_tokens = 2_000  # it is nearly done
+        assert rp.pick_pending_prefill([cold, turn], now=6.0) == 0
+        turn.remaining_tokens = 2_000
+        assert rp.pick_pending_prefill([cold, turn], now=6.0) == 0
+
+    def test_short_prompts_do_not_hold_back_a_long_one(self) -> None:
+        """New short prompts all the time: the long one still gets its chunks."""
+        cold = _entry("interactive", False, 0.0)
+        cold.remaining_tokens = 45_000
+        chunks = []
+        for second in range(1, 100):
+            turn = _entry("interactive", False, float(second))
+            turn.remaining_tokens = 1_000
+            if rp.pick_pending_prefill([cold, turn], now=float(second)) == 0:
+                cold.last_advanced = float(second)
+                chunks.append(second)
+        assert chunks == [26, 52, 78]
+
+    def test_an_aged_background_prompt_gets_one_chunk_at_a_time(self) -> None:
+        """Not all of them, while the user's own turn waits."""
+        long = _entry("background", False, 0.0)
+        turn = _entry("interactive", False, 20.0)
+        chunks = []
+        for second in range(20, 80):
+            if rp.pick_pending_prefill([long, turn], now=float(second)) == 0:
+                long.last_advanced = float(second)
+                chunks.append(second)
+            else:
+                turn.last_advanced = float(second)
+        assert chunks == [26, 52, 78]
+
+    def test_of_two_that_waited_the_interactive_one_is_next(self) -> None:
+        entries = [
+            _entry("background", False, 0.0),
+            _entry("interactive", False, 5.0),
+        ]
+        assert rp.pick_pending_prefill(entries, now=40.0) == 1
+
 
 class TestChunkBudget:
     def test_idle_uses_full_step(self) -> None:
-        assert rp.choose_chunk_budget(4096, active_decoders=0, protect_decode=False) == (
+        assert rp.choose_chunk_budget(
+            4096, active_decoders=0, protect_decode=False
+        ) == (
             4096,
             1,
         )

@@ -178,6 +178,8 @@ def patch_out_mlx(monkeypatch: pytest.MonkeyPatch):
 
 
 class FakeExoBatchGenerator:
+    interleaves_prefill = False
+
     def __init__(self, *_args: object, **_kwargs: object) -> None:
         self._uid_counter = 0
         self._pending: dict[int, GenerationResponse] = {}

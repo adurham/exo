@@ -722,6 +722,13 @@ class _PendingInterleavedPrefill:
     is_short: bool
     prompt_tokens: int
     queued_at: float
+    last_advanced: float = 0.0  # when it got its last chunk
+
+    @property
+    def remaining_tokens(self) -> int:
+        """The prompt tokens that are not read yet, without the cached ones."""
+        total = getattr(self.driver, "num_tokens", self.prompt_tokens)
+        return int(total) - int(getattr(self.driver, "processed", 0))
 
 
 @dataclass
@@ -2354,6 +2361,11 @@ class ExoBatchGenerator:
         self._prefill_cancel_probe = probe
 
     # ── decode-during-prefill (EXO_DECODE_PER_PREFILL) ──────────────────
+    @property
+    def interleaves_prefill(self) -> bool:
+        """Whether prompts are read in chunks between the decode steps of others."""
+        return self._interleave_prefill_supported()
+
     def _interleave_prefill_supported(self) -> bool:
         """Whether this generator can defer a serial prefill into the
         chunked driver: single rank, no pipeline layers, no vision, no
@@ -2383,6 +2395,7 @@ class ExoBatchGenerator:
         prompt_tokens_len: int,
         vision: VisionResult | None,
         use_remote: bool,
+        uncached_tokens: int = 0,
     ) -> tuple[str, bool] | None:
         """Classify a submit() request for deferred interleaved prefill.
 
@@ -2394,9 +2407,16 @@ class ExoBatchGenerator:
         if vision is not None or use_remote:
             return None
         if not (self._active_tasks or getattr(self, "_pending_prefills", ())):
-            # Nothing is decoding: a synchronous prefill is just as fast and
-            # finishes in one step instead of one chunk per step() call.
-            return None
+            # Nothing is decoding: a synchronous prefill is just as fast. But the
+            # runner takes no other request before it ends (351 s for 269K tokens),
+            # so only a prompt of one chunk is read that way.
+            step = (
+                getattr(self._mlx_gen, "prefill_step_size", None)
+                or self.prefill_step_size
+                or 4096
+            )
+            if uncached_tokens <= step:
+                return None
         return classify_task(task_params, prompt_tokens_len)
 
     def _reserve_mlx_uid(self) -> int:
@@ -2455,6 +2475,7 @@ class ExoBatchGenerator:
             ]
             self._update_fence_arming()
             raise
+        entry.last_advanced = time.monotonic()
         if done:
             self._pending_prefills = [
                 p for p in self._pending_prefills if p is not entry
@@ -3109,6 +3130,7 @@ class ExoBatchGenerator:
             prompt_tokens_len=len(all_prompt_tokens),
             vision=vision,
             use_remote=use_remote,
+            uncached_tokens=len(prompt_tokens),
         )
         if deferral is not None:
             request_class, is_short = deferral
@@ -3238,19 +3260,11 @@ class ExoBatchGenerator:
             logger.info(f"submit_batched fallback gate-1: len(tasks)={len(tasks)}")
             return [self.submit(*t) for t in tasks]
 
-        # Decode-during-prefill: when another row is active (or already
-        # pending) and this engine is in single-rank interleaved-prefill mode,
-        # per-task submit() defers each prefill into the chunked driver.  A
-        # synchronous prefill_batched pass would block the decoding streams for
-        # the entire batch prefill, defeating that, so fall back to per-task
-        # submit() (priority-ordered by the pending-prefill picker).
-        if self._interleave_prefill_supported() and (
-            self._active_tasks or getattr(self, "_pending_prefills", ())
-        ):
-            logger.info(
-                "submit_batched: decode-during-prefill active -- falling back "
-                "to per-task submit()"
-            )
+        # On one rank, per-task submit() is better in every case. Prompts that are
+        # read together are not faster there, and the batched pass starts from
+        # empty caches (a chat with 267K of 269K tokens cached was read again for
+        # 351 s), stores no prompt for the next turn, and blocks all other requests.
+        if self._interleave_prefill_supported():
             return [self.submit(*t) for t in tasks]
 
         # 2026-08-06 bug #7 fix (Attempt 1 root cause, see
@@ -3452,9 +3466,10 @@ class ExoBatchGenerator:
                 )
             )
             # bench mode: ban EOS so length is the only stop signal — same as
-            # the existing submit() codepath at line 1097.
-            eos_ids = eos_ids_from_tokenizer(self.tokenizer)
-            lp_list = [ban_token_ids(eos_ids)] + lp_list
+            # submit(). Only there: any other request must be able to end.
+            if task_params.bench:
+                eos_ids = eos_ids_from_tokenizer(self.tokenizer)
+                lp_list = [ban_token_ids(eos_ids)] + lp_list
             logits_processors_list.append(lp_list)
 
             max_tokens_list.append(task_params.max_output_tokens or MAX_TOKENS)
