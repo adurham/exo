@@ -9,8 +9,8 @@ import mlx.nn as nn
 # Ensure we can import from mlx-lm
 import sys
 sys.path.insert(0, os.path.join(os.path.dirname(__file__), "..", "mlx-lm"))
-from mlx_lm.models.switch_layers import BatchedSwitchGLU
-from mlx_lm.models.activations import swiglu
+from mlx_lm.layers.moe import BatchedSwitchGLU
+from mlx_lm.layers.common import swiglu
 
 # --- Production Configuration ---
 HIDDEN = 4096

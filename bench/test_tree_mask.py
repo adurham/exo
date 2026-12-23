@@ -48,7 +48,7 @@ class _FakeCache:
 
     def make_mask(self, N: int, window_size=None, return_array: bool = False):
         # Mirrors RotatingKVCache.make_mask for N>1.
-        from mlx_lm.models.base import create_causal_mask
+        from mlx_lm.layers.attention import create_causal_mask
         ws = window_size or self.max_size
         offset = min(self.max_size - 1, self.offset)
         return create_causal_mask(N, offset, window_size=ws)

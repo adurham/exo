@@ -7,6 +7,7 @@ import time
 from collections.abc import AsyncGenerator
 from typing import Any
 
+from exo.api.collected_response import GenerationFailedError, request_error
 from exo.api.phase_marks import mark as mark_phase
 from exo.api.phase_marks import snapshot_and_clear as snapshot_phase_marks
 from exo.api.types import (
@@ -27,6 +28,7 @@ from exo.api.types import (
     Usage,
 )
 from exo.download.download_utils import create_http_session
+from exo.shared.request_errors import generation_error_code
 from exo.shared.request_priority import CLASS_HEADER, VALID_CLASSES, class_from_header
 from exo.shared.types.chunks import (
     ErrorChunk,
@@ -48,7 +50,12 @@ from exo.shared.types.text_generation import (
 
 def _slim_input_enabled() -> bool:
     """``EXO_API_SLIM_INPUT``: carry the conversation once (in ``chat_template_messages``), not twice. Read per request (one env lookup)."""
-    return os.environ.get("EXO_API_SLIM_INPUT", "").strip().lower() in ("1", "true", "yes", "on")
+    return os.environ.get("EXO_API_SLIM_INPUT", "").strip().lower() in (
+        "1",
+        "true",
+        "yes",
+        "on",
+    )
 
 
 def extract_base64_from_data_url(data_url: str) -> Base64Image:
@@ -235,14 +242,18 @@ async def chat_request_to_text_generation(
                     "content": multimodal_content,
                 }
                 if msg.reasoning_content is not None:
-                    multimodal_msg["reasoning_content"] = normalize_reasoning_pad(msg.reasoning_content)
+                    multimodal_msg["reasoning_content"] = normalize_reasoning_pad(
+                        msg.reasoning_content
+                    )
                 chat_template_messages.append(multimodal_msg)
                 continue
             msg_copy = msg.model_copy(update={"content": content})
 
             dumped: dict[str, Any] = msg_copy.model_dump(exclude_none=True)
             if "reasoning_content" in dumped:
-                dumped["reasoning_content"] = normalize_reasoning_pad(dumped["reasoning_content"])
+                dumped["reasoning_content"] = normalize_reasoning_pad(
+                    dumped["reasoning_content"]
+                )
             chat_template_messages.append(dumped)
 
     resolved_effort, resolved_thinking = resolve_reasoning_params(
@@ -383,11 +394,15 @@ async def generate_chat_stream(
                 # Carry the canonical code when the engine emitted one (e.g.
                 # ``context_length_exceeded``); fall back to the status-number
                 # code for an ordinary failure. The message is always emitted.
+                message = chunk.error_message or "Internal server error"
                 error_response = ErrorResponse(
-                    error=ErrorInfo(
-                        message=chunk.error_message or "Internal server error",
+                    error=request_error(message)
+                    or ErrorInfo(
+                        message=message,
                         type="InternalServerError",
-                        code=chunk.error_code if chunk.error_code is not None else 500,
+                        code=chunk.error_code
+                        if chunk.error_code is not None
+                        else generation_error_code(chunk.error_message) or 500,
                     )
                 )
                 yield f"data: {error_response.model_dump_json(exclude_none=True)}\n\n"
@@ -494,7 +509,7 @@ async def collect_chat_response(
     model: str | None = None
     finish_reason: FinishReason | None = None
     loop_cause: Any | None = None
-    error_message: str | None = None
+    error: ErrorChunk | None = None
     last_usage: Usage | None = None
 
     async for chunk in chunk_stream:
@@ -503,7 +518,7 @@ async def collect_chat_response(
                 continue
 
             case ErrorChunk():
-                error_message = chunk.error_message or "Internal server error"
+                error = chunk
                 break
 
             case TokenChunk():
@@ -540,8 +555,8 @@ async def collect_chat_response(
                 )
                 finish_reason = chunk.finish_reason
 
-    if error_message is not None:
-        raise ValueError(error_message)
+    if error is not None:
+        raise GenerationFailedError(error.error_message or "Internal server error")
 
     combined_text = "".join(text_parts)
     combined_thinking = "".join(thinking_parts) if thinking_parts else None

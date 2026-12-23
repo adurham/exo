@@ -44,17 +44,7 @@ import pytest
 from mlx_lm.models.llama import Model as LlamaModel
 from mlx_lm.models.llama import ModelArgs
 
-from exo.worker.engines.mlx.auto_parallel import (
-    PipelineFirstLayer,
-    PipelineLastLayer,
-    _set_layers,
-    clear_prefill_sends,
-    flush_prefill_sends,
-    get_inner_model,
-    get_layers,
-    set_pipeline_prefill,
-    set_pipeline_queue_sends,
-)
+from exo.worker.engines.mlx.auto_parallel import _set_layers
 from exo.worker.engines.mlx.pp_batched_correctness import (
     _MLX_CALL_LOCK,
     SimPipelineTransport,
@@ -71,6 +61,16 @@ from exo.worker.engines.mlx.pp_metaframe import (
     install_metaframed_pipeline_layers,
     recv_metaframe,
     send_metaframe,
+)
+from exo.worker.engines.mlx.sharding.pipeline import (
+    PipelineFirstLayer,
+    PipelineLastLayer,
+    clear_prefill_sends,
+    flush_prefill_sends,
+    get_inner_model,
+    get_layers,
+    set_pipeline_prefill,
+    set_pipeline_queue_sends,
 )
 
 # Tight tolerance — both sides pay the identical bf16 transport cast
@@ -105,6 +105,9 @@ def _seeded_model() -> LlamaModel:
         params,
     )
     model.update(new_params)
+    # As models run on the cluster: metaframes always carry bfloat16, the plain transport
+    # rounds only what JACCL can't send (float16), so a float32 model would differ by that
+    model.set_dtype(mx.bfloat16)
     mx.eval(model.parameters())
     return model
 

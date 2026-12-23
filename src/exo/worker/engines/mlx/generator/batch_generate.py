@@ -70,6 +70,8 @@ from exo.worker.engines.mlx.generator.remote_prefill import (
     remote_prefill,
     should_use_remote_prefill,
 )
+from exo.worker.engines.mlx.model_layout import text_transformer
+from exo.worker.engines.mlx.models.registry import keeps_think_tags, model_type_of
 from exo.worker.engines.mlx.phase_marks import runner_phase_marks
 from exo.worker.engines.mlx.sampling import card_sampling_values, resolve_sampling
 from exo.worker.engines.mlx.speculative.qwen4_mtp import is_qwen4_moe_model
@@ -89,6 +91,7 @@ from exo.worker.engines.mlx.vision import (
     prepare_vision,
 )
 from exo.worker.runner.bootstrap import logger
+from exo.worker.runner.context_length import check_context_length
 
 if TYPE_CHECKING:
     from exo.worker.engines.mlx.pp_batched_decode_glue import (
@@ -782,6 +785,8 @@ class ExoBatchGenerator:
     default_presence_penalty: float | None = None
     default_repetition_penalty: float | None = None
     default_frequency_penalty: float | None = None
+    # The longest context the model takes; 0 if unknown
+    context_length: int = 0
 
     _mlx_gen: MlxBatchGenerator = field(init=False)
     _active_tasks: dict[int, _EngineTask] = field(default_factory=dict, init=False)
@@ -990,8 +995,7 @@ class ExoBatchGenerator:
                         )
                     except Exception as e:
                         logger.warning(
-                            f"Failed to init Qwen4 MTP speculative: {e}. "
-                            "Falling back."
+                            f"Failed to init Qwen4 MTP speculative: {e}. Falling back."
                         )
                     self._mlx_gen = (
                         qwen4_gen
@@ -1215,12 +1219,12 @@ class ExoBatchGenerator:
                     # model-load time, regardless of which rank this
                     # is -- both sides of the exchange must run or the
                     # other blocks forever on its own recv.
-                    from exo.worker.engines.mlx.auto_parallel import (
-                        get_inner_model,
-                        get_layers,
-                    )
                     from exo.worker.engines.mlx.pp_batched_decode_glue import (
                         exchange_prefill_peer_layer_count,
+                    )
+                    from exo.worker.engines.mlx.sharding.pipeline import (
+                        get_inner_model,
+                        get_layers,
                     )
 
                     local_layer_count = len(get_layers(get_inner_model(self.model)))
@@ -2330,7 +2334,9 @@ class ExoBatchGenerator:
         Pending interleaved prefills count as active: their chunk forwards run
         between decode steps, so the c=1 async fence must stay disarmed."""
         limit = max(1, int(os.environ.get("EXO_DSV4_FENCE_ASYNC_C2", "0") or "0") or 1)
-        in_flight = len(self._active_tasks) + len(getattr(self, "_pending_prefills", ()))
+        in_flight = len(self._active_tasks) + len(
+            getattr(self, "_pending_prefills", ())
+        )
         self._set_fence_async_engine(
             1 <= in_flight <= limit and not self._pp_spec_active
         )
@@ -2406,8 +2412,7 @@ class ExoBatchGenerator:
 
     def _active_decoder_classes(self) -> list[str]:
         return [
-            request_class_of(state.task_params)
-            for state in self._active_tasks.values()
+            request_class_of(state.task_params) for state in self._active_tasks.values()
         ]
 
     def _advance_interleaved_prefill(self) -> None:
@@ -2475,9 +2480,10 @@ class ExoBatchGenerator:
 
         with T("submit.encode_prompt"):
             all_prompt_tokens = encode_prompt(self.tokenizer, prompt)
-            all_prompt_tokens = fix_unmatched_think_end_tokens(
-                all_prompt_tokens, self.tokenizer
-            )
+            if not keeps_think_tags(task_params, model_type_of(self.model)):
+                all_prompt_tokens = fix_unmatched_think_end_tokens(
+                    all_prompt_tokens, self.tokenizer
+                )
         # Round-11 b3 (tokenized): delta since b2 template_rendered.
         runner_phase_marks.mark("tokenized_ms")
 
@@ -2509,6 +2515,10 @@ class ExoBatchGenerator:
         if vision is not None:
             all_prompt_tokens = vision.prompt_tokens
             media_regions = vision.media_regions
+        # Before any work on a request the model can't take (and any collective)
+        check_context_length(
+            len(all_prompt_tokens), task_params.max_output_tokens, self.context_length
+        )
 
         is_bench = task_params.bench
 
@@ -2905,7 +2915,8 @@ class ExoBatchGenerator:
                 logits_processors: list[Callable[[mx.array, mx.array], mx.array]] = (
                     make_logits_processors(
                         repetition_penalty=_rp,
-                        repetition_context_size=task_params.repetition_context_size or 20,
+                        repetition_context_size=task_params.repetition_context_size
+                        or 20,
                         presence_penalty=_resolved["presence_penalty"],
                         presence_context_size=task_params.presence_context_size or 20,
                         frequency_penalty=_resolved["frequency_penalty"],
@@ -2923,7 +2934,9 @@ class ExoBatchGenerator:
                         think_start_id=safe_think_token_id(
                             self.tokenizer, "think_start_id"
                         ),
-                        think_end_id=safe_think_token_id(self.tokenizer, "think_end_id"),
+                        think_end_id=safe_think_token_id(
+                            self.tokenizer, "think_end_id"
+                        ),
                         budget_tokens=min(
                             int(max_tokens * _REASONING_BUDGET_FRACTION),
                             _REASONING_BUDGET_MAX_TOKENS,
@@ -3180,7 +3193,6 @@ class ExoBatchGenerator:
                     # chunk; the planner needs them to size chunk 0.
                     media_regions=media_regions,
                 )
-
 
         return finish_submit(_prefill_tps, _prefill_tokens, cache_snapshots)
 
@@ -3721,7 +3733,7 @@ class ExoBatchGenerator:
             # object on every single access. _install_spec_layers used to
             # be called with `inner = getattr(self.model, "language_model",
             # self.model)` (= self.model itself here, since no
-            # language_model attr exists), so `inner.layers` resolved to
+            # language_model attr existed), so `inner.layers` resolved to
             # that disposable property-computed slice -- mutating it had
             # ZERO effect on the model's real, persistent layer list.
             # SpecPipelineFirstLayer/SpecPipelineLastLayer were correctly
@@ -3730,11 +3742,9 @@ class ExoBatchGenerator:
             # forward pass never called them -- confirmed via unconditional
             # canary prints in both classes' __call__ that never fired
             # despite _install_spec_layers appearing to succeed. Resolve
-            # one level deeper (mirroring pp_speculation.py's own
-            # `inner_model = getattr(inner, "model", inner)` pattern) so
-            # this mutates the actual persistent `.layers` list.
-            inner = getattr(self.model, "language_model", self.model)
-            inner_model = getattr(inner, "model", inner)
+            # the transformer itself (as pp_speculation.py does) so this
+            # mutates the actual persistent `.layers` list.
+            inner_model: Any = text_transformer(self.model)
             _spec_first, _spec_last = _install_spec_layers(inner_model)
             # DEFENSIVE RESET (2026-07-20, jaccl transport-fault root
             # cause): _spec_first/_spec_last are the SAME persistent
@@ -5380,9 +5390,7 @@ class ExoBatchGenerator:
             # reserved uid is simply skipped).  Must happen before the
             # mlx-lm remove() below, which has nothing to find for this uid.
             if pending_prefills and any(p.uid == uid for p in pending_prefills):
-                self._pending_prefills = [
-                    p for p in pending_prefills if p.uid != uid
-                ]
+                self._pending_prefills = [p for p in pending_prefills if p.uid != uid]
                 pending_prefills = self._pending_prefills
                 self._interleave_decode_steps = 0
                 self._update_fence_arming()

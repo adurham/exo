@@ -21,6 +21,10 @@ from typing import Any, cast
 
 import numpy as np
 
+#: The ``model_type`` this engine renders its prompts as. Its chat format is the DeepSeek-V4 encoder's (the Vision-Exp one), which the engine was built, measured and parked with. exo also has
+#: DeepSeek's own V4.1 encoder now (``models/deepseek_v41``, for the generic MLX path), and picks an encoder by model id when it isn't told the type: "deepseek-v4.1" would silently get that one, a
+#: different prompt text for every request, and no parked conversation would match its prefix again.
+PROMPT_MODEL_TYPE = "deepseek_v4"
 #: Added tokens after which a segment may end (DeepSeek-V4 chat format).
 _MARKERS = ("<｜end▁of▁sentence｜>", "<｜User｜>", "<｜Assistant｜>")
 #: Cached token ids across all segments (~4 bytes each): 16M tokens = 64 MB, about 30 conversations' worth of fresh text.

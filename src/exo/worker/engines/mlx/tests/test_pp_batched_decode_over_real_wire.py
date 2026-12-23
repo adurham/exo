@@ -38,11 +38,7 @@ import mlx.utils
 from mlx_lm.models.llama import Model as LlamaModel
 from mlx_lm.models.llama import ModelArgs
 
-from exo.worker.engines.mlx.auto_parallel import (
-    _set_layers,
-    get_inner_model,
-    get_layers,
-)
+from exo.worker.engines.mlx.auto_parallel import _set_layers
 from exo.worker.engines.mlx.pp_batched_correctness import (
     _MLX_CALL_LOCK,
     SimPipelineTransport,
@@ -65,6 +61,7 @@ from exo.worker.engines.mlx.pp_scheduler_wire import (
     send_evict_message,
     send_step_message,
 )
+from exo.worker.engines.mlx.sharding.pipeline import get_inner_model, get_layers
 
 _RECV_TIMEOUT_SECONDS = 30.0
 

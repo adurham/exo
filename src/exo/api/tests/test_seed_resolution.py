@@ -13,7 +13,7 @@ degenerate draw with probability 1 (the 2026-07-27 hard_eval
 empty-content failure loop, 7/21 trials).
 
 Contract pinned here (mirrors _ensure_seed for image generation):
-``_send_text_generation_with_images`` resolves a random seed at admission
+``_start_text`` resolves a random seed at admission
 when the client sent none, and preserves an explicit client seed exactly —
 including 0, which a careless ``task.seed or 42`` silently replaced.
 """
@@ -22,7 +22,6 @@ import pytest
 
 from exo.api.main import API
 from exo.shared.types.common import ModelId
-from exo.shared.types.tasks import TextGeneration
 from exo.shared.types.text_generation import (
     InputMessage,
     InputMessageContent,
@@ -30,14 +29,14 @@ from exo.shared.types.text_generation import (
 )
 
 
-def _make_api_with_send_capture() -> tuple[API, list[TextGeneration]]:
+def _make_api_with_send_capture() -> tuple[API, list[TextGenerationTaskParams]]:
     api = object.__new__(API)
-    sent: list[TextGeneration] = []
+    sent: list[TextGenerationTaskParams] = []
 
-    async def _fake_send(command: TextGeneration) -> None:
-        sent.append(command)
+    async def _fake_start(task_params: TextGenerationTaskParams) -> None:
+        sent.append(task_params)
 
-    api._send = _fake_send  # pyright: ignore[reportPrivateUsage, reportAttributeAccessIssue]
+    api._start = _fake_start  # pyright: ignore[reportPrivateUsage, reportAttributeAccessIssue]
     return api, sent
 
 
@@ -52,26 +51,23 @@ def _task_params(seed: int | None) -> TextGenerationTaskParams:
 @pytest.mark.anyio
 async def test_seedless_request_gets_random_seed_resolved_at_admission() -> None:
     api, sent = _make_api_with_send_capture()
-    command = await api._send_text_generation_with_images(_task_params(seed=None))  # pyright: ignore[reportPrivateUsage]
-    resolved = command.task_params.seed
+    await api._start_text(_task_params(seed=None))  # pyright: ignore[reportPrivateUsage]
+    (params,) = sent
+    resolved = params.seed
     assert resolved is not None, (
         "A seedless request must leave admission with a resolved seed — "
         "otherwise the engine's fixed-42 fallback makes generation "
         "deterministic and client retries replay the same degenerate draw."
     )
     assert 0 <= resolved <= 2**32 - 1
-    assert sent, "command must still be dispatched"
 
 
 @pytest.mark.anyio
 async def test_two_seedless_requests_get_different_seeds() -> None:
-    api, _ = _make_api_with_send_capture()
-    seeds: set[int | None] = set()
+    api, sent = _make_api_with_send_capture()
     for _ in range(8):
-        command = await api._send_text_generation_with_images(  # pyright: ignore[reportPrivateUsage]
-            _task_params(seed=None)
-        )
-        seeds.add(command.task_params.seed)
+        await api._start_text(_task_params(seed=None))  # pyright: ignore[reportPrivateUsage]
+    seeds = {params.seed for params in sent}
     assert len(seeds) > 1, (
         "Consecutive seedless requests must not share one seed — retries "
         "need genuinely fresh draws."
@@ -80,14 +76,14 @@ async def test_two_seedless_requests_get_different_seeds() -> None:
 
 @pytest.mark.anyio
 async def test_explicit_seed_is_preserved_exactly() -> None:
-    api, _ = _make_api_with_send_capture()
-    command = await api._send_text_generation_with_images(_task_params(seed=7))  # pyright: ignore[reportPrivateUsage]
-    assert command.task_params.seed == 7
+    api, sent = _make_api_with_send_capture()
+    await api._start_text(_task_params(seed=7))  # pyright: ignore[reportPrivateUsage]
+    assert [params.seed for params in sent] == [7]
 
 
 @pytest.mark.anyio
 async def test_explicit_seed_zero_is_preserved_not_replaced() -> None:
     """Seed 0 is a valid client choice — guards the ``seed or 42`` bug class."""
-    api, _ = _make_api_with_send_capture()
-    command = await api._send_text_generation_with_images(_task_params(seed=0))  # pyright: ignore[reportPrivateUsage]
-    assert command.task_params.seed == 0
+    api, sent = _make_api_with_send_capture()
+    await api._start_text(_task_params(seed=0))  # pyright: ignore[reportPrivateUsage]
+    assert [params.seed for params in sent] == [0]

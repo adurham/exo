@@ -3,10 +3,11 @@ from collections.abc import Generator
 from typing import Annotated, Any, Literal, get_args
 from uuid import uuid4
 
-from pydantic import BaseModel, Field, field_validator
+from pydantic import BaseModel, Field, field_validator, model_validator
 
+from exo.routing.wire import DeviceOnOtherVersion
 from exo.shared.models.model_cards import ModelCard, ModelId
-from exo.shared.types.common import CommandId, NodeId
+from exo.shared.types.common import CommandId, DeploymentId, NodeId
 from exo.shared.types.memory import Memory
 from exo.shared.types.text_generation import (
     ReasoningDialect,
@@ -40,9 +41,8 @@ class ErrorInfo(BaseModel):
     message: str
     type: str
     param: str | None = None
-    # int for HTTP-status failures (the historical shape); str for a canonical
-    # OpenAI structured code such as ``context_length_exceeded``. Clients read
-    # this key either way.
+    # The HTTP status, or for a generation that failed, a stable code saying why (as
+    # OpenAI's "context_length_exceeded"): see GenerationErrorCode
     code: int | str
 
 
@@ -314,9 +314,9 @@ class ChatCompletionRequest(BaseModel):
     # prefix cache is over its session cap. Used by Hermes to tag background aux
     # calls (e.g. context compression) so they never evict a live conversation.
     service_tier: str | None = None
-    # Opaque client-supplied correlation id. Echoed verbatim into
-    # /state under tasks[...].task_params.correlation_id as soon as the
-    # master indexes the task -- before prefill, and therefore before the
+    # Opaque client-supplied correlation id. Listed with the request's
+    # CommandId at GET /_exo/serving ("correlationIds") as soon as the request
+    # is handed to its instance -- before prefill, and therefore before the
     # first streamed chunk carries the CommandId. Lets a client identify
     # its own in-flight request (and so cancel it) mid-prefill. Not
     # interpreted by exo and not required to be unique.
@@ -361,8 +361,17 @@ class PlaceInstanceParams(BaseModel):
     min_nodes: int = 1
 
 
+class DeploymentConstraints(BaseModel):
+    """What the user fixed when launching: the model is only ever placed again with these.
+    Without them, a model that loses a device may come back on fewer devices."""
+
+    min_nodes: int = Field(default=1, ge=1)
+    pinned_nodes: list[NodeId] = []
+
+
 class CreateInstanceParams(BaseModel):
     instance: Instance
+    constraints: DeploymentConstraints | None = None
 
 
 class PlacementPreview(BaseModel):
@@ -387,6 +396,15 @@ class CreateInstanceResponse(BaseModel):
     message: str
     command_id: CommandId
     model_card: ModelCard
+    # The launched model: DELETE /instance/{deployment_id} stops it, even while it waits to
+    # be placed again
+    deployment_id: DeploymentId
+
+
+class ResumeDeploymentResponse(BaseModel):
+    message: str
+    command_id: CommandId
+    deployment_id: DeploymentId
 
 
 class DeleteInstanceResponse(BaseModel):
@@ -481,8 +499,7 @@ class BenchImageGenerationTaskParams(ImageGenerationTaskParams):
 class ImageEditsTaskParams(BaseModel):
     """Internal task params for image-editing requests."""
 
-    image_data: str = ""  # Base64-encoded image (empty when using chunked transfer)
-    total_input_chunks: int = 0
+    image_data: str = ""  # Base64-encoded image, sent inline to the nodes that run it
     prompt: str
     model: str
     n: int | None = 1
@@ -543,9 +560,28 @@ class ImageListResponse(BaseModel, frozen=True):
     data: list[ImageListItem]
 
 
+class DevicesOnOtherVersionsResponse(FrozenModel):
+    """Devices this node hears on the network, under its cluster name, that can't join the
+    cluster because they run another version of exo"""
+
+    # This node's
+    wire_version: int
+    build_id: str
+    devices: list[DeviceOnOtherVersion]
+
+
 class StartDownloadParams(FrozenModel):
+    """What to download to a node: a shard, or a model from the catalogue in whole."""
+
     target_node_id: NodeId
-    shard_metadata: ShardMetadata
+    shard_metadata: ShardMetadata | None = None
+    model_id: ModelId | None = None
+
+    @model_validator(mode="after")
+    def _one_of_shard_or_model(self) -> "StartDownloadParams":
+        if (self.shard_metadata is None) == (self.model_id is None):
+            raise ValueError("give exactly one of shard_metadata and model_id")
+        return self
 
 
 class StartDownloadResponse(FrozenModel):

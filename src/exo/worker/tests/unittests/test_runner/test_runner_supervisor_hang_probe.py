@@ -27,7 +27,7 @@ import pytest
 
 from exo.shared.models.model_cards import ModelId
 from exo.shared.types.common import CommandId, NodeId
-from exo.shared.types.events import Event
+from exo.shared.types.events import Event, RunnerEvent
 from exo.shared.types.tasks import Task, TaskId, TextGeneration
 from exo.shared.types.text_generation import (
     InputMessage,
@@ -82,7 +82,7 @@ async def _make_supervisor() -> RunnerSupervisor:
     event_sender, _event_receiver = channel[Event]()
     task_sender, _ = mp_channel[Task]()
     cancel_sender, _ = mp_channel[TaskId]()
-    _, ev_recv = mp_channel[Event | RunnerTerminationError]()
+    _, ev_recv = mp_channel[RunnerEvent | RunnerTerminationError]()
 
     bound_instance: BoundInstance = get_bound_mlx_ring_instance(
         instance_id=InstanceId("instance-hangprobe"),
@@ -100,7 +100,6 @@ async def _make_supervisor() -> RunnerSupervisor:
         bound_instance=bound_instance,
         runner_process=proc,
         _runner_stdio_handler=handler,
-        initialize_timeout=400,
         _ev_recv=ev_recv,
         _task_sender=task_sender,
         _event_sender=event_sender,

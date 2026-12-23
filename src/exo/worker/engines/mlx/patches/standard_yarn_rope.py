@@ -1,7 +1,7 @@
 import math
 
 import mlx.core as mx
-from mlx_lm.models import rope_utils
+from mlx_lm.layers import rope as rope_utils
 
 _original_YarnRoPE_init = rope_utils.YarnRoPE.__init__  # noqa: N816
 _original_initialize_rope = rope_utils.initialize_rope

@@ -32,8 +32,8 @@ import mlx.core as mx
 import mlx.nn as nn
 
 sys.path.insert(0, str(Path(__file__).resolve().parent.parent / "mlx-lm"))
+from mlx_lm.layers.attention import MultiLinear  # noqa: E402
 from mlx_lm.models.deepseek_v4 import _sparse_pooled_attention  # noqa: E402
-from mlx_lm.models.mla import MultiLinear  # noqa: E402
 
 # ─────────────────── production config (DeepSeek-V4-Flash-0731) ───────────────────
 HIDDEN = 4096

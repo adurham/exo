@@ -8,7 +8,7 @@ the call dropping. See dsml_encoding.py and model_output_parsers.py.
 
 import json
 
-from exo.worker.engines.mlx.vendor.dsml_encoding import (
+from exo.worker.engines.mlx.models.deepseek_v3.dsml_encoding import (
     DSML_TOKEN,
     parse_sentinelless_tool_call,
 )

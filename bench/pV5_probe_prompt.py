@@ -59,7 +59,9 @@ except Exception as e:
     print("[3] template render FAILED:", type(e).__name__, e)
 
 try:
-    from exo.worker.engines.mlx.vendor.deepseek_v4_encoding import encode_messages as v4enc
+    from exo.worker.engines.mlx.models.deepseek_v4.encoding import (
+        encode_messages as v4enc,
+    )
     v4 = v4enc(messages=TURNS, thinking_mode="chat")
     print("[4] vendored V4 encoder render:", repr(v4[:700]))
     print("[4] identical to checkpoint template:", v4 == p_tmpl)
@@ -68,10 +70,9 @@ except Exception as e:
 
 # --- 5. image expansion ---------------------------------------------------
 import mlx.core as mx  # noqa: E402
-from PIL import Image  # noqa: E402
-
 from mlx_lm.models.deepseek_v41 import image_processor as mip  # noqa: E402
 from mlx_lm.models.deepseek_v41 import vision as mv  # noqa: E402
+from PIL import Image  # noqa: E402
 
 arr = np.random.default_rng(11).integers(0, 256, (240, 320, 3), dtype=np.uint8)
 buf = io.BytesIO()
@@ -106,6 +107,7 @@ if imgs:
 
 blk = tower.build_image_block(img)
 import mlx.core as mx  # noqa: E402
+
 mx.eval(blk)
 print("[5] image block:", blk.shape, blk.dtype)
 
@@ -119,8 +121,9 @@ print("[5] merged span nonzero rows:", int((np.abs(span).sum(axis=1) > 0).sum())
 print("[5] outside-span max|v|:", float(np.abs(np.delete(m[0], slice(img.start, img.start + len(img.types)), axis=0)).max()))
 
 # --- 6. TokenizerWrapper surface -----------------------------------------
-from mlx_lm.tokenizer_utils import TokenizerWrapper  # noqa: E402
 import inspect  # noqa: E402
+
+from mlx_lm.tokenizer_utils import TokenizerWrapper  # noqa: E402
 
 print("[6] TokenizerWrapper attrs:",
       [a for a in ("eos_token_ids", "think_start", "think_end", "has_thinking",

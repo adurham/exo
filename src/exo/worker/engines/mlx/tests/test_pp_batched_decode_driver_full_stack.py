@@ -44,11 +44,7 @@ import mlx.utils
 from mlx_lm.models.llama import Model as LlamaModel
 from mlx_lm.models.llama import ModelArgs
 
-from exo.worker.engines.mlx.auto_parallel import (
-    _set_layers,
-    get_inner_model,
-    get_layers,
-)
+from exo.worker.engines.mlx.auto_parallel import _set_layers
 from exo.worker.engines.mlx.pp_batched_cache_router import merge_request_caches
 from exo.worker.engines.mlx.pp_batched_correctness import (
     _MLX_CALL_LOCK,
@@ -65,6 +61,7 @@ from exo.worker.engines.mlx.pp_batched_decode_layers import (
     BatchedMetaFramedPipelineLastLayer,
     batch_step_scope,
 )
+from exo.worker.engines.mlx.sharding.pipeline import get_inner_model, get_layers
 
 _RECV_TIMEOUT_SECONDS = 30.0
 

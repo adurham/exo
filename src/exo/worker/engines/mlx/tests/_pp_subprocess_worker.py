@@ -135,11 +135,7 @@ def main() -> int:
         sys.path.insert(0, "src")
         from typing import Any, cast
 
-        from exo.worker.engines.mlx.auto_parallel import (
-            _set_layers,
-            get_inner_model,
-            get_layers,
-        )
+        from exo.worker.engines.mlx.auto_parallel import _set_layers
         from exo.worker.engines.mlx.pp_batched_decode_layers import (
             BatchedMetaFramedPipelineFirstLayer,
             BatchedMetaFramedPipelineLastLayer,
@@ -152,6 +148,7 @@ def main() -> int:
             recv_step_message,
             send_step_message,
         )
+        from exo.worker.engines.mlx.sharding.pipeline import get_inner_model, get_layers
 
         inner = get_inner_model(cast(nn.Module, cast(Any, model)))
         layers = get_layers(inner)

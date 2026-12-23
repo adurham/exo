@@ -7,13 +7,13 @@ def _make_layer_pair():
     with no real model/group -- enough to exercise _configure_layers'
     flag-reset behavior without touching distributed machinery or a
     real forward pass (this test never calls __call__)."""
-    from exo.worker.engines.mlx.auto_parallel import (
-        PipelineFirstLayer,
-        PipelineLastLayer,
-    )
     from exo.worker.engines.mlx.pp_speculation import (
         SpecPipelineFirstLayer,
         SpecPipelineLastLayer,
+    )
+    from exo.worker.engines.mlx.sharding.pipeline import (
+        PipelineFirstLayer,
+        PipelineLastLayer,
     )
 
     def _identity_layer(x: mx.array, *a: object, **kw: object) -> mx.array:

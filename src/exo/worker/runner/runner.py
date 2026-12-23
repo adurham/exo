@@ -28,7 +28,7 @@ from exo.shared.types.chunks import Chunk
 from exo.shared.types.common import CommandId
 from exo.shared.types.events import (
     ChunkGenerated,
-    Event,
+    RunnerEvent,
     RunnerStatusUpdated,
     TaskAcknowledged,
     TaskStatusUpdated,
@@ -117,7 +117,7 @@ class Runner:
         self,
         bound_instance: BoundInstance,
         builder: Builder,
-        event_sender: MpSender[Event],
+        event_sender: MpSender[RunnerEvent],
         task_receiver: MpReceiver[Task],
     ):
         self.event_sender = event_sender
@@ -433,7 +433,10 @@ class Runner:
         st = getattr(self, "_shutdown_state", None)
         if st is None or not st.park or not st.requested or st.signal_time is None:
             return False
-        return time.monotonic() >= st.signal_time + self._shutdown_budget_or_default().drain_s
+        return (
+            time.monotonic()
+            >= st.signal_time + self._shutdown_budget_or_default().drain_s
+        )
 
     def _abort_inflight_for_shutdown(self) -> None:
         """§G3 step 3 (runner side): the drain timed out — fail the in-flight
@@ -714,8 +717,12 @@ class Runner:
         import gc
 
         gc.collect()
-        self.send_task_status(task.task_id, TaskStatus.Complete)
-        self.update_status(RunnerShutdown())
+        try:
+            self.send_task_status(task.task_id, TaskStatus.Complete)
+            self.update_status(RunnerShutdown())
+        except ClosedResourceError:
+            # The supervisor stops listening as soon as it has the acknowledgement
+            self.current_status = RunnerShutdown()
 
     def submit_generation(self, task: GenerationTask):
         assert isinstance(self.generator, Engine)
@@ -749,11 +756,7 @@ class Runner:
                 label, bool(getattr(params, "stream", False))
             )
             prompt_tokens: int | None = None
-            if (
-                label == ""
-                and resolved != "interactive"
-                and small_prompt_tokens() > 0
-            ):
+            if label == "" and resolved != "interactive" and small_prompt_tokens() > 0:
                 estimator = getattr(self.generator, "count_prompt_tokens", None)
                 if callable(estimator):
                     try:
@@ -765,9 +768,7 @@ class Runner:
         return result
 
     def _running_class_pairs(self) -> list[tuple[str, bool]]:
-        return [
-            self._task_class_and_short(task) for task in self.active_tasks.values()
-        ]
+        return [self._task_class_and_short(task) for task in self.active_tasks.values()]
 
     def _queue_deferred_task(self, task: GenerationTask) -> None:
         resolved, is_short = self._task_class_and_short(task)
@@ -970,6 +971,9 @@ class Runner:
                 _n_results_this_cycle += 1
                 match result:
                     case CancelledResponse():
+                        # Said once, so the supervisor can forget the request
+                        if task_id in self.active_tasks:
+                            self.send_task_status(task_id, TaskStatus.Cancelled)
                         finished.append(task_id)
                     case FinishedResponse():
                         self.send_task_status(task_id, TaskStatus.Complete)

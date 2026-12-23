@@ -8,6 +8,7 @@ from exo.metrics.metrics import (
     refresh_cluster_gauges,
     render_latest,
     set_is_master,
+    set_requests_in_flight,
 )
 
 __all__ = [
@@ -20,4 +21,5 @@ __all__ = [
     "refresh_cluster_gauges",
     "render_latest",
     "set_is_master",
+    "set_requests_in_flight",
 ]

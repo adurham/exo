@@ -415,11 +415,12 @@ def test_card_image_token_id_matches_the_tokenizer(encoder_config):
     from pathlib import Path
 
     from exo.shared.constants import RESOURCES_DIR
-    from exo.worker.engines.mlx.vendor.deepseek_v4_encoding import IMAGE_PLACEHOLDER
+    from exo.worker.engines.mlx.models.deepseek_v4.encoding import IMAGE_PLACEHOLDER
 
     card_path = (
         Path(str(RESOURCES_DIR))
         / "inference_model_cards"
+        / "deepseek_v4"
         / "deepseek-ai--DeepSeek-V4-Flash-Vision-Exp.toml"
     )
     card = tomllib.loads(card_path.read_text())

@@ -39,17 +39,10 @@ from exo.shared.types.text_generation import (
 from exo.shared.types.worker.runner_response import (
     GenerationResponse,
 )
-from exo.worker.engines.mlx.auto_parallel import (
-    PipelineFirstLayer,
-    PipelineLastLayer,
-    clear_prefill_sends,
-    flush_prefill_sends,
-    set_pipeline_prefill,
-    set_pipeline_queue_sends,
-)
 from exo.worker.engines.mlx.cache import (
     CacheSnapshot,
     KVPrefixCache,
+    copy_snapshot_entry,
     encode_prompt,
     has_non_kv_caches,
     make_kv_cache,
@@ -68,6 +61,9 @@ from exo.worker.engines.mlx.generator.remote_prefill import (
     remote_prefill,
     should_use_remote_prefill,
 )
+from exo.worker.engines.mlx.model_layout import text_transformer
+from exo.worker.engines.mlx.models.deepseek_v4.model import DeepseekV4Cache
+from exo.worker.engines.mlx.models.registry import keeps_think_tags, model_type_of
 from exo.worker.engines.mlx.pp_cancel import (
     abort_prefill_chunk_boundary_if_requested,
 )
@@ -87,7 +83,15 @@ from exo.worker.engines.mlx.prefill_chunking import (
     plan_prefill_chunks,
 )
 from exo.worker.engines.mlx.sampling import card_sampling_values, resolve_sampling
-from exo.worker.engines.mlx.types import KVCacheType, Model
+from exo.worker.engines.mlx.sharding.pipeline import (
+    PipelineFirstLayer,
+    PipelineLastLayer,
+    clear_prefill_sends,
+    flush_prefill_sends,
+    set_pipeline_prefill,
+    set_pipeline_queue_sends,
+)
+from exo.worker.engines.mlx.types import KVCacheType, Model, SnapshotCache
 from exo.worker.engines.mlx.utils_mlx import (
     apply_chat_template,
     fix_unmatched_think_end_tokens,
@@ -103,6 +107,7 @@ from exo.worker.engines.mlx.vision import (
     prepare_vision,
 )
 from exo.worker.runner.bootstrap import logger
+from exo.worker.runner.context_length import check_context_length
 
 # Re-exported from `remote_prefill`, which now owns the whole remote-routing
 # rule (threshold + the vision exclusion) in one place. Kept as a module
@@ -386,9 +391,10 @@ def patch_embed_tokens(
     # window are never out-of-range, which would mean this splice's window
     # doesn't actually cover the caller's image span (a real caller bug,
     # not an expected sentinel).
-    _num_embeddings = getattr(
-        original_embed, "num_embeddings", None
-    ) or original_embed.weight.shape[0]  # type: ignore
+    _num_embeddings = (
+        getattr(original_embed, "num_embeddings", None)
+        or original_embed.weight.shape[0]
+    )  # type: ignore
 
     def _assert_text_in_range(ids: mx.array, where: str) -> None:
         if ids.size == 0:
@@ -1211,8 +1217,16 @@ def prefill(
                 assert pre_gen is not None
                 if pre_gen.states[i] is not None:
                     cache[i] = deepcopy(pre_gen.states[i])  # type: ignore
+            elif has_ssm and isinstance(c, (DeepseekV4Cache, SnapshotCache)):
+                # Upstream's model families: caches that can only go back to a snapshot
+                assert pre_gen is not None
+                restored = copy_snapshot_entry(pre_gen.states[i])
+                if restored is not None:
+                    cache[i] = restored  # type: ignore
             else:
-                assert not isinstance(c, (ArraysCache, RotatingKVCache))
+                assert not isinstance(
+                    c, (ArraysCache, RotatingKVCache, DeepseekV4Cache, SnapshotCache)
+                )
                 c.trim(_trim_n)
 
     elapsed = time.perf_counter() - start_time
@@ -1314,9 +1328,7 @@ class LocalChunkedPrefill:
         self.cache = cache
         self.group = group
         self.on_prefill_progress = on_prefill_progress
-        self.distributed_prompt_progress_callback = (
-            distributed_prompt_progress_callback
-        )
+        self.distributed_prompt_progress_callback = distributed_prompt_progress_callback
         if prefill_step_size is None:
             prefill_step_size = int(os.environ.get("EXO_PREFILL_STEP_SIZE", "4096"))
         self.prefill_step_size = max(1, int(prefill_step_size))
@@ -1329,7 +1341,9 @@ class LocalChunkedPrefill:
         self.start_time = time.perf_counter()
         self._chunk_idx = 0
         self._started = False
-        self._clear_interval = int(os.environ.get("EXO_PREFILL_CLEAR_CACHE_INTERVAL", "1"))
+        self._clear_interval = int(
+            os.environ.get("EXO_PREFILL_CLEAR_CACHE_INTERVAL", "1")
+        )
         self._result: tuple[float, int, list[CacheSnapshot]] | None = None
         # Mirror prefill()'s outer setup for the non-pipeline branch. Both are
         # no-ops on a single-rank model without pipeline layers.
@@ -2203,6 +2217,7 @@ def warmup_inference(
     warmup_prompt = apply_chat_template(
         tokenizer=tokenizer,
         task_params=warmup_task_params,
+        model_type=model_type_of(model),
     )
 
     tokens_generated = 0
@@ -2237,14 +2252,12 @@ def warmup_inference(
         # the model group's data QP carries ONLY all_sums. Required by the
         # jaccl reliable-optimistic path's standing recv pool, and correct
         # hygiene regardless (matches agree_on_tasks / mx_min_int).
-        check_for_cancel_every = int(
-            mx.max(
-                mx.distributed.all_gather(
-                    mx.array([check_for_cancel_every]),
-                    group=get_coord_group(group),
-                )
-            ).item()
+        gathered = mx.distributed.all_gather(
+            mx.array([check_for_cancel_every]), group=get_coord_group(group)
         )
+        # On the CPU before the GPU max (see PipelineLastLayer)
+        mx.eval(gathered)
+        check_for_cancel_every = int(mx.max(gathered).item())
 
     logger.info(
         f"runner checking for cancellation every {check_for_cancel_every} tokens"
@@ -2527,6 +2540,7 @@ def mlx_generate(
     instance_presence_penalty: float | None = None,
     instance_repetition_penalty: float | None = None,
     instance_frequency_penalty: float | None = None,
+    context_length: int = 0,
 ) -> Generator[GenerationResponse]:
     # Ensure that generation stats only contains peak memory for this generation
     mx.reset_peak_memory()
@@ -2542,7 +2556,8 @@ def mlx_generate(
 
     # Encode prompt once at the top and fix unmatched think tags
     all_prompt_tokens = encode_prompt(tokenizer, prompt)
-    all_prompt_tokens = fix_unmatched_think_end_tokens(all_prompt_tokens, tokenizer)
+    if not keeps_think_tags(task, model_type_of(model)):
+        all_prompt_tokens = fix_unmatched_think_end_tokens(all_prompt_tokens, tokenizer)
     min_prefix_hit_length = max(1000, system_prompt_token_count(task, tokenizer))
 
     # prepare_vision() itself now handles vision_processor being None (e.g.
@@ -2568,6 +2583,8 @@ def mlx_generate(
     if vision is not None:
         all_prompt_tokens = vision.prompt_tokens
     media_regions: list[MediaRegion] = vision.media_regions if vision else []
+    # Before any work on a request the model can't take (and any collective)
+    check_context_length(len(all_prompt_tokens), task.max_output_tokens, context_length)
 
     # Do not use the prefix cache if we are trying to do benchmarks.
     is_bench = task.bench
@@ -2796,8 +2813,7 @@ def mlx_generate(
             logger.info(f"PP spec: get_pipeline_info returned {pp_info}")
             if pp_info is not None:
                 pp_rank, pp_world_size, pp_group = pp_info
-                inner = getattr(model, "language_model", model)
-                _install_spec_layers(inner)
+                _install_spec_layers(text_transformer(model))  # type: ignore
 
                 # Prefill draft cache with tail of prompt (rank 0 only, instant — no PP needed)
                 # The draft model uses a RotatingKVCache, so only recent tokens matter.

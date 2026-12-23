@@ -1,162 +1,287 @@
-# pyright: reportUnusedFunction=false, reportAny=false
-"""Tests that a worker-side TaskStatus.Failed transition surfaces to the
-HTTP client waiting on that command's stream, rather than hanging it
-forever (see API._fail_stream_for_task's own docstring for the full
-incident this closes -- confirmed on real 2-node hardware 2026-08-08:
-a jaccl transport reconnect correctly failed the task at the worker
-level, but the client that submitted the request never received a
-response because TaskStatusUpdated(Failed) was previously never
-translated into either an ErrorChunk or a queue close)."""
+# pyright: reportPrivateUsage=false, reportAny=false
+"""adurham fork: a request its runner reports as Failed ends, for the client waiting on it, with an
+error that says so.
 
+Our runners can fail a request and carry on: when the link between the ranks faults they reconnect
+it and drop the requests in flight, so that the model stays loaded (Runner.handle_generation_tasks).
+All they say of those requests is TaskStatus.Failed. On two real nodes (2026-08-08) nothing passed
+that on, and the client waited for good.
+
+Neither the master nor the API sees that status now: the supervisor of the output node's runner
+takes it and ends the request's stream (exo.worker.serving). Upstream's runners never report a
+request as Failed, so upstream has no test of this."""
+
+import contextlib
+import json
+from collections.abc import Callable
+from typing import cast
 from unittest.mock import MagicMock
 
+import anyio
+import httpx
+import pytest
+from fastapi import FastAPI
+
 from exo.api.main import API
-from exo.api.types import ImageGenerationTaskParams
-from exo.shared.types.chunks import ErrorChunk
-from exo.shared.types.common import CommandId, ModelId
-from exo.shared.types.state import State
-from exo.shared.types.tasks import ImageGeneration, TaskStatus, TextGeneration
-from exo.shared.types.text_generation import (
-    InputMessage,
-    InputMessageContent,
-    TextGenerationTaskParams,
+from exo.api.serving_client import ServeStream
+from exo.routing.tests.fake_membership import FakeMembership
+from exo.shared.request_errors import MODEL_FAILED
+from exo.shared.types.chunks import Chunk, ErrorChunk, TokenChunk
+from exo.shared.types.common import CommandId, NodeId
+from exo.shared.types.events import RunnerEvent, RunnerStatusUpdated, TaskStatusUpdated
+from exo.shared.types.tasks import (
+    LoadModel,
+    Shutdown,
+    StartWarmup,
+    Task,
+    TaskId,
+    TaskStatus,
+    TextGeneration,
 )
+from exo.shared.types.text_generation import TextGenerationTaskParams
 from exo.shared.types.worker.instances import InstanceId
+from exo.shared.types.worker.runners import RunnerId, RunnerReady
+from exo.utils.channels import MpSender, mp_channel
+from exo.worker.engines.base import Builder, Engine
+from exo.worker.runner.runner import Runner
+from exo.worker.tests.serving_cluster import MODEL, ServingCluster, serving_cluster
+from exo.worker.tests.unittests.conftest import get_bound_mlx_ring_instance
+
+API_NODE = NodeId("api")
 
 
-def _make_api_with_state(state: State) -> API:
-    """Create a minimal API instance with pre-set state."""
+def fail(cluster: ServingCluster, task_id: TaskId) -> None:
+    """Every rank's runner drops the request, reports it Failed, and carries on"""
+    assert cluster.agreement is not None
+    cluster.agreement._end(task_id, TaskStatus.Failed)
+
+
+async def read(
+    stream: ServeStream, after_three: Callable[[], None] | None = None
+) -> list[Chunk]:
+    """The request's chunks, calling `after_three` on the third"""
+    received: list[Chunk] = []
+    with anyio.fail_after(10):
+        async with contextlib.aclosing(stream.chunks()) as chunks:
+            async for chunk in chunks:
+                received.append(chunk)
+                if len(received) == 3 and after_three is not None:
+                    after_three()
+    return received
+
+
+def texts(chunks: list[Chunk]) -> list[str]:
+    return [chunk.text for chunk in chunks if isinstance(chunk, TokenChunk)]
+
+
+def errors(chunks: list[Chunk]) -> list[str]:
+    return [chunk.error_message for chunk in chunks if isinstance(chunk, ErrorChunk)]
+
+
+def forgotten(cluster: ServingCluster) -> bool:
+    """No rank has a request left, nor a stream for one"""
+    return not any(
+        rank.supervisor.in_progress or rank.supervisor._outputs
+        for rank in cluster.ranks
+    )
+
+
+def carrying_on(cluster: ServingCluster) -> bool:
+    return not any(rank.supervisor.stopping for rank in cluster.ranks)
+
+
+@pytest.mark.parametrize("kind", ["text", "image"])
+async def test_a_failed_request_ends_with_one_error_and_is_forgotten(kind: str) -> None:
+    async with serving_cluster(2, tokens=1000) as cluster:
+        client = cluster.clients[API_NODE]
+        task = cluster.task() if kind == "text" else cluster.image_task()
+        stream = await client.open(task, cluster.instance)
+        chunks = await read(stream, lambda: fail(cluster, task.task_id))
+
+        assert errors(chunks) == [MODEL_FAILED]
+        assert isinstance(chunks[-1], ErrorChunk)
+        assert chunks[-1].finish_reason == "error"
+        assert client.streams() == []
+        await cluster.settled(lambda: forgotten(cluster))
+        assert carrying_on(cluster)
+
+
+def api_of(cluster: ServingCluster) -> API:
     api = object.__new__(API)
-    api.state = state
-    api._text_generation_queues = {}  # pyright: ignore[reportPrivateUsage]
-    api._image_generation_queues = {}  # pyright: ignore[reportPrivateUsage]
+    api.app = FastAPI()
+    api.state = cluster.state
+    api.membership = FakeMembership(API_NODE, *cluster.rank_nodes)
+    api._serving = cluster.clients[API_NODE]
+    api._trace_ranks = {}
+    api._setup_exception_handlers()
+    api.app.post("/v1/chat/completions", response_model=None)(api.chat_completions)
+    api.app.post("/v1/images/generations", response_model=None)(api.image_generations)
     return api
 
 
-def _make_text_gen_task(
-    instance_id: InstanceId,
-    command_id: CommandId,
-    *,
-    task_status: TaskStatus = TaskStatus.Failed,
-    error_message: str | None = "jaccl transport fault",
-) -> TextGeneration:
-    return TextGeneration(
-        instance_id=instance_id,
-        command_id=command_id,
-        task_status=task_status,
-        error_message=error_message,
-        task_params=TextGenerationTaskParams(
-            model=ModelId("test-model"),
-            input=[InputMessage(role="user", content=InputMessageContent("hello"))],
+@pytest.mark.parametrize("stream", [True, False], ids=["streamed", "whole"])
+@pytest.mark.parametrize(
+    ("path", "body", "code"),
+    [
+        (
+            "/v1/chat/completions",
+            {"messages": [{"role": "user", "content": "hi"}]},
+            "model_failed",
         ),
-    )
+        # Image replies carry no codes of exo's
+        ("/v1/images/generations", {"prompt": "a cat", "partial_images": 1}, 500),
+    ],
+    ids=["text", "image"],
+)
+async def test_the_client_of_a_failed_request_is_told(
+    path: str, body: dict[str, object], code: str | int, stream: bool
+) -> None:
+    async with serving_cluster(2, tokens=1000) as cluster:
+
+        async def fail_it() -> None:
+            await cluster.settled(lambda: all(cluster.in_progress().values()))
+            fail(cluster, cluster.in_progress()[cluster.rank_nodes[0]][0])
+
+        cluster.start_soon(fail_it)
+        api = httpx.ASGITransport(app=api_of(cluster).app)
+        with anyio.fail_after(10):
+            async with httpx.AsyncClient(transport=api, base_url="http://exo") as http:
+                reply = await http.post(
+                    path, json={"model": MODEL, "stream": stream, **body}
+                )
+
+    answer = reply.text
+    if stream:
+        events = [line for line in answer.splitlines() if line.startswith("data: ")]
+        assert events[-1] == "data: [DONE]"
+        answer = events[-2].removeprefix("data: ")
+    assert reply.status_code == (200 if stream else 500)
+    error = cast(dict[str, dict[str, object]], json.loads(answer))["error"]
+    assert (error["message"], error["code"]) == (MODEL_FAILED, code)
 
 
-def test_fail_stream_sends_error_chunk_and_closes_text_generation_queue() -> None:
-    """A Failed TextGeneration task pushes an ErrorChunk to the waiting
-    client's stream, then closes and evicts the queue -- matching the real
-    incident this fix closes (client was previously left awaiting a chunk
-    that would never arrive)."""
-    instance_id = InstanceId("inst-1")
-    command_id = CommandId("cmd-1")
-    task = _make_text_gen_task(instance_id, command_id)
+async def test_a_failed_request_leaves_the_others_alone() -> None:
+    async with serving_cluster(2, tokens=50) as cluster:
+        client = cluster.clients[API_NODE]
+        failing = cluster.task("one")
+        failing_stream = await client.open(failing, cluster.instance)
+        other_stream = await client.open(cluster.task("two"), cluster.instance)
+        failed: list[Chunk] = []
 
-    state = State(tasks={task.task_id: task})
-    api = _make_api_with_state(state)
+        async def read_failing() -> None:
+            failed.extend(
+                await read(failing_stream, lambda: fail(cluster, failing.task_id))
+            )
 
-    sender = MagicMock()
-    api._text_generation_queues[command_id] = sender  # pyright: ignore[reportPrivateUsage]
+        cluster.start_soon(read_failing)
+        others = await read(other_stream)
 
-    api._fail_stream_for_task(task.task_id)  # pyright: ignore[reportPrivateUsage]
-
-    sender.send_nowait.assert_called_once()
-    (sent_chunk,) = sender.send_nowait.call_args.args
-    assert isinstance(sent_chunk, ErrorChunk)
-    assert sent_chunk.error_message == "jaccl transport fault"
-    assert sent_chunk.finish_reason == "error"
-
-    sender.close.assert_called_once()
-    assert command_id not in api._text_generation_queues  # pyright: ignore[reportPrivateUsage]
+        await cluster.settled(lambda: errors(failed) == [MODEL_FAILED])
+        assert texts(others) == [f"t{index} " for index in range(50)]
+        assert errors(others) == []
 
 
-def test_fail_stream_sends_error_chunk_and_closes_image_generation_queue() -> None:
-    """Same behavior for a Failed ImageGeneration task."""
-    instance_id = InstanceId("inst-img")
-    command_id = CommandId("cmd-img")
-    task = ImageGeneration(
-        instance_id=instance_id,
-        command_id=command_id,
-        task_status=TaskStatus.Failed,
-        error_message="runner crashed mid-generation",
-        task_params=ImageGenerationTaskParams(prompt="a cat", model="test-model"),
-    )
+@pytest.mark.parametrize("noticed", [True, False])
+async def test_a_request_that_fails_once_its_client_has_left_harms_nothing(
+    noticed: bool,
+) -> None:
+    """A request runs on after its client left, until every rank has its cancellation. The
+    supervisor finds the stream closed when it next has a chunk for it (`noticed`), or not until
+    it reports the failure. It must not take that for the end of the runner's own events: it would
+    stop a runner that is fine, and the model would be loaded again."""
+    # A request whose prompt is still being read has no chunks
+    interval = 0.01 if noticed else 60
+    async with serving_cluster(2, tokens=1000, token_interval=interval) as cluster:
+        client = cluster.clients[API_NODE]
+        output, peer = cluster.ranks
+        task = cluster.task()
+        stream = await client.open(task, cluster.instance)
+        cluster.freeze(peer.node_id)  # The cancellation doesn't reach it
+        stream.cancel()
+        await cluster.settled(
+            lambda: (
+                not cluster.hosts[output.node_id].open_requests()
+                and bool(output.supervisor._outputs) is not noticed
+            )
+        )
+        assert task.task_id in output.supervisor.in_progress
 
-    state = State(tasks={task.task_id: task})
-    api = _make_api_with_state(state)
+        fail(cluster, task.task_id)
+        await cluster.settled(lambda: forgotten(cluster))
+        cluster.wake(peer.node_id)
 
-    sender = MagicMock()
-    api._image_generation_queues[command_id] = sender  # pyright: ignore[reportPrivateUsage]
-
-    api._fail_stream_for_task(task.task_id)  # pyright: ignore[reportPrivateUsage]
-
-    sender.send_nowait.assert_called_once()
-    (sent_chunk,) = sender.send_nowait.call_args.args
-    assert isinstance(sent_chunk, ErrorChunk)
-    assert sent_chunk.error_message == "runner crashed mid-generation"
-
-    sender.close.assert_called_once()
-    assert command_id not in api._image_generation_queues  # pyright: ignore[reportPrivateUsage]
-
-
-def test_fail_stream_ignores_unrelated_commands() -> None:
-    """Failing one task does NOT touch another command's still-open stream."""
-    instance_id = InstanceId("inst-1")
-    failed_command_id = CommandId("cmd-failed")
-    other_command_id = CommandId("cmd-keep")
-    failed_task = _make_text_gen_task(instance_id, failed_command_id)
-    other_task = _make_text_gen_task(
-        instance_id,
-        other_command_id,
-        task_status=TaskStatus.Running,
-        error_message=None,
-    )
-
-    state = State(
-        tasks={failed_task.task_id: failed_task, other_task.task_id: other_task}
-    )
-    api = _make_api_with_state(state)
-
-    other_sender = MagicMock()
-    api._text_generation_queues[other_command_id] = other_sender  # pyright: ignore[reportPrivateUsage]
-
-    api._fail_stream_for_task(failed_task.task_id)  # pyright: ignore[reportPrivateUsage]
-
-    other_sender.send_nowait.assert_not_called()
-    other_sender.close.assert_not_called()
-    assert other_command_id in api._text_generation_queues  # pyright: ignore[reportPrivateUsage]
+        assert carrying_on(cluster)
+        assert cluster.agreement is not None
+        cluster.agreement.token_interval = 0
+        after = await client.open(cluster.task("next"), cluster.instance)
+        assert len(texts(await read(after))) == 1000
 
 
-def test_fail_stream_is_a_noop_when_no_stream_is_open() -> None:
-    """If the client already disconnected (no queue registered), failing
-    the task must not raise -- just a no-op."""
-    instance_id = InstanceId("inst-1")
-    command_id = CommandId("cmd-1")
-    task = _make_text_gen_task(instance_id, command_id)
+async def test_the_failure_of_a_request_the_supervisor_doesnt_have_harms_nothing() -> (
+    None
+):
+    async with serving_cluster(2, tokens=20) as cluster:
+        stream = await cluster.clients[API_NODE].open(cluster.task(), cluster.instance)
+        chunks = await read(stream, lambda: fail(cluster, TaskId("not one of its own")))
 
-    state = State(tasks={task.task_id: task})
-    api = _make_api_with_state(state)
-
-    # No queue registered for command_id -- must not raise.
-    api._fail_stream_for_task(task.task_id)  # pyright: ignore[reportPrivateUsage]
-
-    assert command_id not in api._text_generation_queues  # pyright: ignore[reportPrivateUsage]
+        assert texts(chunks) == [f"t{index} " for index in range(20)]
+        assert errors(chunks) == []
+        assert carrying_on(cluster)
 
 
-def test_fail_stream_is_a_noop_for_unknown_task_id() -> None:
-    """An unknown task_id (already evicted from state) must not raise."""
-    from exo.shared.types.tasks import TaskId
+def test_a_runner_reports_what_it_drops_to_reconnect_a_link_as_failed() -> None:
+    """Where the failures above come from: two requests are in flight as the link faults"""
+    instance_id, runner_id = InstanceId(), RunnerId()
+    requests = [
+        TextGeneration(
+            command_id=CommandId(),
+            instance_id=instance_id,
+            task_params=TextGenerationTaskParams(model=MODEL, input=[]),
+        )
+        for _ in range(2)
+    ]
+    engine = MagicMock(spec=Engine, group=MagicMock())
+    engine.idle_tick_seconds.return_value = None
+    engine.reset_after_reconnect = MagicMock(return_value=requests)
 
-    state = State(tasks={})
-    api = _make_api_with_state(state)
+    def step() -> list[object]:
+        if engine.submit.call_count < len(requests):
+            return []
+        raise RuntimeError("[jaccl] all_reduce STALLED")
 
-    api._fail_stream_for_task(TaskId("does-not-exist"))  # pyright: ignore[reportPrivateUsage]
+    engine.step.side_effect = step
+    builder = MagicMock(spec=Builder)
+    builder.load.return_value = []
+    builder.build.return_value = engine
+    events = MagicMock(spec=MpSender)
+    task_sender, task_receiver = mp_channel[Task]()
+    for task in (
+        LoadModel(instance_id=instance_id),
+        StartWarmup(instance_id=instance_id),
+        *requests,
+        Shutdown(instance_id=instance_id, runner_id=runner_id),
+    ):
+        task_sender.send(task)
+
+    Runner(
+        get_bound_mlx_ring_instance(instance_id, MODEL, runner_id, NodeId()),
+        builder,
+        events,
+        task_receiver,
+    ).main()
+
+    said = [cast(RunnerEvent, call.args[0]) for call in events.send.call_args_list]
+    failed = [
+        index
+        for index, event in enumerate(said)
+        if isinstance(event, TaskStatusUpdated)
+        and event.task_status == TaskStatus.Failed
+    ]
+    assert [cast(TaskStatusUpdated, said[index]).task_id for index in failed] == [
+        request.task_id for request in requests
+    ]
+    engine.group.reconnect.assert_called_once()
+    # ...and it is ready for the next request
+    after = said[failed[-1] + 1]
+    assert isinstance(after, RunnerStatusUpdated)
+    assert isinstance(after.runner_status, RunnerReady)

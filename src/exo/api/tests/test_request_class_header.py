@@ -8,8 +8,9 @@ the worker's scheduler (exo.shared.request_priority) acts on it.
 
 from __future__ import annotations
 
+from types import SimpleNamespace
 from typing import Any
-from unittest.mock import AsyncMock
+from unittest.mock import AsyncMock, MagicMock
 
 from starlette.datastructures import Headers
 from starlette.requests import Request
@@ -19,8 +20,13 @@ from exo.api.adapters.chat_completions import (
     request_class_from_headers,
 )
 from exo.api.main import API
-from exo.api.types.api import ChatCompletionMessage, ChatCompletionRequest
+from exo.api.types.api import (
+    BenchChatCompletionRequest,
+    ChatCompletionMessage,
+    ChatCompletionRequest,
+)
 from exo.shared.models.model_cards import ModelId
+from exo.shared.types.common import CommandId
 from exo.shared.types.state import State
 
 _MODEL = ModelId("test/qwen4")
@@ -97,39 +103,48 @@ class TestAdapter:
         assert params.request_class == "interactive"
 
 
-def _make_api() -> API:
+def _make_api() -> tuple[API, AsyncMock]:
+    """An API whose requests stop where they would be sent to an instance"""
     api = object.__new__(API)
     api.state = State()
     api.paused = False
-    api._master_node_id = None  # pyright: ignore[reportPrivateUsage]
-    api._jit_inflight_loads = {}  # pyright: ignore[reportPrivateUsage]
-    api._text_generation_queues = {}  # pyright: ignore[reportPrivateUsage]
-    api._image_generation_queues = {}  # pyright: ignore[reportPrivateUsage]
-    api._cancelled_command_ids = set()  # pyright: ignore[reportPrivateUsage]
-    api._send = AsyncMock()  # pyright: ignore[reportPrivateUsage]
+    start = AsyncMock(return_value=SimpleNamespace(command_id=CommandId("command")))
+    api._start = start  # pyright: ignore[reportPrivateUsage]
+    api._token_chunk_stream = MagicMock()  # pyright: ignore[reportPrivateUsage]
     api._validate_model_has_instance = AsyncMock(return_value=_MODEL)  # pyright: ignore[reportPrivateUsage]
-    return api
+    return api, start
+
+
+def _sent_class(start: AsyncMock) -> str:
+    params: Any = start.await_args.args[0]  # pyright: ignore[reportOptionalMemberAccess]
+    return params.request_class
 
 
 class TestChatCompletionsEndpoint:
     async def test_x_mlx_class_header_sets_request_class(self) -> None:
-        api = _make_api()
+        api, start = _make_api()
         await api.chat_completions(
             _request(stream=True), request=_header_request("background")
         )
-        command = api._send.await_args.args[0]  # pyright: ignore[reportPrivateUsage]
-        assert command.task_params.request_class == "background"
+        assert _sent_class(start) == "background"
 
     async def test_missing_header_leaves_request_unlabelled(self) -> None:
-        api = _make_api()
+        api, start = _make_api()
         await api.chat_completions(_request(stream=True))
-        command: Any = api._send.await_args.args[0]  # pyright: ignore[reportPrivateUsage]
-        assert command.task_params.request_class == ""
+        assert _sent_class(start) == ""
 
     async def test_unknown_header_value_is_ignored(self) -> None:
-        api = _make_api()
+        api, start = _make_api()
         await api.chat_completions(
             _request(stream=False), request=_header_request("nonsense")
         )
-        command: Any = api._send.await_args.args[0]  # pyright: ignore[reportPrivateUsage]
-        assert command.task_params.request_class == ""
+        assert _sent_class(start) == ""
+
+    async def test_bench_traffic_is_interactive_unless_it_says_otherwise(self) -> None:
+        api, start = _make_api()
+        api._collect_text_generation_with_stats = AsyncMock()  # pyright: ignore[reportPrivateUsage]
+        payload = BenchChatCompletionRequest(model=_MODEL, messages=[_MSG])
+        await api.bench_chat_completions(payload)
+        assert _sent_class(start) == "interactive"
+        await api.bench_chat_completions(payload, request=_header_request("background"))
+        assert _sent_class(start) == "background"

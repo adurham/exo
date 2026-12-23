@@ -69,7 +69,7 @@ import mlx.core as mx
 import mlx.nn as nn
 
 sys.path.insert(0, str(Path(__file__).resolve().parent.parent / "mlx-lm"))
-from mlx_lm.models.switch_layers import SwitchGLU  # noqa: E402
+from mlx_lm.layers.moe import SwitchGLU  # noqa: E402
 
 # --- DeepSeek-V4-Flash-0731 config (config.json, verified not assumed) ---
 HIDDEN = 4096

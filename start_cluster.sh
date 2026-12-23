@@ -103,7 +103,6 @@ fi
 # ===== BEGIN FINAL DEFAULTS (2026-12-19) =====
 # The decode / prefill / control-plane settings validated on the two-Studio DSv4.1 lane at 491K (arm numbers: ~/.hermes/skills/devops/mac-studio-llm-serving/references/dsv41-depth-round10.md).
 # `: "${VAR=value}"` assigns ONLY when VAR is unset, so `VAR= ./start_cluster.sh` (empty) or `VAR=0` still switches one off for an A/B. Each is forwarded to BOTH ranks by the EXO_ENV lines below.
-: "${EXO_WORKER_PLAN_EVENT_WAKE=1}"          # the worker's plan_step wakes on the state change, not a 100 ms tick: state-applied -> observed median 0.2 ms, 0 timeout-driven wakes in 13.2K pairs per node (paired by event_idx)
 : "${EXO_FORCE_MASTER_NODE=macstudio-m4-1}"   # the master runs on the API node: POST -> prefill start 214 -> 196 ms
 : "${EXO_API_SLIM_INPUT=1}"                   # the command carries the conversation once: 196 -> 147 ms
 : "${DSV41_SPARSE_PREFILL_MIN_ROWS=256}"      # prefill kernels only above 256 rows: short prompts keep the kernel-off numerics (30/30 text-identical), a real delta (~1.8K rows) stays on them
@@ -2020,13 +2019,6 @@ for NODE in "${NODES[@]}"; do
   # processes never see it and the whole boot measures nothing (R4/Ask-A
   # lesson).
   [ -n "${EXO_PHASE_MARKS:-}" ] && EXO_ENV="$EXO_ENV EXO_PHASE_MARKS=$EXO_PHASE_MARKS"
-  # Round-12 I16: event-triggered wake for the worker's plan_step loop
-  # (exo.worker.main._PLAN_EVENT_WAKE_ENABLED), replacing the 100ms poll tick
-  # with an Event signalled at the state-apply point; the 100ms sleep stays as
-  # a fallback timeout. Default OFF; export EXO_WORKER_PLAN_EVENT_WAKE=1 to
-  # enable. Same allow-list rule as EXO_PHASE_MARKS above: without this line
-  # the runner PIDs never see the var and the gate silently stays OFF.
-  [ -n "${EXO_WORKER_PLAN_EVENT_WAKE:-}" ] && EXO_ENV="$EXO_ENV EXO_WORKER_PLAN_EVENT_WAKE=$EXO_WORKER_PLAN_EVENT_WAKE"
   [ "${MLX_DISABLE_COMPILE:-}" = "1" ] && EXO_ENV="$EXO_ENV MLX_DISABLE_COMPILE=1"
   [ "${MALLOC_STACK_LOGGING:-}" = "1" ] && EXO_ENV="$EXO_ENV MallocStackLogging=1 MallocStackLoggingNoCompact=1"
   [ -n "${MLX_LOG_NEW_BUFFER_PATH:-}" ] && EXO_ENV="$EXO_ENV MLX_LOG_NEW_BUFFER_PATH=$MLX_LOG_NEW_BUFFER_PATH"
@@ -2068,7 +2060,7 @@ for NODE in "${NODES[@]}"; do
   # classifier. Audited before adding: no stale value exists anywhere, these
   # are new. Threaded here because the runner env is an ALLOWLIST — without
   # these lines the mode silently stays at its in-code default (same rule as
-  # EXO_PHASE_MARKS / EXO_WORKER_PLAN_EVENT_WAKE).
+  # EXO_PHASE_MARKS).
   [ -n "${EXO_RUNNER_HANG_STACK_MODE:-}" ] && EXO_ENV="$EXO_ENV EXO_RUNNER_HANG_STACK_MODE=$EXO_RUNNER_HANG_STACK_MODE"
   # EXO_RUNNER_HANG_SPIN_FRACTION: CPU-time delta between probe ticks / wall
   # interval vs this fraction (default 0.5) — separates the 100%-CPU

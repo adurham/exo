@@ -8,7 +8,7 @@ import mlx.core as mx
 import numpy as np
 import sys
 sys.path.insert(0, "/Users/adam.durham/repos/exo/mlx-lm")
-from mlx_lm.models.switch_layers import SwitchGLU
+from mlx_lm.layers.moe import SwitchGLU
 
 # === TEST 2 FIRST (simpler, no SwitchGLU needed) ===
 print("=" * 70)

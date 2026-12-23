@@ -23,8 +23,8 @@ from pathlib import Path
 import mlx.core as mx
 
 sys.path.insert(0, "/Users/adam.durham/repos/exo/mlx-lm")
-from mlx_lm.models.switch_layers import BatchedSwitchGLU, _gather_sort, _scatter_unsort
-from mlx_lm.models.activations import swiglu
+from mlx_lm.layers.moe import BatchedSwitchGLU, _gather_sort, _scatter_unsort
+from mlx_lm.layers.common import swiglu
 
 HIDDEN = 4096
 INTER = 1024

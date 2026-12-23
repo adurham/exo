@@ -3,20 +3,22 @@
 ``POST /instance/swap`` is the one call the residency broker uses to hand the
 cluster from one resident model to another WITHOUT restarting any exo process:
 
-1. UNLOAD: ``DeleteInstance`` for the resident instance. The worker sends a
-   ``Shutdown`` task to each runner; with ``EXO_DSV41_SHUTDOWN_PARK=1`` the
-   runner parks its KV to SSD before exiting (park-on-delete, M1) and the worker
-   waits ``EXO_SHUTDOWN_TASK_TIMEOUT_SECONDS`` for that task. The API waits until
-   the instance AND all of its runners have left the state.
+1. UNLOAD: what ``DELETE /instance`` does (the instance's deployment is removed, so
+   nothing places it again). The worker sends a ``Shutdown`` task to each runner;
+   with ``EXO_DSV41_SHUTDOWN_PARK=1`` the runner parks its KV to SSD before exiting
+   (park-on-delete, M1) and the worker waits ``EXO_SHUTDOWN_TASK_TIMEOUT_SECONDS``
+   for that task. The instance and its runners leave the state at once, so the API
+   asks their nodes until the runners' processes have exited (``wait_unload_s``).
 2. RECLAIM GATE: wait until every node's reported ``ram_available`` is at least
    ``reclaim_min_gb`` (default ``EXO_SWAP_RECLAIM_MIN_GB`` = 60 GiB). macOS frees a
    dead runner's wired memory asynchronously; the gate makes sure it is back
    before the next model is placed (a timeout here never places anything).
 3. PLACE: the same placement computation ``GET /instance/placement`` uses, the
-   caller's ``settings`` copied onto the new instance, ``CreateInstance``, then
-   wait until every runner is ``RunnerReady``.
-4. ROLLBACK: if the new model fails or times out (``reload_on_failure``), the
-   unloaded model is placed again with its old settings/sharding/meta.
+   caller's ``settings`` copied onto the new instance, what ``POST /instance`` does,
+   then wait until every runner is ready.
+4. ROLLBACK: if the new model fails or times out, its launch is stopped, and
+   (``reload_on_failure``) the unloaded model is placed again with its old
+   settings/sharding/meta.
 
 One swap at a time: the API's ``_swap_lock`` answers 409 while another swap runs.
 """
@@ -25,20 +27,28 @@ from __future__ import annotations
 
 import json
 import os
+from collections.abc import Mapping
 from typing import Any
 
 import anyio
 from fastapi import HTTPException
+from loguru import logger
 from pydantic import BaseModel, Field
 
+from exo.api.types import CreateInstanceParams
+from exo.shared.model_readiness import instance_is_ready
 from exo.shared.models.model_cards import ModelId
-from exo.shared.types.commands import CreateInstance, DeleteInstance
+from exo.shared.types.common import DeploymentId, NodeId
 from exo.shared.types.worker.instances import (
+    Instance,
     InstanceId,
     InstanceMeta,
 )
-from exo.shared.types.worker.runners import RunnerFailed, RunnerReady
+from exo.shared.types.worker.runners import RunnerFailed, RunnerId
 from exo.shared.types.worker.shards import Sharding
+
+#: How long a failed launch may take to be gone before the previous model is placed again
+_WITHDRAW_TIMEOUT_SECONDS = 120.0
 
 #: request JSON name (camelCase as start_cluster.sh sends it, or snake_case) -> instance attribute
 _SETTING_FIELDS: dict[str, str] = {
@@ -160,13 +170,24 @@ def _resolve_unload_target(api: Any, payload: SwapInstanceParams) -> InstanceId 
 
 
 async def _wait_unloaded(
-    api: Any, instance_id: InstanceId, runner_ids: list[Any], timeout: float
+    api: Any,
+    instance_id: InstanceId,
+    node_to_runner: Mapping[NodeId, RunnerId],
+    timeout: float,
 ) -> None:
+    """Wait until the instance has left the state and its runners' processes have exited.
+
+    The state drops an instance's runners with it, before they have parked and exited, so
+    each node is asked for the runners it still has. A node that doesn't say is left to the
+    reclaim gate."""
     deadline = anyio.current_time() + timeout
     while True:
-        gone = instance_id not in api.state.instances and all(
-            rid not in api.state.runners for rid in runner_ids
-        )
+        gone = instance_id not in api.state.instances
+        for node_id, runner_id in node_to_runner.items():
+            if not gone:
+                break
+            present = await api.runners_on(node_id)
+            gone = present is None or runner_id not in present
         if gone:
             return
         if anyio.current_time() >= deadline:
@@ -202,23 +223,25 @@ async def _place(
 ) -> dict[str, Any]:
     placement = await api.get_placement(model_id, sharding, instance_meta, min_nodes)
     instance = placement.model_copy(update=settings) if settings else placement
-    await api._send(CreateInstance(instance=instance))  # noqa: SLF001 - same API object
+    created = await api.create_instance(CreateInstanceParams(instance=instance))
+    try:
+        return await _wait_ready(api, created.deployment_id, model_id, wait_ready_s)
+    except HTTPException:
+        # Not left behind: its runners would be started again (the cluster keeps a launch
+        # running until it is stopped) next to whatever is placed instead of it
+        await _withdraw(api, created.deployment_id)
+        raise
+
+
+async def _wait_ready(
+    api: Any, deployment_id: DeploymentId, model_id: ModelId, wait_ready_s: float
+) -> dict[str, Any]:
     deadline = anyio.current_time() + wait_ready_s
     while True:
-        inst = next(
-            (
-                i
-                for i in api.state.instances.values()
-                if i.shard_assignments.model_id == model_id
-            ),
-            None,
-        )
+        inst = _instance_of(api, deployment_id)
         if inst is not None:
             runner_ids = list(inst.shard_assignments.runner_to_shard.keys())
-            if runner_ids and all(
-                isinstance(api.state.runners.get(rid), RunnerReady)
-                for rid in runner_ids
-            ):
+            if runner_ids and instance_is_ready(inst, api.state.runners):
                 return {
                     "instance_id": str(inst.instance_id),
                     "model_id": str(model_id),
@@ -239,6 +262,29 @@ async def _place(
         await anyio.sleep(0.25)
 
 
+def _instance_of(api: Any, deployment_id: DeploymentId) -> Instance | None:
+    return next(
+        (i for i in api.state.instances.values() if i.deployment_id == deployment_id),
+        None,
+    )
+
+
+async def _withdraw(api: Any, deployment_id: DeploymentId) -> None:
+    """Stop a launch that failed. Best effort: the failure is what the caller reports."""
+    inst = _instance_of(api, deployment_id)
+    try:
+        await api.delete_instance(InstanceId(deployment_id))
+        if inst is not None:
+            await _wait_unloaded(
+                api,
+                inst.instance_id,
+                inst.shard_assignments.node_to_runner,
+                _WITHDRAW_TIMEOUT_SECONDS,
+            )
+    except HTTPException as exc:
+        logger.warning(f"Could not stop the failed launch {deployment_id}: {exc.detail}")
+
+
 async def swap_instances(api: Any, payload: SwapInstanceParams) -> dict[str, Any]:
     """Run one swap; see the module docstring for the sequence and the failure rules."""
     lock = getattr(api, "_swap_lock", None)
@@ -257,7 +303,6 @@ async def swap_instances(api: Any, payload: SwapInstanceParams) -> dict[str, Any
         if target_id is not None:
             old = api.state.instances[target_id]
             old_model = old.shard_assignments.model_id
-            old_runner_ids = list(old.shard_assignments.runner_to_shard.keys())
             old_settings = {
                 attr: getattr(old, attr)
                 for attr in _INSTANCE_SETTING_ATTRS
@@ -271,10 +316,13 @@ async def swap_instances(api: Any, payload: SwapInstanceParams) -> dict[str, Any
             }
             before = _ram_available(api)
             t0 = anyio.current_time()
-            await api._send(DeleteInstance(instance_id=target_id))  # noqa: SLF001
             try:
+                await api.delete_instance(target_id)
                 await _wait_unloaded(
-                    api, target_id, old_runner_ids, payload.wait_unload_s
+                    api,
+                    target_id,
+                    old.shard_assignments.node_to_runner,
+                    payload.wait_unload_s,
                 )
             except HTTPException as exc:
                 raise HTTPException(

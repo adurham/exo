@@ -3,40 +3,46 @@ from copy import copy
 from itertools import count
 from math import inf
 from pathlib import Path
-from typing import cast
+from typing import Literal, cast
 
+import zstandard
 from anyio import (
     BrokenResourceError,
     ClosedResourceError,
     move_on_after,
     sleep_forever,
 )
-import zstandard
 from exo_rs import (
     FromSwarm,
+    MembershipSnapshot,
     NetworkingHandle,
 )
 from loguru import logger
 
+from exo import __version__
 from exo.shared.constants import EXO_NODE_ZID
 from exo.shared.types.common import NodeId
 from exo.utils.channels import Receiver, Sender, channel
 from exo.utils.pydantic_ext import FrozenModel
 from exo.utils.task_group import TaskGroup
 
-from .connection_message import ConnectionMessage
-from .topics import CONNECTION_MESSAGES, PublishPolicy, TypedTopic
-
+from .membership import Member
+from .topics import MEMBERSHIP, PublishPolicy, TypedTopic
+from .wire import DEFAULT_CLUSTER_NAME, WIRE_VERSION, DeviceOnOtherVersion, build_id
 
 # Wire compression of large topic payloads. A 491K-token agent turn is a ~2.7 MB TextGeneration command (the conversation text appears twice: ``input`` and ``chat_template_messages``) that the master
 # publishes to every node over the Tailscale-addressed zenoh link, which moves ~15 MB/s: ~190 ms before the second rank even sees the request, and the ranks start the prefill together. zstd level 9 (long
 # window, so the duplicated half costs almost nothing) makes it ~8x smaller for ~12 ms of CPU. Messages are JSON, so a leading NUL marks a compressed one; anything else is read as before.
 # EXO_ROUTER_COMPRESS_MIN_BYTES=0 turns it off -- on EVERY node (a node that does not know the format drops the message as unreadable).
-_COMPRESS_MIN_BYTES = int(os.environ.get("EXO_ROUTER_COMPRESS_MIN_BYTES", str(256 * 1024)))
+_COMPRESS_MIN_BYTES = int(
+    os.environ.get("EXO_ROUTER_COMPRESS_MIN_BYTES", str(256 * 1024))
+)
 _ZMAGIC = b"\x00ZS1"
 # Level 3 with an 8 MB window: on the lane's real request shape (3.3 MB, the text twice) level 3 takes 3.6 ms and gives 9.3x, level 9 takes 13.3 ms for 10.3x; compress + 106 MB/s Tailscale wire + decompress
 # is 7.6 ms vs 17.0 ms, and the compression runs on the master's event loop thread. The 8 MB window keeps the second copy of the text reachable for contexts of up to ~2M characters per copy.
-_ZCOMPRESSOR = zstandard.ZstdCompressor(compression_params=zstandard.ZstdCompressionParameters.from_level(3, window_log=23))
+_ZCOMPRESSOR = zstandard.ZstdCompressor(
+    compression_params=zstandard.ZstdCompressionParameters.from_level(3, window_log=23)
+)
 _ZDECOMPRESSOR = zstandard.ZstdDecompressor()
 
 
@@ -149,10 +155,21 @@ class Router:
         namespace: str,
         listen_port: int,
         discovery_service_port: int,
+        wire_version: int = WIRE_VERSION,
+        build: str | None = None,
     ) -> "Router":
+        """Networking that connects only to nodes with the same namespace, wire version and
+        build (this node's, unless given)."""
         return cls(
             handle=NetworkingHandle.new(
-                identity, namespace, listen_port, discovery_service_port
+                identity,
+                namespace,
+                wire_version,
+                build if build is not None else build_id(),
+                # Exos from before wire versions used the package version as the default name
+                __version__ if namespace == DEFAULT_CLUSTER_NAME else None,
+                listen_port,
+                discovery_service_port,
             )
         )
 
@@ -175,6 +192,18 @@ class Router:
         self.topic_routers[topic.topic] = cast(TopicRouter[FrozenModel], router)
         if self._tg.is_running():
             await self._networking_subscribe(topic)
+
+    def devices_on_other_versions(self) -> list[DeviceOnOtherVersion]:
+        """Devices on the network in this namespace that can't join: they run another wire
+        version or build of exo, or one from before wire versions."""
+        return [
+            DeviceOnOtherVersion(
+                addresses=addresses,
+                reason=cast(Literal["older_exo", "wire_version", "build"], reason),
+                wire_version=wire_version,
+            )
+            for addresses, reason, wire_version in self._net.devices_on_other_versions()
+        ]
 
     def sender[T: FrozenModel](self, topic: TypedTopic[T]) -> Sender[T]:
         router = self.topic_routers.get(topic.topic, None)
@@ -216,6 +245,22 @@ class Router:
                 for topic in self.topic_routers:
                     await self._networking_unsubscribe(str(topic))
 
+    def members(self) -> MembershipSnapshot:
+        """This node's view of the cluster's membership now, from the networking layer"""
+        return self._net.members()
+
+    def heard_from(self, node: NodeId) -> None:
+        """Tells the networking layer's membership that exo on `node` reported"""
+        self._net.heard_from(node)
+
+    def listed(self, node: NodeId) -> None:
+        """Tells the networking layer's membership that the cluster's state lists `node`"""
+        self._net.listed(node)
+
+    def forget(self, node: NodeId) -> None:
+        """The coordinator removed `node`: the networking layer's quorum read stops counting it"""
+        self._net.forget(node)
+
     async def shutdown(self):
         logger.debug("Shutting down Router")
         self._tg.cancel_tasks()
@@ -245,16 +290,14 @@ class Router:
                             continue
                         router = self.topic_routers[topic]
                         await router.publish_bytes(data)
-                    case FromSwarm.Connection():
-                        message = ConnectionMessage.from_update(from_swarm)
-                        logger.trace(
-                            f"Received message on connection_messages with payload {message}"
-                        )
-                        if CONNECTION_MESSAGES.topic in self.topic_routers:
-                            router = self.topic_routers[CONNECTION_MESSAGES.topic]
-                            assert router.topic.model_type == ConnectionMessage
-                            router = cast(TopicRouter[ConnectionMessage], router)
-                            await router.publish(message)
+                    case FromSwarm.Membership():
+                        member = Member.from_swarm(from_swarm)
+                        logger.trace(f"Membership change: {member}")
+                        if MEMBERSHIP.topic in self.topic_routers:
+                            router = self.topic_routers[MEMBERSHIP.topic]
+                            assert router.topic.model_type == Member
+                            router = cast(TopicRouter[Member], router)
+                            await router.publish(member)
                     case _:
                         logger.critical(
                             "failed to exhaustively check FromSwarm messages - logic error"

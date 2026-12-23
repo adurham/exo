@@ -90,11 +90,7 @@ def main() -> int:
         sys.path.insert(0, "src")
         from typing import Any, cast
 
-        from exo.worker.engines.mlx.auto_parallel import (
-            _set_layers,
-            get_inner_model,
-            get_layers,
-        )
+        from exo.worker.engines.mlx.auto_parallel import _set_layers
         from exo.worker.engines.mlx.pp_batched_decode_adapter import (
             BatchedDecodeResponseAdapter,
         )
@@ -110,6 +106,7 @@ def main() -> int:
             BatchedDecodeSession,
             RankOneMirrorSession,
         )
+        from exo.worker.engines.mlx.sharding.pipeline import get_inner_model, get_layers
 
         def greedy(logits: mx.array) -> mx.array:
             return mx.argmax(logits, axis=-1)

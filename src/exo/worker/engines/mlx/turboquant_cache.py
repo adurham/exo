@@ -358,10 +358,10 @@ def patch_attention_dispatch() -> None:
     if _PATCHED:
         return
 
-    import mlx_lm.models.base as base_mod
-    import mlx_lm.models.qwen3_next as qwen3_next_mod
+    import mlx_lm.layers.attention as attention_mod
+    import mlx_lm.models.qwen3_next.layers as qwen3_next_mod  # also Qwen3.5's attention
 
-    _original = base_mod.scaled_dot_product_attention
+    _original = attention_mod.scaled_dot_product_attention
 
     def _dispatched(queries, keys, values, cache, scale, mask, sinks=None):
         if isinstance(cache, TurboQuantKVCache):
@@ -377,6 +377,6 @@ def patch_attention_dispatch() -> None:
             queries, keys, values, cache, scale=scale, mask=mask, sinks=sinks
         )
 
-    base_mod.scaled_dot_product_attention = _dispatched
+    attention_mod.scaled_dot_product_attention = _dispatched
     qwen3_next_mod.scaled_dot_product_attention = _dispatched
     _PATCHED = True

@@ -55,7 +55,7 @@ def _batched_fused_gqa_call(
             queries = self.rope(queries)
             keys = self.rope(keys)
 
-        from mlx_lm.models.qwen3_next import scaled_dot_product_attention
+        from mlx_lm.layers.attention import scaled_dot_product_attention
 
         output = scaled_dot_product_attention(
             queries, keys, values, cache=cache, scale=self.scale, mask=mask
@@ -88,7 +88,7 @@ def _batched_fused_gqa_call(
         else:
             queries = self.rope(queries)
             keys = self.rope(keys)
-        from mlx_lm.models.qwen3_next import scaled_dot_product_attention
+        from mlx_lm.layers.attention import scaled_dot_product_attention
 
         output = scaled_dot_product_attention(
             queries, keys, values, cache=cache, scale=self.scale, mask=mask
@@ -128,7 +128,7 @@ def _batched_fused_gqa_call(
         keys, values = cache.update_and_fetch(keys, values)
 
     # ── Dispatch 4: vanilla SDPA ──
-    from mlx_lm.models.qwen3_next import scaled_dot_product_attention
+    from mlx_lm.layers.attention import scaled_dot_product_attention
 
     output = scaled_dot_product_attention(
         queries, keys, values, cache=cache, scale=self.scale, mask=mask

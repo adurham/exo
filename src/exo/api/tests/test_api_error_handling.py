@@ -1,6 +1,8 @@
 # pyright: reportUnusedFunction=false, reportAny=false
 from collections.abc import AsyncGenerator
+from types import SimpleNamespace
 from typing import Any
+from unittest.mock import MagicMock
 
 import pytest
 from fastapi import FastAPI, HTTPException
@@ -13,7 +15,7 @@ from exo.shared.types.chunks import (
     TokenChunk,
     ToolCallChunk,
 )
-from exo.shared.types.common import ModelId
+from exo.shared.types.common import CommandId, ModelId
 from exo.shared.types.text_generation import TextGenerationTaskParams
 
 
@@ -78,25 +80,18 @@ def test_degeneration_error_becomes_real_500_not_empty_200(
     app = FastAPI()
     api = object.__new__(API)
     api.app = app
+    api._serving = MagicMock()  # pyright: ignore[reportPrivateUsage]
     api._setup_exception_handlers()  # pyright: ignore[reportPrivateUsage]
     api._setup_routes()  # pyright: ignore[reportPrivateUsage]
 
     async def _fake_validate_model_has_instance(model_id: ModelId) -> ModelId:
         return model_id
 
-    class _FakeCommand:
-        def __init__(self) -> None:
-            from exo.shared.types.common import CommandId
-
-            self.command_id = CommandId("test-degen-cmd")
-
-    async def _fake_send_text_generation_with_images(
-        task_params: TextGenerationTaskParams,
-    ) -> Any:
-        return _FakeCommand()
+    async def _fake_start_text(task_params: TextGenerationTaskParams) -> Any:
+        return SimpleNamespace(command_id=CommandId("test-degen-cmd"))
 
     async def _fake_token_chunk_stream(
-        command_id: Any,
+        stream: Any,
     ) -> AsyncGenerator[
         PrefillProgressChunk | ErrorChunk | ToolCallChunk | TokenChunk, None
     ]:
@@ -110,11 +105,7 @@ def test_degeneration_error_becomes_real_500_not_empty_200(
     monkeypatch.setattr(
         api, "_validate_model_has_instance", _fake_validate_model_has_instance
     )
-    monkeypatch.setattr(
-        api,
-        "_send_text_generation_with_images",
-        _fake_send_text_generation_with_images,
-    )
+    monkeypatch.setattr(api, "_start_text", _fake_start_text)
     monkeypatch.setattr(api, "_token_chunk_stream", _fake_token_chunk_stream)
 
     client = TestClient(app)

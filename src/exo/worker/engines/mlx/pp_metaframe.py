@@ -73,9 +73,8 @@ from typing import Any, Final, cast
 import mlx.core as mx
 import mlx.nn as nn
 
-from exo.worker.engines.mlx.auto_parallel import (
-    CustomMlxLayer,
-    _LayerCallable,
+from exo.worker.engines.mlx.sharding.blocks import CustomMlxLayer, LayerCallable
+from exo.worker.engines.mlx.sharding.pipeline import (
     _pending_prefill_metaframe_sends,
     _pending_prefill_sends,
 )
@@ -862,7 +861,7 @@ class MetaFramedPipelineFirstLayer(CustomMlxLayer):
 
     def __init__(
         self,
-        original_layer: _LayerCallable,
+        original_layer: LayerCallable,
         r: int,
         group: mx.distributed.Group,
     ) -> None:
@@ -914,7 +913,7 @@ class MetaFramedPipelineLastLayer(CustomMlxLayer):
 
     def __init__(
         self,
-        original_layer: _LayerCallable,
+        original_layer: LayerCallable,
         r: int,
         s: int,
         group: mx.distributed.Group,
@@ -1109,10 +1108,10 @@ def install_metaframed_pipeline_layers(
     explicitly a validation-only artifact per the design doc's Phase
     0.5 scoping.
     """
-    from exo.worker.engines.mlx.auto_parallel import (
+    from exo.worker.engines.mlx.auto_parallel import _set_layers
+    from exo.worker.engines.mlx.sharding.pipeline import (
         PipelineFirstLayer,
         PipelineLastLayer,
-        _set_layers,
         get_inner_model,
         get_layers,
     )

@@ -72,8 +72,8 @@ import sys
 import os
 
 sys.path.insert(0, os.path.join(os.path.dirname(__file__), "..", "mlx-lm"))
-from mlx_lm.models.switch_layers import SwitchGLU, _gather_sort, _scatter_unsort  # noqa: E402
-from mlx_lm.models.activations import swiglu  # noqa: E402
+from mlx_lm.layers.moe import SwitchGLU, _gather_sort, _scatter_unsort  # noqa: E402
+from mlx_lm.layers.common import swiglu  # noqa: E402
 
 # ---- Production shapes (DSv4-Flash, TP=2 sharded MoE, mxfp4) ----
 HIDDEN_SIZE = 4096

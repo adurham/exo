@@ -83,10 +83,10 @@ import mlx.core as mx
 import mlx.nn as nn
 import numpy as np
 
-from exo.worker.engines.mlx.auto_parallel import (
+from exo.worker.engines.mlx.auto_parallel import _set_layers
+from exo.worker.engines.mlx.sharding.pipeline import (
     PipelineFirstLayer,
     PipelineLastLayer,
-    _set_layers,
     clear_prefill_sends,
     get_inner_model,
     get_layers,

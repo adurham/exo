@@ -4,15 +4,24 @@ from __future__ import annotations
 
 import pytest
 
-from exo.master.placement import place_instance, stable_rank_order
+from exo.master.placement import (
+    place_instance,
+    shard_beyond_memory,
+    stable_rank_order,
+)
 from exo.master.tests.conftest import create_node_memory, create_rdma_connection
-from exo.shared.models.model_cards import ModelCard, ModelId, ModelTask
+from exo.shared.models.model_cards import (
+    ModelCard,
+    ModelEngine,
+    ModelId,
+    ModelTask,
+)
 from exo.shared.topology import Topology
 from exo.shared.types.backends import Backend
-from exo.shared.types.commands import PlaceInstance
-from exo.shared.types.common import CommandId, NodeId
+from exo.shared.types.common import NodeId
 from exo.shared.types.memory import Memory
 from exo.shared.types.multiaddr import Multiaddr
+from exo.shared.types.placement import PlacementRequest
 from exo.shared.types.profiling import (
     NetworkInterfaceInfo,
     NodeIdentity,
@@ -21,7 +30,8 @@ from exo.shared.types.profiling import (
 )
 from exo.shared.types.topology import Connection, Cycle, SocketConnection
 from exo.shared.types.worker.instances import InstanceMeta, MlxJacclInstance
-from exo.shared.types.worker.shards import Sharding
+from exo.shared.types.worker.runners import RunnerId, ShardAssignments
+from exo.shared.types.worker.shards import Sharding, TensorShardMetadata
 
 
 def _card() -> ModelCard:
@@ -54,10 +64,9 @@ def _rank_zero(
         topology.add_connection(Connection(source=src, sink=sink, edge=sock))
     memory = {n: create_node_memory(600) for n in nodes}
     placements = place_instance(
-        PlaceInstance(
+        PlacementRequest(
             sharding=Sharding.Tensor,
             instance_meta=InstanceMeta.MlxJaccl,
-            command_id=CommandId(),
             model_card=_card(),
             min_nodes=2,
         ),
@@ -164,27 +173,42 @@ def test_every_api_placement_call_passes_the_node_names():
         )
 
 
-def test_creating_an_instance_asks_for_the_placement_storage_not_the_whole_checkpoint():
-    """``POST /instance`` re-checks memory itself; with ``model_card.storage_size`` a streaming DSv4.1 lane (196.5 GB checkpoint, ~115 GB placed) was refused with HTTP 400
+def test_creating_an_instance_asks_for_the_placement_storage_not_the_whole_checkpoint(
+    monkeypatch,
+):
+    """``POST /instance`` and the master re-check a launch's memory themselves; with the whole checkpoint a streaming DSv4.1 lane (196.5 GB checkpoint, ~115 GB placed) was refused with HTTP 400
     'Insufficient memory to create instance' even though ``place_instance`` had accepted it (found on the first beside window: no instance was ever created)."""
-    import ast
-    from pathlib import Path
+    card = ModelCard(
+        model_id=ModelId("test-dsv41"),
+        storage_size=Memory.from_gb(196.5),
+        n_layers=40,
+        hidden_size=5120,
+        supports_tensor=True,
+        tasks=[ModelTask.TextGeneration],
+        backends=[Backend.MlxMetal],
+        engine=ModelEngine.Dsv41,
+    )
+    nodes = [NodeId("a"), NodeId("b")]
+    runners = [RunnerId("ra"), RunnerId("rb")]
+    assignments = ShardAssignments(
+        model_id=card.model_id,
+        node_to_runner=dict(zip(nodes, runners, strict=True)),
+        runner_to_shard={
+            runner: TensorShardMetadata(
+                model_card=card,
+                device_rank=rank,
+                world_size=2,
+                start_layer=0,
+                end_layer=40,
+                n_layers=40,
+            )
+            for rank, runner in enumerate(runners)
+        },
+    )
+    free = {node: create_node_memory(60 * 1024**3) for node in nodes}
 
-    import exo.api.main as api_main
-
-    tree = ast.parse(Path(api_main.__file__).read_text())
-    values = [
-        n.value
-        for n in ast.walk(tree)
-        if isinstance(n, ast.Assign)
-        and any(
-            isinstance(t, ast.Name) and t.id == "required_memory" for t in n.targets
-        )
-    ]
-    assert values, "create_instance no longer assigns required_memory"
-    for v in values:
-        assert (
-            isinstance(v, ast.Call)
-            and isinstance(v.func, ast.Name)
-            and v.func.id == "placement_storage"
-        )
+    monkeypatch.delenv("EXO_DSV41_STREAM_SLOTS", raising=False)
+    refusal = shard_beyond_memory(assignments, free, {})
+    assert refusal is not None and "98.2 GB" in refusal
+    monkeypatch.setenv("EXO_DSV41_STREAM_SLOTS", "140")  # 22 + 140 x 0.2485 = 56.8 GB
+    assert shard_beyond_memory(assignments, free, {}) is None

@@ -150,7 +150,15 @@ async def run_file_server() -> None:
     await runner.setup()
     site = web.TCPSite(runner, "0.0.0.0", EXO_FILE_SERVER_PORT)
     try:
-        await site.start()
+        try:
+            await site.start()
+        except OSError as error:
+            # Another exo on this machine has the port (a test cluster, say). Only copying
+            # models between nodes needs this server: the node runs without it
+            logger.warning(
+                f"Model file server not started on port {EXO_FILE_SERVER_PORT}: {error}"
+            )
+            return
         logger.info(f"Model file server listening on 0.0.0.0:{EXO_FILE_SERVER_PORT}")
         await asyncio.Event().wait()
     finally:

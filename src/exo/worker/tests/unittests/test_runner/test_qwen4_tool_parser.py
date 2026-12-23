@@ -26,7 +26,7 @@ from pathlib import Path
 import pytest
 
 from exo.shared.types.worker.runner_response import GenerationResponse, ToolCallResponse
-from exo.worker.engines.mlx.utils_mlx import _load_qwen4_tokenizer
+from exo.worker.engines.mlx.models.qwen4.tokenizer import load_tokenizer
 from exo.worker.runner.llm_inference.model_output_parsers import parse_tool_calls
 from exo.worker.runner.llm_inference.tool_parsers import (
     make_mlx_parser,
@@ -300,7 +300,7 @@ class TestTokenizerWiring:
     ) -> None:
         monkeypatch.delenv("EXO_QWEN4_TOOL_PARSER", raising=False)
         _write_stub_qwen4_tokenizer(tmp_path)
-        wrapper = _load_qwen4_tokenizer(tmp_path, eos_token_ids=[2])
+        wrapper = load_tokenizer(tmp_path, eos_token_ids=[2])
         assert wrapper.tool_call_start == "<tool_call>"
         assert wrapper.tool_call_end == "</tool_call>"
         assert wrapper.tool_parser is parse_qwen4_tool_call
@@ -311,7 +311,7 @@ class TestTokenizerWiring:
     ) -> None:
         monkeypatch.setenv("EXO_QWEN4_TOOL_PARSER", "none")
         _write_stub_qwen4_tokenizer(tmp_path)
-        wrapper = _load_qwen4_tokenizer(tmp_path, eos_token_ids=[2])
+        wrapper = load_tokenizer(tmp_path, eos_token_ids=[2])
         assert wrapper.tool_call_start is None
         assert wrapper.tool_parser is None
         assert wrapper.has_tool_calling is False

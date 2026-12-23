@@ -31,7 +31,9 @@ import mlx.core as mx
 import mlx.nn as nn
 import pytest
 
-from exo.worker.engines.mlx.auto_parallel import DeepseekV4ShardingStrategy
+from exo.worker.engines.mlx.models.deepseek_v4.mlx_lm_sharding import (
+    MlxLmDeepseekV4ShardingStrategy,
+)
 
 
 class _SentinelDSpark:
@@ -75,14 +77,14 @@ class _FakeModel(nn.Module):
         self.model: _FakeInnerModel = _FakeInnerModel(dspark)
 
 
-def _make_strategy() -> DeepseekV4ShardingStrategy:
+def _make_strategy() -> MlxLmDeepseekV4ShardingStrategy:
     group = MagicMock()
     _ = group.size.return_value = 2  # pyright: ignore[reportAny]
     _ = group.rank.return_value = 0  # pyright: ignore[reportAny]
     # The shard helpers are only invoked when the loop actually runs;
     # for the env-OFF and failure-fallback tests these are never called
     # from within the DSpark branch, so a MagicMock is fine.
-    return DeepseekV4ShardingStrategy(
+    return MlxLmDeepseekV4ShardingStrategy(
         group=group,
         all_to_sharded_linear=MagicMock(),
         sharded_to_all_linear=MagicMock(),

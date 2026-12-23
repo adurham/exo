@@ -19,6 +19,7 @@ from mlx_lm.models.cache import (
 from mlx_lm.tokenizer_utils import TokenizerWrapper
 
 from exo.shared.types.memory import Memory
+from exo.worker.engines.mlx.cache_copy import copy_rotating_kv_cache, detached_copy
 from exo.worker.engines.mlx.constants import (
     CACHE_GROUP_SIZE,
     KV_CACHE_BITS,
@@ -27,8 +28,10 @@ from exo.worker.engines.mlx.constants import (
     TURBOQUANT_RESIDUAL,
     TURBOQUANT_SKETCH_DIM,
 )
+from exo.worker.engines.mlx.models.deepseek_v4.cache import copy_deepseek_v4_cache
+from exo.worker.engines.mlx.models.deepseek_v4.model import DeepseekV4Cache
 from exo.worker.engines.mlx.phase_marks import runner_phase_marks
-from exo.worker.engines.mlx.types import KVCacheType, Model
+from exo.worker.engines.mlx.types import KVCacheType, Model, SnapshotCache
 from exo.worker.engines.mlx.utils_mlx import get_coord_group
 from exo.worker.runner.bootstrap import logger
 
@@ -142,7 +145,14 @@ class CacheSnapshot:
 
     def __init__(
         self,
-        states: list[RotatingKVCache | ArraysCache | CacheList | None],
+        states: list[
+            RotatingKVCache
+            | ArraysCache
+            | CacheList
+            | DeepseekV4Cache
+            | SnapshotCache
+            | None
+        ],
         token_count: int,
     ):
         self.states = states
@@ -155,48 +165,11 @@ def _detached_copy(a: mx.array) -> mx.array:
     MLX arrays use copy-on-write: an in-place __setitem__ on the source forks a
     fresh backing allocation, so readers of the old array keep seeing the old
     data. `mx.array(a)` is a near-free lazy alias that rides that same COW
-    guarantee. Reserved for callers in `copy_rotating_kv_cache` that require
-    fully-detached storage (numpy round-trip below) — the slice path used by
-    the radix trie uses this fast alias.
+    guarantee. Callers that need fully detached storage (the rotating caches'
+    snapshots) use `cache_copy.detached_copy` (numpy round-trip) instead — the
+    slice path used by the radix trie uses this fast alias.
     """
     return mx.array(a)
-
-
-def _detached_copy_numpy(a: mx.array) -> mx.array:
-    """Force full independent storage via numpy round-trip.
-
-    Used only for RotatingKVCache snapshots, where we need the old backing
-    buffer to be released so the rotating-buffer leak described in
-    `copy_rotating_kv_cache` doesn't accumulate.
-    """
-    dtype = a.dtype
-    if dtype == mx.bfloat16:
-        return mx.array(np.array(a.astype(mx.float32))).astype(mx.bfloat16)
-    return mx.array(np.array(a))
-
-
-def copy_rotating_kv_cache(cache: RotatingKVCache) -> RotatingKVCache | None:
-    """
-    Deepcopy copies the metadata associated with an mx array.
-    Specifically, it shares a shared_ptr to the underlying data and
-    the mlx graph inputs of the array. This causes a memory leak for rotating
-    kv cache. By creating an np array, no metadata is stored so the old cache
-    can be cleaned up nicely.
-    """
-    if cache.keys is None or cache.values is None:
-        return None
-    n = min(cache.max_size, cache.keys.shape[2])
-    k_slice = _detached_copy_numpy(cache.keys[..., -n:, :])
-    v_slice = _detached_copy_numpy(cache.values[..., -n:, :])
-    mx.eval(k_slice, v_slice)
-    snap = RotatingKVCache.__new__(RotatingKVCache)
-    snap.keys = k_slice
-    snap.values = v_slice
-    snap.offset = cache.offset
-    snap._idx = n
-    snap.keep = cache.keep
-    snap.max_size = cache.max_size
-    return snap
 
 
 def _preserves_auxiliary_kv_state(c: object) -> bool:
@@ -247,7 +220,7 @@ def _copy_aux_kv_cache(cache: Any) -> Any:
 
 def _copy_arrays_cache(ac: ArraysCache) -> ArraysCache:
     entries: list[mx.array | None] = []
-    for entry in ac.cache:  # type: ignore[reportUnknownMemberType]
+    for entry in ac.cache:
         if entry is None:
             entries.append(None)
             continue
@@ -271,6 +244,10 @@ def _clone_snapshot_state(state: Any) -> Any:
         return _copy_aux_kv_cache(state)
     if isinstance(state, ArraysCache):
         return _copy_arrays_cache(state)
+    if isinstance(state, DeepseekV4Cache):
+        return copy_deepseek_v4_cache(state)
+    if isinstance(state, SnapshotCache):
+        return state.prefix_cache_snapshot()
     return deepcopy(state)
 
 
@@ -322,12 +299,10 @@ def _copy_pooling_cache(pc: "PoolingCache") -> "PoolingCache":
     copy._pool_offset = pc._pool_offset
     copy._pending_offset_bump = getattr(pc, "_pending_offset_bump", 0)
     copy._pool_storage = (
-        _detached_copy_numpy(pc._pool_storage) if pc._pool_storage is not None else None
+        detached_copy(pc._pool_storage) if pc._pool_storage is not None else None
     )
-    copy.buf_kv = _detached_copy_numpy(pc.buf_kv) if pc.buf_kv is not None else None
-    copy.buf_gate = (
-        _detached_copy_numpy(pc.buf_gate) if pc.buf_gate is not None else None
-    )
+    copy.buf_kv = detached_copy(pc.buf_kv) if pc.buf_kv is not None else None
+    copy.buf_gate = detached_copy(pc.buf_gate) if pc.buf_gate is not None else None
     mx.eval(
         *(a for a in (copy._pool_storage, copy.buf_kv, copy.buf_gate) if a is not None)
     )
@@ -374,6 +349,10 @@ def copy_snapshot_entry(
         return _copy_arrays_cache(entry)
     if isinstance(entry, CacheList):
         return _copy_cache_list(entry)
+    if isinstance(entry, DeepseekV4Cache):
+        return copy_deepseek_v4_cache(entry)
+    if isinstance(entry, SnapshotCache):
+        return entry.prefix_cache_snapshot()
     return None
 
 
@@ -424,6 +403,10 @@ def snapshot_ssm_states(cache: KVCacheType, token_count: int) -> CacheSnapshot:
             states.append(copy_rotating_kv_cache(c))
         elif isinstance(c, CacheList) and not bool(c.is_trimmable()):  # type: ignore[reportUnknownMemberType]
             states.append(_copy_cache_list(c))
+        elif isinstance(c, DeepseekV4Cache):
+            states.append(copy_deepseek_v4_cache(c))
+        elif isinstance(c, SnapshotCache):
+            states.append(c.prefix_cache_snapshot())
         else:
             states.append(None)
     return CacheSnapshot(states=states, token_count=token_count)
@@ -572,10 +555,9 @@ def is_non_trimmable_cache_entry(c: object) -> bool:
     references/cache-list-structural-vs-state-non-trimmable-2026-07-23.md
     (exo-cluster-development skill) for the full investigation.
     """
-    return (
-        isinstance(c, (ArraysCache, RotatingKVCache, CacheList))
-        or _preserves_auxiliary_kv_state(c)
-    )
+    return isinstance(
+        c, (ArraysCache, RotatingKVCache, CacheList, DeepseekV4Cache, SnapshotCache)
+    ) or _preserves_auxiliary_kv_state(c)
 
 
 def has_non_kv_caches(cache: KVCacheType) -> bool:
@@ -1558,6 +1540,8 @@ class KVPrefixCache:
             mx.array([local_pressure], dtype=mx.float32),
             group=get_coord_group(self._group),
         )
+        # On the CPU before the GPU op below: see PipelineLastLayer
+        mx.eval(all_pressure)
         max_pressure = float(mx.max(all_pressure).item())
         if timing_on:
             _t_end = time.perf_counter()
@@ -2463,14 +2447,35 @@ def _collect_path(root: _TrieNode, node: _TrieNode) -> list[_TrieNode]:
     return path
 
 
+def _clear_non_trimmable(c: ArraysCache | RotatingKVCache) -> None:
+    """Empty a cache that cannot be trimmed, keeping its configuration."""
+    if isinstance(c, ArraysCache):
+        c.cache = [None] * len(c.cache)
+    else:
+        c.keys = None
+        c.values = None
+        c.offset = 0
+        c._idx = 0
+
+
 def trim_cache(
     cache: KVCacheType,
     num_tokens: int,
     snapshot: CacheSnapshot | None = None,
 ) -> None:
     for i, c in enumerate(cache):
+        if isinstance(c, SnapshotCache):
+            # It can only go back to a snapshot.
+            if snapshot is None or snapshot.states[i] is None:
+                raise ValueError(f"Cannot trim {type(c).__name__} without a snapshot")
+            restored = copy_snapshot_entry(snapshot.states[i])
+            assert restored is not None
+            cache[i] = restored  # type: ignore
+            continue
+        # DeepSeek V4's cache can't trim its compressor state (its trim() is a no-op), so it
+        # is restored from the snapshot like the other non-trimmable entries.
         non_trimmable = (
-            isinstance(c, (ArraysCache, RotatingKVCache))
+            isinstance(c, (ArraysCache, RotatingKVCache, DeepseekV4Cache))
             or (isinstance(c, CacheList) and not bool(c.is_trimmable()))  # type: ignore[reportUnknownMemberType]
             or _preserves_auxiliary_kv_state(c)
         )
@@ -2484,23 +2489,15 @@ def trim_cache(
                 # (e.g. QSAKVCache.trim truncates index_keys/index_positions and
                 # clears block summaries); use it when no snapshot is available.
                 c.trim(num_tokens)
-            elif isinstance(c, ArraysCache):
-                # mlx-lm 2026-09: ArraysCache.state is a 3-tuple; zero the
-                # array list directly.
-                c.cache = [None] * len(c.cache)
-            elif isinstance(c, RotatingKVCache):
-                c.state = [None] * len(c.state)
-                c.offset = 0
-                c._idx = 0
+            elif isinstance(c, (ArraysCache, RotatingKVCache)):
+                _clear_non_trimmable(c)
+            elif isinstance(c, DeepseekV4Cache):
+                cache[i] = DeepseekV4Cache(c.local.max_size)  # type: ignore
             else:
                 # CacheList without a snapshot — zero each inner cache's state
                 for inner in c:  # type: ignore[reportUnknownVariableType]
-                    if isinstance(inner, ArraysCache):
-                        inner.cache = [None] * len(inner.cache)
-                    elif isinstance(inner, RotatingKVCache):
-                        inner.state = [None] * len(inner.state)
-                        inner.offset = 0
-                        inner._idx = 0
+                    if isinstance(inner, (ArraysCache, RotatingKVCache)):
+                        _clear_non_trimmable(inner)
         else:
             c.trim(num_tokens)
 
@@ -2518,7 +2515,13 @@ def encode_prompt(tokenizer: TokenizerWrapper, prompt: str) -> mx.array:
 
 
 def _entry_length(
-    c: KVCache | RotatingKVCache | QuantizedKVCache | ArraysCache | CacheList,
+    c: KVCache
+    | RotatingKVCache
+    | QuantizedKVCache
+    | ArraysCache
+    | CacheList
+    | DeepseekV4Cache
+    | SnapshotCache,
 ) -> int:
     # Use .offset attribute which KVCache types have (len() not implemented in older QuantizedKVCache).
     if hasattr(c, "offset"):
@@ -2575,7 +2578,7 @@ def _model_is_pipeline_parallel(model: Model) -> bool:
     to TP models too. The helper is kept for any future PP-specific branches.
     """
     try:
-        from exo.worker.engines.mlx.auto_parallel import (
+        from exo.worker.engines.mlx.sharding.pipeline import (
             PipelineFirstLayer,
             PipelineLastLayer,
         )

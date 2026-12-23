@@ -140,7 +140,6 @@ from typing import TYPE_CHECKING, Literal, cast
 import mlx.core as mx
 from loguru import logger
 
-from exo.worker.engines.mlx.auto_parallel import flush_prefill_metaframe_sends
 from exo.worker.engines.mlx.pp_batched_decode_adapter import (
     AdmitResponse,
     BatchedDecodeResponseAdapter,
@@ -182,6 +181,7 @@ from exo.worker.engines.mlx.pp_scheduler_wire import (
     send_prefill_ready_message,
     send_step_message,
 )
+from exo.worker.engines.mlx.sharding.pipeline import flush_prefill_metaframe_sends
 
 if TYPE_CHECKING:
     from exo.worker.engines.mlx.pp_batched_decode_runtime import Sampler

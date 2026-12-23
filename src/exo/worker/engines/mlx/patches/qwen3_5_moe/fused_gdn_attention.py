@@ -34,7 +34,7 @@ from .kernels.fused_rms_norm_gated import fused_rms_norm_gated
 
 def _vanilla_gdn_call(self, inputs, mask, cache):
     """Vanilla GDN path for prefill (S>1). Returns pre-out_proj output."""
-    from mlx_lm.models.gated_delta import gated_delta_update
+    from mlx_lm.layers.recurrent import gated_delta_update
 
     B, S, _ = inputs.shape
 
@@ -122,7 +122,7 @@ def _fused_gdn_call(
     if not hasattr(self, "_merged_proj_w"):
         return _vanilla_gdn_call(self, inputs, mask, cache)
 
-    from mlx_lm.models.gated_delta import gated_delta_kernel
+    from mlx_lm.kernels.gated_delta import gated_delta_kernel
 
     # ── Cache: conv state ──
     if cache is not None and cache[0] is not None:

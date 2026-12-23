@@ -33,9 +33,9 @@ from exo.master.tests.conftest import (
 from exo.shared.models.model_cards import ModelCard, ModelId, ModelTask
 from exo.shared.topology import Topology
 from exo.shared.types.backends import Backend
-from exo.shared.types.commands import CommandId, PlaceInstance
 from exo.shared.types.common import NodeId
 from exo.shared.types.memory import Memory
+from exo.shared.types.placement import PlacementRequest
 from exo.shared.types.profiling import MemoryUsage, NodeNetworkInfo
 from exo.shared.types.topology import Connection, Cycle
 from exo.shared.types.worker.instances import (
@@ -279,9 +279,8 @@ def _two_node_topology(
     return topology, node_memory, node_network, a, b
 
 
-def _place_cmd(card: ModelCard, *, jit: bool) -> PlaceInstance:
-    return PlaceInstance(
-        command_id=CommandId(),
+def _place_cmd(card: ModelCard, *, jit: bool) -> PlacementRequest:
+    return PlacementRequest(
         model_card=card,
         sharding=Sharding.Pipeline,
         instance_meta=InstanceMeta.MlxRing,
@@ -418,8 +417,7 @@ def test_place_instance_topology_blocker_is_not_memory_typed() -> None:
     topology, node_memory, node_network, _a, _b = _two_node_topology(
         80 * 1024**3, 80 * 1024**3
     )
-    command = PlaceInstance(
-        command_id=CommandId(),
+    command = PlacementRequest(
         model_card=card,
         sharding=Sharding.Pipeline,
         instance_meta=InstanceMeta.MlxRing,

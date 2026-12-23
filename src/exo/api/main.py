@@ -1,23 +1,23 @@
 import base64
 import contextlib
 import functools
-import hashlib
 import json
 import random
 import shutil
 import socket
 import time
-from collections.abc import AsyncGenerator, Iterable
+from collections.abc import AsyncGenerator, Callable, Iterable, Mapping, Set
+from dataclasses import dataclass, field
 from datetime import datetime, timezone
 from functools import partial
 from http import HTTPStatus
 from pathlib import Path
-from typing import Annotated, Any, Literal, cast
+from typing import Annotated, Any, Literal, cast, final
 from uuid import uuid4
 
 import anyio
 import httpx
-from anyio import BrokenResourceError, ClosedResourceError, to_thread
+from anyio import to_thread
 from fastapi import FastAPI, File, Form, HTTPException, Query, Request, UploadFile
 from fastapi.middleware.cors import CORSMiddleware
 from fastapi.responses import (
@@ -27,10 +27,6 @@ from fastapi.responses import (
     StreamingResponse,
 )
 from fastapi.staticfiles import StaticFiles
-from hypercorn.asyncio import serve  # pyright: ignore[reportUnknownVariableType]
-from hypercorn.config import Config
-from hypercorn.typing import ASGIFramework
-from hypercorn.utils import LifespanTimeoutError, ShutdownError
 from loguru import logger
 
 from exo.api.adapters.chat_completions import (
@@ -57,13 +53,28 @@ from exo.api.adapters.responses import (
     generate_responses_stream,
     responses_request_to_text_generation,
 )
+from exo.api.closes_streams import ClosesStreams, close_with_exchange
+from exo.api.cluster_routes import ClusterRoutes
 from exo.api.collected_response import CollectedResponse
-from exo.api.finished_commands import RESEND_INTERVAL_SECONDS, finishes_to_resend
+from exo.api.command_acceptance import (
+    ClusterCommand,
+    changed_by,
+    command_already_applied,
+    command_applied,
+    command_in_effect,
+    undoing_command,
+)
 from exo.api.keepalive import with_sse_keepalive
+from exo.api.listening_socket import serve_on_socket
 from exo.api.phase_marks import new_recorder
 from exo.api.phase_marks import register as register_phase_marks
 from exo.api.recent_events import RecentEvents
 from exo.api.request_logger import RequestLogger
+from exo.api.serving_client import (
+    ServeStream,
+    ServingClient,
+    UnroutableError,
+)
 from exo.api.swap import SwapInstanceParams, swap_instances
 from exo.api.types import (
     AddCustomModelParams,
@@ -87,6 +98,8 @@ from exo.api.types import (
     DeleteInstanceResponse,
     DeleteTracesRequest,
     DeleteTracesResponse,
+    DeploymentConstraints,
+    DevicesOnOtherVersionsResponse,
     ErrorInfo,
     ErrorResponse,
     FinishReason,
@@ -109,6 +122,7 @@ from exo.api.types import (
     PlaceInstanceParams,
     PlacementPreview,
     PlacementPreviewResponse,
+    ResumeDeploymentResponse,
     StartDownloadParams,
     StartDownloadResponse,
     ToolCall,
@@ -143,9 +157,11 @@ from exo.api.types.openai_responses import (
     ResponsesRequest,
     ResponsesResponse,
 )
+from exo.master.deployments import spec_of
 from exo.master.image_store import ImageStore
 from exo.master.placement import (
-    placement_storage,
+    instance_beyond_memory,
+    shard_bytes,
 )
 from exo.master.placement import place_instance as get_instance_placements
 from exo.master.placement_utils import (
@@ -164,37 +180,69 @@ from exo.metrics import (
     record_tool_call_parse_failure,
     refresh_cluster_gauges,
     set_is_master,
+    set_requests_in_flight,
 )
 from exo.metrics import (
     render_latest as _render_metrics,
 )
 from exo.metrics.metrics import set_up as _metrics_set_up
 from exo.routing.event_router import NodeEventReceiver
+from exo.routing.membership import (
+    MembershipReader,
+    MembershipView,
+    Reachability,
+    instance_is_reachable,
+    reachable_topology,
+)
+from exo.routing.wire import WIRE_VERSION, DeviceOnOtherVersion, build_id
 from exo.shared.apply import apply
-from exo.shared.command_trace import meta as command_meta
 from exo.shared.command_trace import enabled as command_trace_enabled
+from exo.shared.command_trace import meta as command_meta
 from exo.shared.constants import (
     ENABLE_DISAGGREGATION,
     EXO_CACHE_HOME,
     EXO_EVENT_LOG_DIR,
     EXO_IMAGE_CACHE_DIR,
-    EXO_MAX_CHUNK_SIZE,
     EXO_TRACING_CACHE_DIR,
+    EXO_TRACING_ENABLED,
     dashboard_dir,
 )
-from exo.shared.election import ElectionMessage
-from exo.shared.logging import InterceptLogger
+from exo.shared.election import (
+    DEFAULT_ELECTION_TIMEOUT,
+    HEARTBEAT_INTERVAL,
+    MASTER_SILENCE_TIMEOUT,
+    ElectionMessage,
+)
+from exo.shared.model_readiness import (
+    MODEL_READY_WAIT_SECONDS,
+    NotReady,
+    instance_is_ready,
+    is_launched,
+    model_readiness,
+)
 from exo.shared.models import model_cards
 from exo.shared.models.model_cards import (
     ModelCard,
     ModelId,
     ModelTask,
 )
+from exo.shared.request_errors import (
+    DEVICE_UNREACHABLE,
+    INTERRUPTED,
+    MODEL_NOT_READY,
+    GenerationErrorCode,
+)
+from exo.shared.serving import (
+    NoInstanceForModelError,
+    candidate_instances,
+    prefill_endpoint_for,
+)
+from exo.shared.topology import Topology
 from exo.shared.tracing import TraceEvent, compute_stats, export_trace, load_trace_file
 from exo.shared.types.chunks import (
+    Chunk,
     ErrorChunk,
     ImageChunk,
-    InputImageChunk,
     PrefillProgressChunk,
     TokenChunk,
     ToolCallChunk,
@@ -203,37 +251,37 @@ from exo.shared.types.commands import (
     AddCustomModelCard,
     CancelDownload,
     Command,
-    CreateInstance,
+    CreateDeployment,
     DeleteCustomModelCard,
+    DeleteDeployment,
     DeleteDownload,
-    DeleteInstance,
     DeleteInstanceLink,
     DownloadCommand,
     ForwarderCommand,
     ForwarderDownloadCommand,
-    ImageEdits,
-    ImageGeneration,
-    PlaceInstance,
-    SendInputChunk,
+    ResumeDeployment,
     SetInstanceLink,
     StartDownload,
-    TaskCancelled,
-    TaskFinished,
-    TextGeneration,
 )
-from exo.shared.types.common import CommandId, Id, NodeId, SystemId
+from exo.shared.types.common import (
+    CommandId,
+    DeploymentId,
+    Id,
+    NodeId,
+    SessionId,
+    SystemId,
+)
+from exo.shared.types.deployments import DeploymentSpec
 from exo.shared.types.events import (
-    ChunkGenerated,
-    InstanceDeleted,
     NodeGatheredInfo,
-    TaskStatusUpdated,
     StateSnapshot,
-    TaskCreated,
-    TracesMerged,
+    TraceEventData,
+    TracesCollected,
 )
 from exo.shared.types.instance_link import InstanceLink, InstanceLinkId
-from exo.shared.types.memory import Memory
+from exo.shared.types.placement import PlacementRequest
 from exo.shared.types.state import State
+from exo.shared.types.tasks import GenerationTask, TaskId
 from exo.shared.types.tasks import (
     ImageEdits as ImageEditsTask,
 )
@@ -241,66 +289,80 @@ from exo.shared.types.tasks import (
     ImageGeneration as ImageGenerationTask,
 )
 from exo.shared.types.tasks import (
-    TaskId,
-    TaskStatus,
-)
-from exo.shared.types.tasks import (
     TextGeneration as TextGenerationTask,
 )
 from exo.shared.types.text_generation import (
-    Base64ImageHash,
     TextGenerationTaskParams,
 )
 from exo.shared.types.worker.downloads import DownloadCompleted
 from exo.shared.types.worker.instances import Instance, InstanceId, InstanceMeta
-from exo.shared.types.worker.runners import RunnerFailed, RunnerReady
-from exo.shared.types.worker.shards import Sharding
+from exo.shared.types.worker.runners import RunnerFailed
+from exo.shared.types.worker.shards import Sharding, whole_model_shard
 from exo.utils.banner import print_startup_banner
-from exo.utils.channels import Receiver, Sender, channel
+from exo.utils.channels import Receiver, Sender
 from exo.utils.power_sampler import PowerSampler
 from exo.utils.task_group import TaskGroup
+from exo.worker.plan import find_peer_repo_url
+from exo.worker.serving import RefusalError, ServingHost
 
 # Where that log used to be written; removed when the API starts
 _OLD_API_EVENT_LOG_DIR = EXO_EVENT_LOG_DIR / "api"
 ONBOARDING_COMPLETE_FILE = EXO_CACHE_HOME / "onboarding_complete"
-_GENERATION_INTERRUPTED_MESSAGE = (
-    "The model instance serving this request stopped before it finished"
-)
-
-
-# How long to wait for the cluster to accept a chat request before sending it again. A busy
-# node can take a while to see a request accepted (up to 18 s on four nodes streaming 800
-# events/s), and resending sooner only adds traffic. After about a minute the request ends
-# with an error instead of waiting forever.
-REQUEST_RESEND_WAITS = (10.0, 15.0, 30.0)
-_NOT_ACCEPTED_MESSAGE = "The cluster didn't accept the request. Please check that the model is running and try again."
+# How often a request waiting for its model to be ready checks on it
+_MODEL_READY_POLL_SECONDS = 0.2
 
 # Poll cadence for the EXO_JIT_PLACEMENT_WAIT_SECONDS retry loop. Node memory
 # reports arrive on the info-gatherer cadence (seconds), so polling faster
 # than this only re-reads the same stale state.
 _JIT_PLACEMENT_POLL_SECONDS = 2.0
 
-# How long cancel_command() waits for the worker's own real cancellation
-# path (TaskCancelled -> planner's next ~100ms tick -> synthesized
-# CancelTask -> runner.cancel_task() -> ExoBatchGenerator.cancel(), which
-# fixes the request's batched-decode session and lets the token stream end
-# NATURALLY) before falling back to a force-close of the stream.
-#
-# 2026-10-16: re-calibrated 5.0 -> 15.0 (Fable-reviewed). The legitimate
-# termination path costs planner tick (~0.1s) + a drain of up to
-# check_for_cancel_every decode tokens (calibrated <= 100; at the slowest
-# supported per-request decode rates that is 5-14s) + teardown/round-trips
-# (~0.5-1s), so 5.0s sat BELOW the worst-case legitimate latency and the
-# fallback fired on NORMAL cancels (live hardware: deterministic 504 at
-# 5.03/5.06s while the cancel itself completed correctly seconds later).
-# 15.0 covers >= 7 t/s per request; a genuinely hung/crashed runner remains
-# the only case expected to hit the fallback. KNOWN BOUND: very low
-# per-request rates (heavy concurrency / very deep context) can still
-# exceed this; the durable fix is making the runner's cancel check
-# wall-clock-bounded (>= 250-500ms) instead of every-N-tokens, after which
-# this deadline is pure headroom. See also
+# How long cancel_command() waits for this node's runner to have dropped the request before it
+# answers 504: a cancel is only reported as done when the runner really stopped. The runner takes
+# the cancellation up between steps: up to check_for_cancel_every decode tokens (calibrated
+# <= 100: 5-14 s at the slowest per-request rates we serve), plus round-trips. 15 s covers
+# >= 7 t/s per request; a hung runner is the only other case. See also
 # bench/section98_prefill_cancel_definition_of_done.py.
 CANCEL_ACK_TIMEOUT_SECONDS = 15.0
+
+
+# A request that changes the cluster (launching or stopping a model, say) is answered once this
+# node's state shows the change. Until then its command is sent again this often: it can be
+# dropped under load, and the master can die before applying it.
+CLUSTER_COMMAND_RESEND_INTERVAL = 5.0
+# ...and the request fails after this long. It covers losing the master: followers notice a
+# silent master within MASTER_SILENCE_TIMEOUT plus one heartbeat check, elect a new one (a
+# round, and maybe a second if the first is interrupted) and catch up from its state, where
+# the command is sent again.
+CLUSTER_COMMAND_TIMEOUT = (
+    MASTER_SILENCE_TIMEOUT + HEARTBEAT_INTERVAL + 2 * DEFAULT_ELECTION_TIMEOUT + 5.0
+)
+# A model that would fit only with a device this node can't reach now
+PLACEMENT_UNREACHABLE_MESSAGE = (
+    "A device that could hold this model can't be reached right now. Try again in a "
+    "moment."
+)
+# A launch onto a device this node can't reach now: its model couldn't load there
+LAUNCH_UNREACHABLE_MESSAGE = (
+    "A device this launch needs can't be reached right now. Try again in a moment."
+)
+_NOT_APPLIED_MESSAGE = (
+    "The cluster didn't confirm this change in time; the device coordinating it may have "
+    "been lost. Check the cluster's state and try again."
+)
+# ...for a launch or a new link, which this node then calls off (see WithdrawnClusterCommand)
+_WITHDRAWN_MESSAGE = (
+    "The cluster didn't confirm this change in time; the device coordinating it may have "
+    "been lost. The change was called off, so trying again won't make it twice."
+)
+# ...for a launch. The master also refuses, in its own log only, a launch its devices don't
+# have the memory for: another launch sent at the same time can take the memory after this
+# node checked. Nothing tells this node, so it learns of it only as the launch not showing.
+_LAUNCH_WITHDRAWN_MESSAGE = (
+    "The cluster didn't confirm this launch in time: the model may not have fitted in its "
+    "devices' memory (another launch got there first), or the device coordinating the "
+    "cluster may have been lost. The launch was called off, so trying again won't start "
+    "it twice."
+)
 
 
 class JitPlacementUnavailableError(Exception):
@@ -351,7 +413,74 @@ def _require_disaggregation_enabled() -> None:
         )
 
 
+@final
+class ModelUnreachableError(HTTPException):
+    """A 503 for a request whose model's instances all have a device this node can't reach
+    now: sent, it would wait for output that can't arrive. Also for a launch onto such a
+    device, whose model couldn't load there."""
+
+    code: GenerationErrorCode = "device_unreachable"
+
+    def __init__(self, message: str = DEVICE_UNREACHABLE) -> None:
+        super().__init__(status_code=HTTPStatus.SERVICE_UNAVAILABLE, detail=message)
+
+
+@final
+class ModelNotReadyError(HTTPException):
+    """A 503 for a request whose model isn't ready to serve"""
+
+    code: GenerationErrorCode = "model_not_ready"
+
+    def __init__(self, not_ready: NotReady):
+        super().__init__(
+            status_code=HTTPStatus.SERVICE_UNAVAILABLE,
+            detail=not_ready.message,
+            headers={"Retry-After": str(not_ready.retry_after_seconds)},
+        )
+
+
+@dataclass
+class PendingClusterCommand:
+    """A command that changes the cluster, waiting to be seen applied."""
+
+    command: ClusterCommand
+    applied: bool = False
+    # Set when the command is seen applied, or should be sent again at once
+    wake: anyio.Event = field(default_factory=anyio.Event)
+
+
+@dataclass(frozen=True)
+class AppliedClusterCommand:
+    """A change this node saw applied, kept in case the master that applied it is replaced by
+    one that never saw it: a master on the other side of a split that heals, or one lost
+    before its last events reached the next master."""
+
+    command: ClusterCommand
+    applied_at: float
+    # The master that applied it: None for the master this node started with
+    session: SessionId | None
+
+
+@dataclass
+class WithdrawnClusterCommand:
+    """A launch or new link whose request was answered 503. A copy can still apply later
+    (delivered late, or seen once a split heals); it is then undone, so a client that tried
+    again doesn't end up with two."""
+
+    command: ClusterCommand
+    undo: ClusterCommand
+    # Created when a copy applies and the undo starts; set once the undo has ended
+    undo_finished: anyio.Event | None = None
+    # When the request was answered 503 (time.monotonic())
+    withdrawn_at: float = field(default_factory=time.monotonic)
+
+
 class API:
+    # The master whose state this node last caught up from: None for the one it started with
+    _master_session: SessionId | None = None
+    # This node's side of serving requests; None without a worker
+    _serving_host: ServingHost | None = None
+
     def __init__(
         self,
         node_id: NodeId,
@@ -364,6 +493,15 @@ class API:
         download_command_sender: Sender[ForwarderDownloadCommand],
         # This lets us pause the API if an election is running
         election_receiver: Receiver[ElectionMessage],
+        # This node's own view of which nodes it reaches: requests that need a node it can't
+        # reach end at once
+        membership: MembershipReader,
+        # What discovery hears of devices that can't join: they run another version
+        devices_on_other_versions: Callable[[], list[DeviceOnOtherVersion]],
+        # This node's side of serving requests from other API nodes; None without a worker
+        serving_host: ServingHost | None = None,
+        # Which nodes serving treats as reachable; the membership's view if not given
+        serving_reachability: Reachability | None = None,
     ) -> None:
         self.state = State()
         self._recent_events = RecentEvents()
@@ -372,6 +510,8 @@ class API:
         self.download_command_sender = download_command_sender
         self.event_receiver = event_receiver
         self.election_receiver = election_receiver
+        self.membership = membership
+        self._devices_on_other_versions = devices_on_other_versions
         self.node_id: NodeId = node_id
         self.last_completed_election: int = 0
         self.port = port
@@ -381,12 +521,28 @@ class API:
         self.paused: bool = False
         self.paused_ev: anyio.Event = anyio.Event()
 
+        # Requests go straight to the nodes serving them (exo.api.serving_client), never
+        # through the master
+        self._serving_host = serving_host
+        self._serving = ServingClient(
+            node_id,
+            api_port=port,
+            host=serving_host,
+            state=lambda: self.state,
+            reachability=serving_reachability or membership,
+        )
+        # Traces of image requests from this node (EXO_TRACING_ENABLED): each rank's, until all
+        # of the request's ranks have sent theirs
+        self._trace_ranks: dict[TaskId, int] = {}
+        self._pending_traces: dict[TaskId, dict[int, list[TraceEventData]]] = {}
+
         _metrics_set_up(self.node_id)
         set_is_master(self.node_id, False)
 
         self.app = FastAPI()
 
         self.app.add_middleware(RequestLogger)
+        self.app.add_middleware(ClosesStreams)
 
         self._setup_exception_handlers()
         self._setup_cors()
@@ -401,24 +557,13 @@ class API:
             name="dashboard",
         )
 
-        self._text_generation_queues: dict[
-            CommandId,
-            Sender[TokenChunk | ErrorChunk | ToolCallChunk | PrefillProgressChunk],
-        ] = {}
-        self._image_generation_queues: dict[
-            CommandId, Sender[ImageChunk | ErrorChunk]
-        ] = {}
-        # Cancelling closes a command's stream just like losing its instance
-        # does, but it was requested, so the stream should not report an error
-        self._cancelled_command_ids: set[CommandId] = set()
         self._image_store = ImageStore(EXO_IMAGE_CACHE_DIR)
         self._tg: TaskGroup = TaskGroup()
 
         # --- JIT model lifecycle (only active when EXO_JIT_ENABLED) ---
         # Single-flight: concurrent first-requests for the same model trigger
         # ONE placement; all callers await the same event. Keyed by model_id.
-        # (Idle-unload bookkeeping/refcounting lives in the master, which owns
-        # instance teardown and sees every dispatch via event-sourced tasks.)
+        # (The idle unload lives in the master, which owns instance teardown.)
         self._jit_inflight_loads: dict[ModelId, anyio.Event] = {}
         # M2 dynamic swap: one swap at a time (POST /instance/swap).
         self._swap_lock = anyio.Lock()
@@ -428,39 +573,27 @@ class API:
         self._recent_events = RecentEvents()
         self.state = State()
         self._system_id = SystemId()
-        # Nothing routes chunks to the old queues any more, so close them to
-        # end their requests with an error instead of leaving them hanging
-        self._shutdown_queues(self._text_generation_queues)
-        self._shutdown_queues(self._image_generation_queues)
-        self._text_generation_queues = {}
-        self._image_generation_queues = {}
         self.unpause(result_clock)
         self.event_receiver.close()
         self.event_receiver = event_receiver
         self._tg.start_soon(self._apply_state)
-        # A JIT load coalesces on the API server that received the request;
-        # after an election the old waiters are gone, so wake and clear them
-        # (woken waiters re-check state and re-place if needed).
-        for ev in self._jit_inflight_loads.values():
-            ev.set()
+        # A JIT load coalesces on the API server that received the request; after an election
+        # its launch may be lost, so wake the waiters (they re-check the state and answer).
+        for loading in self._jit_inflight_loads.values():
+            loading.set()
         self._jit_inflight_loads = {}
 
     def follow_new_master(self, result_clock: int) -> None:
         """Carry on under a new master that took over the cluster's state: keep ours until
-        its snapshot replaces it, so the running models stay usable, but end the requests
-        in flight, whose output the old master was routing."""
+        its snapshot replaces it, so the running models stay usable. Requests in flight carry
+        on: the master isn't on their way."""
         logger.info("Following a new master")
         self._system_id = SystemId()
-        self._shutdown_queues(self._text_generation_queues)
-        self._shutdown_queues(self._image_generation_queues)
-        self._text_generation_queues = {}
-        self._image_generation_queues = {}
         self.unpause(result_clock)
-        # A JIT load coalesces on the API server that received the request;
-        # after an election the old waiters are gone, so wake and clear them
-        # (woken waiters re-check state and re-place if needed).
-        for ev in self._jit_inflight_loads.values():
-            ev.set()
+        # A JIT load coalesces on the API server that received the request; after an election
+        # its launch may be lost, so wake the waiters (they re-check the state and answer).
+        for loading in self._jit_inflight_loads.values():
+            loading.set()
         self._jit_inflight_loads = {}
 
     def unpause(self, result_clock: int):
@@ -471,9 +604,8 @@ class API:
         self.paused_ev = anyio.Event()
 
     def set_master(self, master_node_id: NodeId) -> None:
-        """Called by the Node after each election so `/metrics` can tell whether
-        this node is the authoritative observer for cluster-wide counters.
-        """
+        """Called by the Node after each election, for `/metrics`: the cluster's gauges are
+        refreshed by the master's node alone."""
         self._master_node_id = master_node_id
         set_is_master(self.node_id, self.is_master)
 
@@ -491,10 +623,14 @@ class API:
             error=ErrorInfo(
                 message=exc.detail,
                 type=HTTPStatus(exc.status_code).phrase,
-                code=exc.status_code,
+                code=exc.code
+                if isinstance(exc, (ModelNotReadyError, ModelUnreachableError))
+                else exc.status_code,
             )
         )
-        return JSONResponse(err.model_dump(), status_code=exc.status_code)
+        return JSONResponse(
+            err.model_dump(), status_code=exc.status_code, headers=exc.headers
+        )
 
     def _setup_cors(self) -> None:
         self.app.add_middleware(
@@ -507,6 +643,13 @@ class API:
 
     def _setup_routes(self) -> None:
         self.app.get("/node_id")(lambda: self.node_id)
+        # Between nodes only (members of the cluster): serving requests without the master
+        ClusterRoutes(
+            state=lambda: self.state,
+            host=self._serving_host,
+            streaming=self._serving.streams,
+            correlation_ids=self._serving.correlation_ids,
+        ).add_to(self.app)
         self.app.post("/instance")(self.create_instance)
         self.app.post("/instance/swap")(self.swap_instance)
         self.app.post("/place_instance")(self.place_instance)
@@ -515,11 +658,15 @@ class API:
         self.app.get("/instance/await", response_model=None)(self.await_instance)
         self.app.get("/instance/{instance_id}")(self.get_instance)
         self.app.delete("/instance/{instance_id}")(self.delete_instance)
+        self.app.post("/deployments/{deployment_id}/resume")(self.resume_deployment)
         self.app.get("/v1/instance-links")(self.list_instance_links)
         self.app.post("/v1/instance-links")(self.create_instance_link)
         self.app.put("/v1/instance-links/{link_id}")(self.update_instance_link)
         self.app.delete("/v1/instance-links/{link_id}")(self.delete_instance_link)
         self.app.get("/v1/feature-flags")(self.get_feature_flags)
+        self.app.get("/v1/devices-on-other-versions")(
+            self.get_devices_on_other_versions
+        )
         self.app.get("/models")(self.get_models)
         self.app.get("/v1/models")(self.get_models)
         self.app.post("/models/add")(self.add_custom_model)
@@ -562,6 +709,7 @@ class API:
 
         self.app.get("/metrics")(self.get_metrics)
         self.app.get("/state")(self.get_state)
+        self.app.get("/membership")(self.get_membership)
         self.app.get("/state/{path:path}")(self.get_state)
         self.app.get("/events")(self.get_events)
         self.app.post("/download/start")(self.start_download)
@@ -579,7 +727,13 @@ class API:
     def get_metrics(self) -> Response:
         if self.is_master:
             refresh_cluster_gauges(self.state.instances, self.state.runners)
+        set_requests_in_flight(self.node_id, len(self._serving.streams()))
         return Response(content=_render_metrics(), media_type=_METRICS_CONTENT_TYPE)
+
+    def get_membership(self) -> MembershipView:
+        """This node's own view of which nodes it can reach now (not the cluster's state: two
+        nodes may disagree for a moment)"""
+        return self.membership.view()
 
     def get_state(self, path: str = ""):
         if path == "":
@@ -602,24 +756,35 @@ class API:
     async def place_instance(self, payload: PlaceInstanceParams):
         # Refuse, with the reason, a placement the cluster can't hold. The master would
         # reject the command too, but only in its own log, so the caller never found out.
-        await self.get_placement(
+        placement = await self.get_placement(
             payload.model_id,
             payload.sharding,
             payload.instance_meta,
             payload.min_nodes,
         )
-        command = PlaceInstance(
-            model_card=await ModelCard.load(payload.model_id),
-            sharding=payload.sharding,
-            instance_meta=payload.instance_meta,
-            min_nodes=payload.min_nodes,
+        model_card = await ModelCard.load(payload.model_id)
+        deployment_id = DeploymentId()
+        # The placement made here is launched as it is, rather than asking the master to
+        # place the model again: a launch with a known id can be sent again until it shows
+        # up (to a new master, say) without ever starting two.
+        command = CreateDeployment(
+            deployment_id=deployment_id,
+            spec=DeploymentSpec(
+                model_id=payload.model_id,
+                sharding=payload.sharding,
+                instance_meta=payload.instance_meta,
+                min_nodes=payload.min_nodes,
+            ),
+            model_card=model_card,
+            instance=placement.model_copy(update={"deployment_id": deployment_id}),
         )
-        await self._send(command)
+        await self._apply_cluster_command(command)
 
         return CreateInstanceResponse(
             message="Command received.",
             command_id=command.command_id,
-            model_card=command.model_card,
+            model_card=model_card,
+            deployment_id=deployment_id,
         )
 
     async def create_instance(
@@ -627,26 +792,53 @@ class API:
     ) -> CreateInstanceResponse:
         instance = payload.instance
         model_card = await ModelCard.load(instance.shard_assignments.model_id)
-        required_memory = placement_storage(
-            model_card
-        )  # a streaming DSv4.1 lane needs its pool placed, not the whole checkpoint
-        available_memory = self._calculate_total_available_memory()
+        # The same placement posted again (a double click, a client's retry) needs no check:
+        # it is answered once it runs, for the deployment it runs for
+        if instance.instance_id not in self.state.instances:
+            # Sent, it would be refused (the master doesn't launch onto a node it can't
+            # reach), and the API would wait for it to show until CLUSTER_COMMAND_TIMEOUT
+            if not instance_is_reachable(self.membership, instance):
+                raise ModelUnreachableError(LAUNCH_UNREACHABLE_MESSAGE)
+            # Each node has to hold its own shard: memory free elsewhere is no use to it
+            if (shortfall := instance_beyond_memory(instance, self.state)) is not None:
+                raise HTTPException(status_code=400, detail=shortfall)
 
-        if required_memory > available_memory:
-            raise HTTPException(
-                status_code=400,
-                detail=f"Insufficient memory to create instance. Required: {required_memory.in_gb:.1f}GB, Available: {available_memory.in_gb:.1f}GB",
-            )
-
-        command = CreateInstance(
-            instance=instance,
+        # adurham fork: a launch without constraints stays on the nodes it names, as an
+        # instance always did. Upstream lets such a model be placed again on any node that has
+        # its files, which could put both of our one-per-Studio lanes on one Studio. (The
+        # dashboard always sends its constraints, so its launches follow upstream's rule.)
+        constraints = payload.constraints or DeploymentConstraints(
+            min_nodes=len(instance.shard_assignments.node_to_runner),
+            pinned_nodes=list(instance.shard_assignments.node_to_runner),
         )
-        await self._send(command)
-
+        # A retry of a placement whose launch was called off after a 503 launches it under
+        # the same deployment, so that a late copy of the first launch is the same launch,
+        # and a stop of it covers both. Unless that late copy already applied and is being
+        # undone: the retry then waits for the undo, and is a new launch. Decided with nothing
+        # awaited before the command is sent, which takes the called-off launch over.
+        withdrawn = self._withdrawn_cluster_commands.get(instance.instance_id)
+        deployment_id = (
+            withdrawn.command.deployment_id
+            if withdrawn is not None
+            and withdrawn.undo_finished is None
+            and isinstance(withdrawn.command, CreateDeployment)
+            else DeploymentId()
+        )
+        command = CreateDeployment(
+            deployment_id=deployment_id,
+            spec=spec_of(instance, constraints.min_nodes, constraints.pinned_nodes),
+            model_card=model_card,
+            instance=instance.model_copy(update={"deployment_id": deployment_id}),
+        )
+        await self._apply_cluster_command(command)
+        # The same placement may have been posted twice at once: it runs for whichever
+        # launch the master took first
+        running = self.state.instances.get(instance.instance_id)
         return CreateInstanceResponse(
             message="Command received.",
             command_id=command.command_id,
             model_card=model_card,
+            deployment_id=deployment_id if running is None else running.deployment_id,
         )
 
     async def get_placement(
@@ -657,26 +849,43 @@ class API:
         min_nodes: int = 1,
     ) -> Instance:
         model_card = await ModelCard.load(model_id)
+        return self._placement_of(
+            PlacementRequest(
+                model_card=model_card,
+                sharding=sharding,
+                instance_meta=instance_meta,
+                min_nodes=min_nodes,
+            )
+        )
 
-        try:
-            placements = get_instance_placements(
-                PlaceInstance(
-                    model_card=model_card,
-                    sharding=sharding,
-                    instance_meta=instance_meta,
-                    min_nodes=min_nodes,
-                ),
+    def _placement_of(self, request: PlacementRequest) -> Instance:
+        """The instance this node's state places for the request now. Raises an HTTP error that
+        says why if there is none."""
+
+        def place(topology: Topology) -> Mapping[InstanceId, Instance]:
+            return get_instance_placements(
+                request,
                 node_memory=self.state.node_memory,
                 node_network=self.state.node_network,
                 node_backends=self.state.node_backends,
-                topology=self.state.topology,
+                topology=topology,
                 current_instances=self.state.instances,
                 download_status=self.state.downloads,
                 node_rdma_ctl=self.state.node_rdma_ctl,
-                node_identities=self.state.node_identities,
                 runners=self.state.runners,
+                node_identities=self.state.node_identities,
             )
+
+        # Not on a node this node can't reach now: the model couldn't load there
+        reachable = reachable_topology(self.membership, self.state.topology)
+        try:
+            placements = place(reachable)
         except ValueError as exc:
+            # It would fit with the nodes it can't reach: say that, not why it doesn't fit
+            if reachable is not self.state.topology:
+                with contextlib.suppress(ValueError):
+                    place(self.state.topology)
+                    raise ModelUnreachableError(PLACEMENT_UNREACHABLE_MESSAGE) from exc
             raise HTTPException(status_code=400, detail=str(exc)) from exc
 
         current_ids = set(self.state.instances.keys())
@@ -699,8 +908,10 @@ class API:
         seen: set[tuple[ModelId, Sharding, InstanceMeta, int]] = set()
         previews: list[PlacementPreview] = []
         required_nodes = set(node_ids) if node_ids else None
+        # Not on a node this node can't reach now: the model couldn't load there
+        topology = reachable_topology(self.membership, self.state.topology)
 
-        if len(list(self.state.topology.list_nodes())) == 0:
+        if len(list(topology.list_nodes())) == 0:
             return PlacementPreviewResponse(previews=[])
 
         try:
@@ -715,9 +926,7 @@ class API:
                 instance_combinations.extend(
                     [
                         (sharding, instance_meta, i)
-                        for i in range(
-                            1, len(list(self.state.topology.list_nodes())) + 1
-                        )
+                        for i in range(1, len(list(topology.list_nodes())) + 1)
                     ]
                 )
         # TODO: PDD
@@ -726,7 +935,7 @@ class API:
         for sharding, instance_meta, min_nodes in instance_combinations:
             try:
                 placements = get_instance_placements(
-                    PlaceInstance(
+                    PlacementRequest(
                         model_card=model_card,
                         sharding=sharding,
                         instance_meta=instance_meta,
@@ -735,13 +944,13 @@ class API:
                     node_memory=self.state.node_memory,
                     node_network=self.state.node_network,
                     node_backends=self.state.node_backends,
-                    topology=self.state.topology,
+                    topology=topology,
                     current_instances=self.state.instances,
                     required_nodes=required_nodes,
                     download_status=self.state.downloads,
                     node_rdma_ctl=self.state.node_rdma_ctl,
-                    node_identities=self.state.node_identities,
                     runners=self.state.runners,
+                    node_identities=self.state.node_identities,
                 )
             except ValueError as exc:
                 if (model_card.model_id, sharding, instance_meta, 0) not in seen:
@@ -782,14 +991,11 @@ class API:
             shard_assignments = instance.shard_assignments
             placement_node_ids = list(shard_assignments.node_to_runner.keys())
 
-            memory_delta_by_node: dict[str, int] = {}
-            if placement_node_ids:
-                total_bytes = model_card.storage_size.in_bytes
-                per_node = total_bytes // len(placement_node_ids)
-                remainder = total_bytes % len(placement_node_ids)
-                for index, node_id in enumerate(sorted(placement_node_ids, key=str)):
-                    extra = 1 if index < remainder else 0
-                    memory_delta_by_node[str(node_id)] = per_node + extra
+            # Each node's share: pipeline gives a node layers in proportion to its memory
+            memory_delta_by_node = {
+                str(node_id): shard_bytes(shard_assignments.runner_to_shard[runner_id])
+                for node_id, runner_id in shard_assignments.node_to_runner.items()
+            }
 
             if (
                 model_card.model_id,
@@ -866,13 +1072,17 @@ class API:
         )
 
     async def delete_instance(self, instance_id: InstanceId) -> DeleteInstanceResponse:
-        if instance_id not in self.state.instances:
+        """Stop a model: by the id of its instance, or of its deployment (which also stops
+        one that waits to be placed again)."""
+        if (instance := self.state.instances.get(instance_id)) is not None:
+            deployment_id = instance.deployment_id
+        elif DeploymentId(instance_id) in self.state.deployments:
+            deployment_id = DeploymentId(instance_id)
+        else:
             raise HTTPException(status_code=404, detail="Instance not found")
 
-        command = DeleteInstance(
-            instance_id=instance_id,
-        )
-        await self._send(command)
+        command = DeleteDeployment(deployment_id=deployment_id)
+        await self._apply_cluster_command(command)
         return DeleteInstanceResponse(
             message="Command received.",
             command_id=command.command_id,
@@ -886,6 +1096,32 @@ class API:
         failure + rollback result). See ``exo.api.swap`` for the sequence.
         """
         return await swap_instances(self, payload)
+
+    async def get_devices_on_other_versions(self) -> DevicesOnOtherVersionsResponse:
+        """Devices on the network under this cluster's name that can't join it, because they
+        run another version of exo. This node's view: what its discovery heard."""
+        return DevicesOnOtherVersionsResponse(
+            wire_version=WIRE_VERSION,
+            build_id=build_id(),
+            devices=self._devices_on_other_versions(),
+        )
+
+    async def resume_deployment(
+        self, deployment_id: DeploymentId
+    ) -> ResumeDeploymentResponse:
+        """Place a held or waiting model now."""
+        if deployment_id not in self.state.deployments:
+            raise HTTPException(status_code=404, detail="Deployment not found")
+        command = ResumeDeployment(
+            deployment_id=deployment_id,
+            revision=self.state.deployments[deployment_id].revision,
+        )
+        await self._apply_cluster_command(command)
+        return ResumeDeploymentResponse(
+            message="Command received.",
+            command_id=command.command_id,
+            deployment_id=deployment_id,
+        )
 
     async def get_feature_flags(self) -> dict[str, bool]:
         return {"disaggregation": ENABLE_DISAGGREGATION}
@@ -915,7 +1151,7 @@ class API:
             prefill_instances=list(body.prefill_instances),
             decode_instances=list(body.decode_instances),
         )
-        await self._send(command)
+        await self._apply_cluster_command(command)
         return InstanceLinkResponse(
             message="Command received.", command_id=command.command_id
         )
@@ -925,168 +1161,273 @@ class API:
     ) -> InstanceLinkResponse:
         _require_disaggregation_enabled()
         command = DeleteInstanceLink(link_id=link_id)
-        await self._send(command)
+        await self._apply_cluster_command(command)
         return InstanceLinkResponse(
             message="Command received.", command_id=command.command_id
         )
 
     async def cancel_command(self, command_id: CommandId) -> CancelCommandResponse:
-        """Cancel an active command: notify the worker, then let the
-        cancellation actually take effect before finishing the command.
+        """Cancel a request of this node's: closing its stream cancels it on every rank.
 
-        2026-08-09 (real-hardware finding, design doc Section 27): this
-        method used to send ``TaskCancelled`` and then IMMEDIATELY call
-        ``sender.close()`` in the same breath. Closing the sender makes
-        ``_token_chunk_stream``'s ``async for chunk in token_chunks:``
-        end via a normal ``StopAsyncIteration`` (NOT the
-        ``anyio.get_cancelled_exc_class()`` except branch -- that only
-        fires when the CLIENT disconnects, not when the SERVER closes
-        the queue), so its ``finally:`` block unconditionally sent
-        ``TaskFinished`` essentially synchronously afterward. The
-        master's ``TaskFinished`` handler pops ``command_task_mapping``
-        and emits ``TaskDeleted`` with NO check of the task's current
-        status -- deleting the task from tracked state before
-        ``worker/main.py``'s ``plan_step()`` (a plain 100ms poll loop,
-        confirmed by reading it -- NOT event-triggered) ever got a
-        chance to observe ``TaskStatus.Cancelled`` and call
-        ``worker/plan.py``'s ``_cancel_tasks()`` to synthesize a real
-        ``CancelTask`` task for the worker. Confirmed via real hardware
-        logs: `grep 'Worker plan: CancelTask'` returned ZERO matches
-        across three separate live cancel attempts, while `grep
-        'Worker plan: TextGeneration'` fired reliably for every real
-        generation task -- proving this specific task class never once
-        reached the worker's own planner dispatch, a hard (not rare)
-        race given the near-zero latency between the two commands vs.
-        the 100ms poll interval. The runner therefore never received
-        ANY cancellation signal on this path, and kept decoding to
-        natural completion every time.
-
-        Fix: do NOT eagerly close the sender / finish the command here.
-        Send ``TaskCancelled`` and return -- the planner's own next
-        tick sees the task genuinely still tracked as ``Cancelled``,
-        dispatches the real ``CancelTask``, the runner stops
-        generating, and the token stream ends NATURALLY through the
-        exact same ``_token_chunk_stream`` teardown path every other
-        completion already uses (no protocol change, no new call
-        sites, ``TaskFinished``'s existing shared semantics at its
-        other 2 call sites are untouched).
-
-        Safety-valve fallback (a genuinely hung/dead runner is
-        precisely when a user most wants cancel to actually work):
-        after sending ``TaskCancelled``, wait up to
-        ``CANCEL_ACK_TIMEOUT_SECONDS`` for the task to actually leave
-        tracked state (``self.state.tasks``) via the real completion
-        path. If it hasn't by then, fall back to the OLD eager-close
-        behavior so the client's HTTP call still returns promptly
-        rather than hanging forever on a stuck worker.
-        """
-        sender = self._text_generation_queues.get(
-            command_id
-        ) or self._image_generation_queues.get(command_id)
-        if sender is None:
+        adurham fork: answer only once every runner that has the request has dropped it, on
+        this node and on others, and 504 if one hasn't within CANCEL_ACK_TIMEOUT_SECONDS, or
+        its node doesn't say: a runner that keeps computing must never be reported as
+        cancelled."""
+        stream = self._serving.stream(command_id)
+        if stream is None:
             raise HTTPException(
                 status_code=404,
                 detail="Command not found or already completed",
             )
-
-        task_id = self._find_task_for_command(command_id)
-        self._cancelled_command_ids.add(command_id)
-        await self._send(TaskCancelled(cancelled_command_id=command_id))
-
-        if task_id is not None:
-            deadline = time.monotonic() + CANCEL_ACK_TIMEOUT_SECONDS
-            while time.monotonic() < deadline:
-                if task_id not in self.state.tasks:
-                    # The real completion path already ran: the runner
-                    # genuinely stopped, _token_chunk_stream ended
-                    # naturally, and TaskFinished/TaskDeleted already
-                    # fired through the normal flow. Nothing left to do.
-                    return CancelCommandResponse(
-                        message="Command cancelled.",
-                        command_id=command_id,
-                    )
+        stream.cancel()
+        with anyio.move_on_after(CANCEL_ACK_TIMEOUT_SECONDS) as waiting:
+            while await self._may_still_run(stream):
                 await anyio.sleep(0.05)
+        if waiting.cancelled_caught:
             logger.error(
-                f"cancel_command({command_id}): task {task_id} did not "
-                f"reach a terminal state within "
-                f"{CANCEL_ACK_TIMEOUT_SECONDS}s of TaskCancelled -- "
-                f"falling back to force-closing the stream so this HTTP "
-                f"call doesn't hang on an apparently-stuck runner. This is "
-                f"NOT a successful cancel: the runner never confirmed it "
-                f"stopped and may still be generating."
+                f"cancel_command({command_id}): no word that the runners dropped the request "
+                f"after {CANCEL_ACK_TIMEOUT_SECONDS:.0f}s; it may still be generating"
             )
-            # 2026-08-16 (design doc Section 98): the force-close below is
-            # ONLY a liveness guard so this HTTP call can't hang forever on
-            # a stuck runner -- it must NEVER be reported to the client as
-            # a successful cancel, because the runner-side terminal-state
-            # signal (task_id leaving self.state.tasks, checked above) is
-            # the only thing that actually proves the runner stopped. A
-            # live-hardware run logged exactly this fallback firing while
-            # the runner kept computing, and the API still returned HTTP
-            # 200 -- masking the failure. Raise a distinguishable non-200
-            # status instead of returning CancelCommandResponse so the
-            # client (and any test harness) can tell the two cases apart.
-            sender.close()
             raise HTTPException(
                 status_code=504,
                 detail=(
                     f"Command {command_id} was not confirmed cancelled by "
                     f"the runner within {CANCEL_ACK_TIMEOUT_SECONDS}s; the "
-                    f"stream was force-closed as a last resort but the "
+                    f"stream was closed but the "
                     f"runner may still be running the task."
                 ),
             )
-
-        sender.close()
-
         return CancelCommandResponse(
             message="Command cancelled.",
             command_id=command_id,
         )
 
+    async def runners_on(self, node_id: NodeId) -> set[str] | None:
+        """The runners whose process exists on a node now (one being stopped stays until it
+        has exited), or None if the node doesn't answer"""
+        return await self._serving.runners_on(node_id)
+
+    async def _may_still_run(self, stream: ServeStream) -> bool:
+        """Whether a runner of the request's instance still holds it, or its node doesn't say"""
+        for node_id in stream.nodes:
+            held = await self._serving.requests_held_on(node_id)
+            if held is None or any(
+                stream.task.task_id in tasks for tasks in held.values()
+            ):
+                return True
+        return False
+
+    def instances_in_use(self) -> Set[InstanceId]:
+        """The instances with a request from this node's API, from when it is sent to one"""
+        return self._serving.in_flight().keys()
+
+    # --- requests ---------------------------------------------------------------------------
+
+    async def _start(
+        self,
+        task_params: TextGenerationTaskParams
+        | ImageGenerationTaskParams
+        | ImageEditsTaskParams,
+    ) -> ServeStream:
+        """Send a request to the best instance of its model that takes it, and return its
+        stream once every rank of that instance holds it. 503 if none takes it.
+
+        An instance its output node says isn't ready (this node's view lags: a runner just
+        failed and is being started again) is waited for as a model that isn't ready is
+        (MODEL_READY_WAIT_SECONDS): a refused request ran nowhere, so it is sent again."""
+        deadline = anyio.current_time() + MODEL_READY_WAIT_SECONDS
+        command_id = CommandId()
+        while True:
+            refusal = await self._try_instances(task_params, command_id)
+            if isinstance(refusal, ServeStream):
+                close_with_exchange(refusal)
+                return refusal
+            if refusal.message == DEVICE_UNREACHABLE:
+                raise ModelUnreachableError()
+            if (
+                not refusal.message.startswith(MODEL_NOT_READY)
+                or anyio.current_time() >= deadline
+            ):
+                raise HTTPException(
+                    status_code=503,
+                    detail=refusal.message,
+                    headers={"Retry-After": str(refusal.retry_after_seconds)}
+                    if refusal.retry_after_seconds is not None
+                    else None,
+                )
+            await anyio.sleep(_MODEL_READY_POLL_SECONDS)
+
+    async def _try_instances(
+        self,
+        task_params: TextGenerationTaskParams
+        | ImageGenerationTaskParams
+        | ImageEditsTaskParams,
+        command_id: CommandId,
+    ) -> ServeStream | NoInstanceForModelError:
+        """The stream of the first instance that takes the request, or why none did"""
+        images = not isinstance(task_params, TextGenerationTaskParams)
+        try:
+            candidates = candidate_instances(
+                self.state,
+                ModelId(task_params.model),
+                self._serving.in_flight(),
+                lambda instance: self._can_serve(instance, images=images),
+            )
+        except NoInstanceForModelError as error:
+            return error
+        refusal = NoInstanceForModelError(DEVICE_UNREACHABLE)
+        for instance_id in candidates:
+            instance = self.state.instances.get(instance_id)
+            if instance is None:
+                continue
+            task = self._task_for(task_params, command_id, instance_id)
+            try:
+                stream = await self._serving.open(task, instance)
+            except UnroutableError:
+                continue
+            except RefusalError as error:
+                refusal = NoInstanceForModelError(error.message)
+                continue
+            if images and EXO_TRACING_ENABLED:
+                self._trace_ranks[task.task_id] = len(
+                    instance.shard_assignments.runner_to_shard
+                )
+            return stream
+        return refusal
+
+    def _can_serve(self, instance: Instance, *, images: bool) -> bool:
+        """Whether a request can go to this instance: this node reaches every node of it, in
+        its membership view (as _reachable_model_readiness has it, which checks the model as a
+        whole), and has an address of its output node. An instance on a node it can't reach is
+        never tried: that node may accept the connection and never answer."""
+        return instance_is_reachable(
+            self.membership, instance
+        ) and self._serving.routable(instance, images=images)
+
+    def _task_for(
+        self,
+        task_params: TextGenerationTaskParams
+        | ImageGenerationTaskParams
+        | ImageEditsTaskParams,
+        command_id: CommandId,
+        instance_id: InstanceId,
+    ) -> GenerationTask:
+        match task_params:
+            case TextGenerationTaskParams():
+                return TextGenerationTask(
+                    command_id=command_id,
+                    instance_id=instance_id,
+                    task_params=task_params.model_copy(
+                        update={
+                            "prefill_endpoint": prefill_endpoint_for(
+                                self.state, instance_id, self._serving.in_flight()
+                            )
+                        }
+                    ),
+                )
+            case ImageEditsTaskParams():
+                return ImageEditsTask(
+                    command_id=command_id,
+                    instance_id=instance_id,
+                    task_params=task_params,
+                )
+            case ImageGenerationTaskParams():
+                return ImageGenerationTask(
+                    command_id=command_id,
+                    instance_id=instance_id,
+                    task_params=task_params,
+                )
+
+    async def _start_text(self, task_params: TextGenerationTaskParams) -> ServeStream:
+        task_params = task_params.with_card_sampling_defaults()
+        # Resolve the sampling seed at ADMISSION, exactly like _ensure_seed
+        # does for image generation ("for distributed consistency"). The
+        # engine's per-task fallback (batch_generate.py / generate.py) seeds
+        # the global MLX PRNG with a FIXED 42 whenever seed is None — which
+        # made every seedless request fully deterministic: byte-identical
+        # completions for byte-identical requests (verified live 2026-07-27,
+        # two identical seedless /v1/chat/completions calls at temp 0.8
+        # returned identical tokens). That silently broke every client-side
+        # retry-for-diversity strategy: a retry of a degenerate draw replayed
+        # the SAME degenerate draw with probability 1 (the hard_eval
+        # empty-content failure loop), and it diverges from OpenAI/Ollama
+        # semantics where determinism is opt-IN via an explicit `seed`.
+        # Resolving a random seed HERE keeps pipeline-parallel ranks in
+        # lockstep (the seed rides inside task_params, identical on every
+        # rank — rank-local entropy would desync sampling, which must be
+        # byte-identical across ranks), preserves explicit-seed determinism
+        # for clients that ask for it, and leaves engine-internal/bench
+        # constructions (which bypass this API path) on their reproducible
+        # fixed seed.
+        if task_params.seed is None:
+            task_params = task_params.model_copy(
+                update={"seed": random.randint(0, 2**32 - 1)}
+            )
+        return await self._start(task_params)
+
+    async def _chunks(self, stream: ServeStream) -> AsyncGenerator[Chunk, None]:
+        """A request's output, counted in this node's `/metrics` as it goes by. A request's
+        chunks pass only through the node whose API it came to, so each node counts its own
+        requests and nothing is counted twice."""
+        async with contextlib.aclosing(stream.chunks()) as chunks:
+            async for chunk in chunks:
+                self._record_chunk_metrics(stream.task.instance_id, chunk)
+                yield chunk
+
+    def _record_chunk_metrics(self, instance_id: InstanceId, chunk: Chunk) -> None:
+        record_chunk_generated(chunk)
+        # Tool-call parse failures arrive as ErrorChunks (no GenerationStats),
+        # so they never reach record_generation_complete below. Count them here
+        # by kind — this is the only place the parse-failure rate is observable.
+        if (
+            isinstance(chunk, ErrorChunk)
+            and chunk.tool_call_parse_failure_kind is not None
+        ):
+            record_tool_call_parse_failure(
+                instance_id=instance_id,
+                model_id=str(chunk.model),
+                failure_kind=chunk.tool_call_parse_failure_kind,
+            )
+        elif (
+            isinstance(chunk, (TokenChunk, ToolCallChunk))
+            and chunk.stats is not None
+            and chunk.finish_reason is not None
+        ):
+            record_generation_complete(
+                instance_id=instance_id,
+                model_id=str(chunk.model),
+                stats=chunk.stats,
+                finish_reason=chunk.finish_reason,
+            )
+
     async def _token_chunk_stream(
-        self, text_generation: TextGeneration
+        self, stream: ServeStream
     ) -> AsyncGenerator[
         TokenChunk | ErrorChunk | ToolCallChunk | PrefillProgressChunk, None
     ]:
-        """Yield chunks for a given command until completion.
+        """Yield a request's chunks until it completes.
 
         This is the internal low-level stream used by all API adapters.
         """
-        command_id = text_generation.command_id
-        try:
-            self._text_generation_queues[command_id], recv = channel[
-                TokenChunk | ErrorChunk | ToolCallChunk | PrefillProgressChunk
-            ]()
-
-            with recv as token_chunks:
-                async for chunk in token_chunks:
-                    yield chunk
-                    if isinstance(chunk, PrefillProgressChunk):
-                        continue
-                    if chunk.finish_reason is not None:
-                        break
-                else:
-                    # The stream was closed before the generation finished
-                    if command_id not in self._cancelled_command_ids:
-                        yield ErrorChunk(
-                            model=text_generation.task_params.model,
-                            error_message=_GENERATION_INTERRUPTED_MESSAGE,
-                        )
-
-        except anyio.get_cancelled_exc_class():
-            await self._send_from_cleanup(
-                TaskCancelled(cancelled_command_id=command_id)
-            )
-            raise
-        finally:
-            await self._finish(command_id)
-            if command_id in self._text_generation_queues:
-                del self._text_generation_queues[command_id]
-            self._cancelled_command_ids.discard(command_id)
+        async with contextlib.aclosing(self._chunks(stream)) as chunks:
+            async for chunk in chunks:
+                if isinstance(chunk, ImageChunk):
+                    continue
+                yield chunk
+                if isinstance(chunk, PrefillProgressChunk):
+                    continue
+                if chunk.finish_reason is not None:
+                    break
+            else:
+                # The stream was closed before the generation finished
+                if not stream.cancelled:
+                    yield ErrorChunk(
+                        model=ModelId(stream.task.task_params.model),
+                        error_message=INTERRUPTED,
+                    )
 
     async def _collect_text_generation_with_stats(
-        self, text_generation: TextGeneration
+        self, stream: ServeStream
     ) -> BenchChatCompletionResponse:
         sampler = PowerSampler(get_node_system=lambda: self.state.node_system)
         text_parts: list[str] = []
@@ -1099,7 +1440,7 @@ class API:
         async with anyio.create_task_group() as tg:
             tg.start_soon(sampler.run)
 
-            async for chunk in self._token_chunk_stream(text_generation):
+            async for chunk in self._token_chunk_stream(stream):
                 if isinstance(chunk, PrefillProgressChunk):
                     continue
 
@@ -1138,7 +1479,7 @@ class API:
         assert model is not None
 
         return BenchChatCompletionResponse(
-            id=text_generation.command_id,
+            id=stream.command_id,
             created=int(time.time()),
             model=model,
             choices=[
@@ -1161,71 +1502,6 @@ class API:
             "TODO: we should send a notification to the user to download the model"
         )
 
-    async def _send_text_generation_with_images(
-        self, task_params: TextGenerationTaskParams
-    ) -> TextGeneration:
-        task_params = task_params.with_card_sampling_defaults()
-        # Resolve the sampling seed at ADMISSION, exactly like _ensure_seed
-        # does for image generation ("for distributed consistency"). The
-        # engine's per-task fallback (batch_generate.py / generate.py) seeds
-        # the global MLX PRNG with a FIXED 42 whenever seed is None — which
-        # made every seedless request fully deterministic: byte-identical
-        # completions for byte-identical requests (verified live 2026-07-27,
-        # two identical seedless /v1/chat/completions calls at temp 0.8
-        # returned identical tokens). That silently broke every client-side
-        # retry-for-diversity strategy: a retry of a degenerate draw replayed
-        # the SAME degenerate draw with probability 1 (the hard_eval
-        # empty-content failure loop), and it diverges from OpenAI/Ollama
-        # semantics where determinism is opt-IN via an explicit `seed`.
-        # Resolving a random seed HERE keeps pipeline-parallel ranks in
-        # lockstep (the seed rides inside task_params, identical on every
-        # rank — rank-local entropy would desync sampling, which must be
-        # byte-identical across ranks), preserves explicit-seed determinism
-        # for clients that ask for it, and leaves engine-internal/bench
-        # constructions (which bypass this API path) on their reproducible
-        # fixed seed.
-        if task_params.seed is None:
-            task_params = task_params.model_copy(
-                update={"seed": random.randint(0, 2**32 - 1)}
-            )
-        images = task_params.images
-        if not images:
-            command = TextGeneration(task_params=task_params)
-            await self._send(command)
-            return command
-
-        hashes = [hashlib.sha256(img.encode("ascii")).hexdigest() for img in images]
-        all_hashes = {idx: Base64ImageHash(h) for idx, h in enumerate(hashes)}
-        task_params = task_params.model_copy(
-            update={"images": [], "image_hashes": all_hashes}
-        )
-        command = TextGeneration(task_params=task_params)
-
-        # Every request carries its own images. Nodes keep them only while they need them,
-        # and a node that restarted, joined later or caught up from a state snapshot never
-        # saw an earlier request's images anyway.
-        all_chunks: list[tuple[int, str]] = []
-        for img_idx, img_data in enumerate(images):
-            for i in range(0, len(img_data), EXO_MAX_CHUNK_SIZE):
-                all_chunks.append((img_idx, img_data[i : i + EXO_MAX_CHUNK_SIZE]))
-
-        for global_idx, (img_idx, chunk_data) in enumerate(all_chunks):
-            await self._send(
-                SendInputChunk(
-                    chunk=InputImageChunk(
-                        model=task_params.model,
-                        command_id=command.command_id,
-                        data=chunk_data,
-                        chunk_index=global_idx,
-                        total_chunks=len(all_chunks),
-                        image_index=img_idx,
-                    )
-                )
-            )
-
-        await self._send(command)
-        return command
-
     async def chat_completions(
         self,
         payload: ChatCompletionRequest,
@@ -1234,11 +1510,10 @@ class API:
         """OpenAI Chat Completions API - adapter."""
         # Round-11 a1 (handler_entered): first statement, AFTER pydantic
         # validation (FastAPI validates `payload: ChatCompletionRequest`
-        # before this handler is ever called -- see CODE-READ.md's citation
-        # of main.py:1129-1131 in the pre-instrumentation source). Labelled
-        # honestly as post-validation: recv_headers/body_read_done would
-        # need hypercorn-level ASGI middleware hooks, out of scope this
-        # round (see tmp/perf-campaign-2/round11/PHASE-MARKS-NOTES.md).
+        # before this handler is ever called). Labelled honestly as
+        # post-validation: recv_headers/body_read_done would need
+        # hypercorn-level ASGI middleware hooks (see
+        # tmp/perf-campaign-2/round11/PHASE-MARKS-NOTES.md).
         _phase_recorder = new_recorder()
         # X-MLX-Class header -> request class (interactive | normal | background)
         # so the worker can schedule a human's turn ahead of background jobs.
@@ -1252,26 +1527,25 @@ class API:
         )
         if _phase_recorder is not None:
             # Round-11 a2 (messages_serialized): covers the full
-            # chat_request_to_text_generation call -- the ~55-message walk
-            # + model_dump (chat_completions.py:144-147).
+            # chat_request_to_text_generation call -- the message walk
+            # + model_dump.
             _phase_recorder.mark("messages_serialized_ms")
         validated_model = await self._validate_model_has_instance(task_params.model)
         task_params = task_params.model_copy(update={"model": validated_model})
 
-        command = await self._send_text_generation_with_images(task_params)
+        stream = await self._start_text(task_params)
         if _phase_recorder is not None:
-            # Round-11 a3 (command_published): covers
-            # _send_text_generation_with_images, which ends in
-            # `await self._send(command)` -- the gossip publish.
+            # Round-11 a3 (command_published): every rank holds the request's task (it was
+            # the gossip publish while requests still went through the master).
             _phase_recorder.mark("command_published_ms")
-            register_phase_marks(command.command_id, _phase_recorder)
+            register_phase_marks(stream.command_id, _phase_recorder)
 
         if payload.stream:
             return StreamingResponse(
                 with_sse_keepalive(
                     generate_chat_stream(
-                        command.command_id,
-                        self._token_chunk_stream(command),
+                        stream.command_id,
+                        self._token_chunk_stream(stream),
                     ),
                 ),
                 media_type="text/event-stream",
@@ -1284,8 +1558,8 @@ class API:
         else:
             return CollectedResponse(
                 collect_chat_response(
-                    command.command_id,
-                    self._token_chunk_stream(command),
+                    stream.command_id,
+                    self._token_chunk_stream(stream),
                 ),
                 media_type="application/json",
             )
@@ -1323,14 +1597,14 @@ class API:
             }
         )
 
-        command = await self._send_text_generation_with_images(task_params)
+        stream = await self._start_text(task_params)
 
         if payload.stream:
             return StreamingResponse(
                 with_sse_keepalive(
                     generate_chat_stream(
-                        command.command_id,
-                        self._token_chunk_stream(command),
+                        stream.command_id,
+                        self._token_chunk_stream(stream),
                     ),
                 ),
                 media_type="text/event-stream",
@@ -1341,39 +1615,85 @@ class API:
                 },
             )
 
-        return await self._collect_text_generation_with_stats(command)
+        return await self._collect_text_generation_with_stats(stream)
 
     async def _validate_model_has_instance(self, model_id: ModelId) -> ModelId:
-        """Validate a model has an active instance.
+        """Validate a model has an instance that is ready to serve.
+        If the model isn't even downloaded, triggers notification to user to download model.
 
-        If JIT is enabled (EXO_JIT_ENABLED) and the model is downloaded but not
-        resident, this auto-places it and blocks until its runners reach
-        RunnerReady (single-flight, bounded by EXO_JIT_LOAD_TIMEOUT_SECONDS).
+        A model that isn't ready is waited for, up to MODEL_READY_WAIT_SECONDS
+        (EXO_MODEL_READY_WAIT_SECONDS).
 
-        If the model isn't downloaded, triggers a download-notify to the user.
+        Raises HTTPException 404 if no instance is found for the model, and 503 (with
+        Retry-After, and what the model is doing) if it isn't ready after the wait, or failed
+        to start.
 
-        Raises HTTPException 404 if no instance and the model can't be loaded;
-        503 if a JIT auto-load is refused (reserve) or times out.
+        adurham fork: if JIT is enabled (EXO_JIT_ENABLED), a model that is downloaded but not
+        launched is placed here, and waited for until its runners are ready (single-flight,
+        bounded by EXO_JIT_LOAD_TIMEOUT_SECONDS); 503 if that is refused or times out.
         """
-        if self._model_has_instance(model_id):
-            return model_id
-
-        if jit_enabled() and self._model_is_downloaded(model_id):
+        if (
+            jit_enabled()
+            and not is_launched(self.state, model_id)
+            and self._model_is_downloaded(model_id)
+        ):
             await self._jit_ensure_instance(model_id)
             return model_id
+        await self._validate_model_has_any_instance(model_id)
+        deadline = anyio.current_time() + MODEL_READY_WAIT_SECONDS
+        while (not_ready := self._reachable_model_readiness(model_id)) is not None:
+            if not_ready.failed or anyio.current_time() >= deadline:
+                raise ModelNotReadyError(not_ready)
+            await anyio.sleep(_MODEL_READY_POLL_SECONDS)
+            # It may have been deleted meanwhile
+            await self._validate_model_has_any_instance(model_id)
+        return model_id
 
-        if not self._model_is_downloaded(model_id):
-            await self._trigger_notify_user_to_download_model(model_id)
-
-        raise HTTPException(
-            status_code=404, detail=f"No instance found for model {model_id}"
+    def _reachable_model_readiness(self, model_id: ModelId) -> NotReady | None:
+        """Whether an instance of the model that this node reaches is ready (see
+        model_readiness). One with a device this node can't reach now (Suspect or Gone in its
+        membership view) can't serve the request, and its deployment isn't placed again while
+        the master keeps it for that device. So if the model has nothing else (an instance it
+        reaches, or a deployment being placed again), the request ends at once, with
+        ModelUnreachableError, rather than be sent and wait. It is per model: the instance a
+        request goes to is chosen among the reachable ones (_can_serve), on the same view."""
+        cut_off = {
+            instance_id: instance
+            for instance_id, instance in self.state.instances.items()
+            if instance.shard_assignments.model_id == model_id
+            and not instance_is_reachable(self.membership, instance)
+        }
+        if not cut_off:
+            return model_readiness(self.state, model_id)
+        cut_off_deployments = {instance.deployment_id for instance in cut_off.values()}
+        rest = self.state.model_copy(
+            update={
+                "instances": {
+                    instance_id: instance
+                    for instance_id, instance in self.state.instances.items()
+                    if instance_id not in cut_off
+                },
+                "deployments": {
+                    deployment_id: deployment
+                    for deployment_id, deployment in self.state.deployments.items()
+                    if deployment_id not in cut_off_deployments
+                },
+            }
         )
+        if not is_launched(rest, model_id):
+            raise ModelUnreachableError()
+        return model_readiness(rest, model_id)
 
-    def _model_has_instance(self, model_id: ModelId) -> bool:
-        return any(
-            instance.shard_assignments.model_id == model_id
-            for instance in self.state.instances.values()
-        )
+    async def _validate_model_has_any_instance(self, model_id: ModelId) -> None:
+        # A model whose instance is being placed again, or waits, gets a 503 with
+        # Retry-After (model_readiness), not a 404: clients retry a 503
+        if not is_launched(self.state, model_id):
+            if not self._model_is_downloaded(model_id):
+                await self._trigger_notify_user_to_download_model(model_id)
+
+            raise HTTPException(
+                status_code=404, detail=f"No instance found for model {model_id}"
+            )
 
     def _model_is_downloaded(self, model_id: ModelId) -> bool:
         return any(
@@ -1385,16 +1705,11 @@ class API:
 
     def _model_instance_ready(self, model_id: ModelId) -> bool:
         """True iff a resident instance for ``model_id`` has ALL runners ready."""
-        for instance in self.state.instances.values():
-            if instance.shard_assignments.model_id != model_id:
-                continue
-            runner_ids = instance.shard_assignments.runner_to_shard
-            if runner_ids and all(
-                isinstance(self.state.runners.get(rid), RunnerReady)
-                for rid in runner_ids
-            ):
-                return True
-        return False
+        return any(
+            instance.shard_assignments.model_id == model_id
+            and instance_is_ready(instance, self.state.runners)
+            for instance in self.state.instances.values()
+        )
 
     def _model_instance_failed(self, model_id: ModelId) -> str | None:
         """Return a failure message if any runner of the model's instance failed."""
@@ -1434,7 +1749,7 @@ class API:
             self._jit_inflight_loads.pop(model_id, None)
 
     async def _jit_place_and_wait(self, model_id: ModelId) -> None:
-        """Choose a placement config, send a jit PlaceInstance, await readiness."""
+        """Choose a placement config, launch it tagged ``jit``, await readiness."""
         try:
             model_card = await ModelCard.load(model_id)
         except Exception as exc:
@@ -1451,13 +1766,23 @@ class API:
             f"(sharding={sharding.value}, meta={instance_meta.value}, "
             f"min_nodes={min_nodes})"
         )
-        await self._send(
-            PlaceInstance(
+        request = PlacementRequest(
+            model_card=model_card,
+            sharding=sharding,
+            instance_meta=instance_meta,
+            min_nodes=min_nodes,
+            jit=True,
+        )
+        deployment_id = DeploymentId()
+        instance = self._placement_of(request).model_copy(
+            update={"deployment_id": deployment_id}
+        )
+        await self._apply_cluster_command(
+            CreateDeployment(
+                deployment_id=deployment_id,
+                spec=spec_of(instance, min_nodes),
                 model_card=model_card,
-                sharding=sharding,
-                instance_meta=instance_meta,
-                min_nodes=min_nodes,
-                jit=True,
+                instance=instance,
             )
         )
 
@@ -1585,7 +1910,7 @@ class API:
         for sharding, instance_meta, min_nodes in candidates:
             try:
                 placements = get_instance_placements(
-                    PlaceInstance(
+                    PlacementRequest(
                         model_card=model_card,
                         sharding=sharding,
                         instance_meta=instance_meta,
@@ -1673,17 +1998,14 @@ class API:
             }
         )
 
-        command = ImageGeneration(
-            task_params=payload,
-        )
-        await self._send(command)
+        stream = await self._start(payload)
 
         # Check if streaming is requested
         if payload.stream and payload.partial_images and payload.partial_images > 0:
             return StreamingResponse(
                 self._generate_image_stream(
                     request=request,
-                    command_id=command.command_id,
+                    stream=stream,
                     num_images=payload.n or 1,
                     response_format=payload.response_format or "b64_json",
                 ),
@@ -1693,7 +2015,7 @@ class API:
         # Non-streaming: collect all image chunks
         return await self._collect_image_generation(
             request=request,
-            command_id=command.command_id,
+            stream=stream,
             num_images=payload.n or 1,
             response_format=payload.response_format or "b64_json",
         )
@@ -1701,7 +2023,7 @@ class API:
     async def _generate_image_stream(
         self,
         request: Request,
-        command_id: CommandId,
+        stream: ServeStream,
         num_images: int,
         response_format: str,
     ) -> AsyncGenerator[str, None]:
@@ -1712,109 +2034,94 @@ class API:
         image_metadata: dict[tuple[int, bool], tuple[int | None, int | None]] = {}
         images_complete = 0
 
-        try:
-            self._image_generation_queues[command_id], recv = channel[
-                ImageChunk | ErrorChunk
-            ]()
+        async with contextlib.aclosing(self._chunks(stream)) as chunks:
+            async for chunk in chunks:
+                if not isinstance(chunk, (ImageChunk, ErrorChunk)):
+                    continue
+                if chunk.finish_reason == "error":
+                    yield _image_stream_error_event(
+                        chunk.error_message or "Internal server error"
+                    )
+                    yield "data: [DONE]\n\n"
+                    return
 
-            with recv as chunks:
-                async for chunk in chunks:
-                    if chunk.finish_reason == "error":
-                        yield _image_stream_error_event(
-                            chunk.error_message or "Internal server error"
-                        )
-                        yield "data: [DONE]\n\n"
-                        return
+                key = (chunk.image_index, chunk.is_partial)
 
-                    key = (chunk.image_index, chunk.is_partial)
+                if key not in image_chunks:
+                    image_chunks[key] = {}
+                    image_total_chunks[key] = chunk.total_chunks
+                    image_metadata[key] = (
+                        chunk.partial_index,
+                        chunk.total_partials,
+                    )
 
-                    if key not in image_chunks:
-                        image_chunks[key] = {}
-                        image_total_chunks[key] = chunk.total_chunks
-                        image_metadata[key] = (
-                            chunk.partial_index,
-                            chunk.total_partials,
-                        )
+                image_chunks[key][chunk.chunk_index] = chunk.data
 
-                    image_chunks[key][chunk.chunk_index] = chunk.data
+                # Check if this image is complete
+                if len(image_chunks[key]) != image_total_chunks[key]:
+                    continue
+                full_data = "".join(
+                    image_chunks[key][i] for i in range(len(image_chunks[key]))
+                )
 
-                    # Check if this image is complete
-                    if len(image_chunks[key]) == image_total_chunks[key]:
-                        full_data = "".join(
-                            image_chunks[key][i] for i in range(len(image_chunks[key]))
-                        )
+                partial_idx, total_partials = image_metadata[key]
 
-                        partial_idx, total_partials = image_metadata[key]
-
-                        if chunk.is_partial:
-                            # Yield partial image event (always use b64_json for partials)
-                            event_data = {
-                                "type": "partial",
-                                "image_index": chunk.image_index,
-                                "partial_index": partial_idx,
-                                "total_partials": total_partials,
-                                "format": str(chunk.format),
-                                "data": {
-                                    "b64_json": full_data
-                                    if response_format == "b64_json"
-                                    else None,
-                                },
-                            }
-                            yield f"data: {json.dumps(event_data)}\n\n"
-                        else:
-                            # Final image
-                            if response_format == "url":
-                                image_bytes = base64.b64decode(full_data)
-                                content_type = _format_to_content_type(chunk.format)
-                                stored = self._image_store.store(
-                                    image_bytes, content_type
-                                )
-                                url = self._build_image_url(request, stored.image_id)
-                                event_data = {
-                                    "type": "final",
-                                    "image_index": chunk.image_index,
-                                    "format": str(chunk.format),
-                                    "data": {"url": url},
-                                }
-                            else:
-                                event_data = {
-                                    "type": "final",
-                                    "image_index": chunk.image_index,
-                                    "format": str(chunk.format),
-                                    "data": {"b64_json": full_data},
-                                }
-                            yield f"data: {json.dumps(event_data)}\n\n"
-                            images_complete += 1
-
-                            if images_complete >= num_images:
-                                yield "data: [DONE]\n\n"
-                                break
-
-                        # Clean up completed image chunks
-                        del image_chunks[key]
-                        del image_total_chunks[key]
-                        del image_metadata[key]
+                if chunk.is_partial:
+                    # Yield partial image event (always use b64_json for partials)
+                    event_data = {
+                        "type": "partial",
+                        "image_index": chunk.image_index,
+                        "partial_index": partial_idx,
+                        "total_partials": total_partials,
+                        "format": str(chunk.format),
+                        "data": {
+                            "b64_json": full_data
+                            if response_format == "b64_json"
+                            else None,
+                        },
+                    }
+                    yield f"data: {json.dumps(event_data)}\n\n"
                 else:
-                    # The stream was closed before every image was generated
-                    if command_id not in self._cancelled_command_ids:
-                        yield _image_stream_error_event(_GENERATION_INTERRUPTED_MESSAGE)
-                        yield "data: [DONE]\n\n"
+                    # Final image
+                    if response_format == "url":
+                        image_bytes = base64.b64decode(full_data)
+                        content_type = _format_to_content_type(chunk.format)
+                        stored = self._image_store.store(image_bytes, content_type)
+                        url = self._build_image_url(request, stored.image_id)
+                        event_data = {
+                            "type": "final",
+                            "image_index": chunk.image_index,
+                            "format": str(chunk.format),
+                            "data": {"url": url},
+                        }
+                    else:
+                        event_data = {
+                            "type": "final",
+                            "image_index": chunk.image_index,
+                            "format": str(chunk.format),
+                            "data": {"b64_json": full_data},
+                        }
+                    yield f"data: {json.dumps(event_data)}\n\n"
+                    images_complete += 1
 
-        except anyio.get_cancelled_exc_class():
-            await self._send_from_cleanup(
-                TaskCancelled(cancelled_command_id=command_id)
-            )
-            raise
-        finally:
-            await self._finish(command_id)
-            if command_id in self._image_generation_queues:
-                del self._image_generation_queues[command_id]
-            self._cancelled_command_ids.discard(command_id)
+                    if images_complete >= num_images:
+                        yield "data: [DONE]\n\n"
+                        break
+
+                # Clean up completed image chunks
+                del image_chunks[key]
+                del image_total_chunks[key]
+                del image_metadata[key]
+            else:
+                # The stream was closed before every image was generated
+                if not stream.cancelled:
+                    yield _image_stream_error_event(INTERRUPTED)
+                    yield "data: [DONE]\n\n"
 
     async def _collect_image_chunks(
         self,
         request: Request | None,
-        command_id: CommandId,
+        stream: ServeStream,
         num_images: int,
         response_format: str,
         capture_stats: bool = False,
@@ -1828,99 +2135,80 @@ class API:
         images_complete = 0
         stats: ImageGenerationStats | None = None
 
-        try:
-            self._image_generation_queues[command_id], recv = channel[
-                ImageChunk | ErrorChunk
-            ]()
-
-            while images_complete < num_images:
-                with recv as chunks:
-                    async for chunk in chunks:
-                        if chunk.finish_reason == "error":
-                            raise HTTPException(
-                                status_code=500,
-                                detail=chunk.error_message or "Internal server error",
-                            )
-
-                        if chunk.is_partial:
-                            continue
-
-                        if chunk.image_index not in image_chunks:
-                            image_chunks[chunk.image_index] = {}
-                            image_total_chunks[chunk.image_index] = chunk.total_chunks
-                            image_formats[chunk.image_index] = chunk.format
-
-                        image_chunks[chunk.image_index][chunk.chunk_index] = chunk.data
-
-                        if capture_stats and chunk.stats is not None:
-                            stats = chunk.stats
-
-                        if (
-                            len(image_chunks[chunk.image_index])
-                            == image_total_chunks[chunk.image_index]
-                        ):
-                            images_complete += 1
-
-                        if images_complete >= num_images:
-                            break
-                    else:
-                        # The stream was closed before every image was generated
-                        raise HTTPException(
-                            status_code=500,
-                            detail="Command cancelled."
-                            if command_id in self._cancelled_command_ids
-                            else _GENERATION_INTERRUPTED_MESSAGE,
-                        )
-
-            images: list[ImageData] = []
-            for image_idx in range(num_images):
-                chunks_dict = image_chunks[image_idx]
-                full_data = "".join(chunks_dict[i] for i in range(len(chunks_dict)))
-                if response_format == "url" and request is not None:
-                    image_bytes = base64.b64decode(full_data)
-                    content_type = _format_to_content_type(image_formats.get(image_idx))
-                    stored = self._image_store.store(image_bytes, content_type)
-                    url = self._build_image_url(request, stored.image_id)
-                    images.append(ImageData(b64_json=None, url=url))
-                else:
-                    images.append(
-                        ImageData(
-                            b64_json=full_data
-                            if response_format == "b64_json"
-                            else None,
-                            url=None,
-                        )
+        async with contextlib.aclosing(self._chunks(stream)) as chunks:
+            async for chunk in chunks:
+                if not isinstance(chunk, (ImageChunk, ErrorChunk)):
+                    continue
+                if chunk.finish_reason == "error":
+                    raise HTTPException(
+                        status_code=500,
+                        detail=chunk.error_message or "Internal server error",
                     )
+                if chunk.is_partial:
+                    continue
 
-            return (images, stats if capture_stats else None)
-        except anyio.get_cancelled_exc_class():
-            await self._send_from_cleanup(
-                TaskCancelled(cancelled_command_id=command_id)
-            )
-            raise
-        finally:
-            await self._finish(command_id)
-            if command_id in self._image_generation_queues:
-                del self._image_generation_queues[command_id]
-            self._cancelled_command_ids.discard(command_id)
+                if chunk.image_index not in image_chunks:
+                    image_chunks[chunk.image_index] = {}
+                    image_total_chunks[chunk.image_index] = chunk.total_chunks
+                    image_formats[chunk.image_index] = chunk.format
+
+                image_chunks[chunk.image_index][chunk.chunk_index] = chunk.data
+
+                if capture_stats and chunk.stats is not None:
+                    stats = chunk.stats
+
+                if (
+                    len(image_chunks[chunk.image_index])
+                    == image_total_chunks[chunk.image_index]
+                ):
+                    images_complete += 1
+
+                if images_complete >= num_images:
+                    break
+            else:
+                # The stream was closed before every image was generated
+                raise HTTPException(
+                    status_code=500,
+                    detail="Command cancelled." if stream.cancelled else INTERRUPTED,
+                )
+
+        images: list[ImageData] = []
+        for image_idx in range(num_images):
+            chunks_dict = image_chunks[image_idx]
+            full_data = "".join(chunks_dict[i] for i in range(len(chunks_dict)))
+            if response_format == "url" and request is not None:
+                image_bytes = base64.b64decode(full_data)
+                content_type = _format_to_content_type(image_formats.get(image_idx))
+                stored = self._image_store.store(image_bytes, content_type)
+                url = self._build_image_url(request, stored.image_id)
+                images.append(ImageData(b64_json=None, url=url))
+            else:
+                images.append(
+                    ImageData(
+                        b64_json=full_data if response_format == "b64_json" else None,
+                        url=None,
+                    )
+                )
+
+        return (images, stats if capture_stats else None)
 
     async def _collect_image_generation(
         self,
         request: Request,
-        command_id: CommandId,
+        stream: ServeStream,
         num_images: int,
         response_format: str,
     ) -> ImageGenerationResponse:
         """Collect all image chunks (non-streaming) and return a single response."""
         images, _ = await self._collect_image_chunks(
-            request, command_id, num_images, response_format, capture_stats=False
+            request, stream, num_images, response_format, capture_stats=False
         )
         return ImageGenerationResponse(data=images)
 
     async def _collect_image_generation_with_stats(
         self,
         request: Request | None,
-        command_id: CommandId,
+        stream: ServeStream,
         num_images: int,
         response_format: str,
     ) -> BenchImageGenerationResponse:
@@ -1930,7 +2218,7 @@ class API:
         async with anyio.create_task_group() as tg:
             tg.start_soon(sampler.run)
             images, stats = await self._collect_image_chunks(
-                request, command_id, num_images, response_format, capture_stats=True
+                request, stream, num_images, response_format, capture_stats=True
             )
             tg.cancel_scope.cancel()
         return BenchImageGenerationResponse(
@@ -1951,19 +2239,16 @@ class API:
             }
         )
 
-        command = ImageGeneration(
-            task_params=payload,
-        )
-        await self._send(command)
+        stream = await self._start(payload)
 
         return await self._collect_image_generation_with_stats(
             request=request,
-            command_id=command.command_id,
+            stream=stream,
             num_images=payload.n or 1,
             response_format=payload.response_format or "b64_json",
         )
 
-    async def _send_image_edits_command(
+    async def _start_image_edits(
         self,
         image: UploadFile,
         prompt: str,
@@ -1978,8 +2263,8 @@ class API:
         quality: Literal["high", "medium", "low"],
         output_format: Literal["png", "jpeg", "webp"],
         advanced_params: AdvancedImageParams | None,
-    ) -> ImageEdits:
-        """Prepare and send an image edits command with chunked image upload."""
+    ) -> ServeStream:
+        """Send an image edit, its image inline, to the instance that will run it"""
         validated_model = await self._validate_model_has_instance(model)
         advanced_params = _ensure_seed(advanced_params)
 
@@ -1988,16 +2273,10 @@ class API:
 
         image_strength = 0.7 if input_fidelity == "high" else 0.3
 
-        data_chunks = [
-            image_data[i : i + EXO_MAX_CHUNK_SIZE]
-            for i in range(0, len(image_data), EXO_MAX_CHUNK_SIZE)
-        ]
-        total_chunks = len(data_chunks)
-
-        command = ImageEdits(
-            task_params=ImageEditsTaskParams(
-                image_data="",
-                total_input_chunks=total_chunks,
+        logger.info(f"Sending input image: {len(image_data)} bytes")
+        return await self._start(
+            ImageEditsTaskParams(
+                image_data=image_data,
                 prompt=prompt,
                 model=validated_model,
                 n=n,
@@ -2010,27 +2289,8 @@ class API:
                 quality=quality,
                 output_format=output_format,
                 advanced_params=advanced_params,
-            ),
-        )
-
-        logger.info(
-            f"Sending input image: {len(image_data)} bytes in {total_chunks} chunks"
-        )
-        for chunk_index, chunk_data in enumerate(data_chunks):
-            await self._send(
-                SendInputChunk(
-                    chunk=InputImageChunk(
-                        model=validated_model,
-                        command_id=command.command_id,
-                        data=chunk_data,
-                        chunk_index=chunk_index,
-                        total_chunks=total_chunks,
-                    )
-                )
             )
-
-        await self._send(command)
-        return command
+        )
 
     async def image_edits(
         self,
@@ -2060,7 +2320,7 @@ class API:
                     advanced_params
                 )
 
-        command = await self._send_image_edits_command(
+        serve_stream = await self._start_image_edits(
             image=image,
             prompt=prompt,
             model=ModelId(model),
@@ -2080,7 +2340,7 @@ class API:
             return StreamingResponse(
                 self._generate_image_stream(
                     request=request,
-                    command_id=command.command_id,
+                    stream=serve_stream,
                     num_images=n,
                     response_format=response_format,
                 ),
@@ -2089,7 +2349,7 @@ class API:
 
         return await self._collect_image_generation(
             request=request,
-            command_id=command.command_id,
+            stream=serve_stream,
             num_images=n,
             response_format=response_format,
         )
@@ -2116,7 +2376,7 @@ class API:
                     advanced_params
                 )
 
-        command = await self._send_image_edits_command(
+        serve_stream = await self._start_image_edits(
             image=image,
             prompt=prompt,
             model=ModelId(model),
@@ -2134,7 +2394,7 @@ class API:
 
         return await self._collect_image_generation_with_stats(
             request=request,
-            command_id=command.command_id,
+            stream=serve_stream,
             num_images=n,
             response_format=response_format,
         )
@@ -2149,15 +2409,15 @@ class API:
         )
         task_params = task_params.model_copy(update={"model": validated_model})
 
-        command = await self._send_text_generation_with_images(task_params)
+        stream = await self._start_text(task_params)
 
         if payload.stream:
             return StreamingResponse(
                 with_sse_keepalive(
                     generate_claude_stream(
-                        command.command_id,
+                        stream.command_id,
                         payload.model,
-                        self._token_chunk_stream(command),
+                        self._token_chunk_stream(stream),
                     ),
                 ),
                 media_type="text/event-stream",
@@ -2170,9 +2430,9 @@ class API:
         else:
             return CollectedResponse(
                 collect_claude_response(
-                    command.command_id,
+                    stream.command_id,
                     payload.model,
-                    self._token_chunk_stream(command),
+                    self._token_chunk_stream(stream),
                 ),
                 media_type="application/json",
             )
@@ -2185,15 +2445,15 @@ class API:
         validated_model = await self._validate_model_has_instance(task_params.model)
         task_params = task_params.model_copy(update={"model": validated_model})
 
-        command = await self._send_text_generation_with_images(task_params)
+        stream = await self._start_text(task_params)
 
         if payload.stream:
             return StreamingResponse(
                 with_sse_keepalive(
                     generate_responses_stream(
-                        command.command_id,
+                        stream.command_id,
                         payload.model,
-                        self._token_chunk_stream(command),
+                        self._token_chunk_stream(stream),
                     ),
                 ),
                 media_type="text/event-stream",
@@ -2207,9 +2467,9 @@ class API:
         else:
             return CollectedResponse(
                 collect_responses_response(
-                    command.command_id,
+                    stream.command_id,
                     payload.model,
-                    self._token_chunk_stream(command),
+                    self._token_chunk_stream(stream),
                 ),
                 media_type="application/json",
             )
@@ -2230,13 +2490,13 @@ class API:
         )
         task_params = task_params.model_copy(update={"model": validated_model})
 
-        command = await self._send_text_generation_with_images(task_params)
+        stream = await self._start_text(task_params)
 
         if payload.stream:
             return StreamingResponse(
                 generate_ollama_chat_stream(
-                    command.command_id,
-                    self._token_chunk_stream(command),
+                    stream.command_id,
+                    self._token_chunk_stream(stream),
                 ),
                 media_type="application/x-ndjson",
                 headers={
@@ -2248,8 +2508,8 @@ class API:
         else:
             return CollectedResponse(
                 collect_ollama_chat_response(
-                    command.command_id,
-                    self._token_chunk_stream(command),
+                    stream.command_id,
+                    self._token_chunk_stream(stream),
                 ),
                 media_type="application/json",
             )
@@ -2266,13 +2526,13 @@ class API:
         )
         task_params = task_params.model_copy(update={"model": validated_model})
 
-        command = await self._send_text_generation_with_images(task_params)
+        stream = await self._start_text(task_params)
 
         if payload.stream:
             return StreamingResponse(
                 generate_ollama_generate_stream(
-                    command.command_id,
-                    self._token_chunk_stream(command),
+                    stream.command_id,
+                    self._token_chunk_stream(stream),
                 ),
                 media_type="application/x-ndjson",
                 headers={
@@ -2284,8 +2544,8 @@ class API:
         else:
             return CollectedResponse(
                 collect_ollama_generate_response(
-                    command.command_id,
-                    self._token_chunk_stream(command),
+                    stream.command_id,
+                    self._token_chunk_stream(stream),
                 ),
                 media_type="application/json",
             )
@@ -2384,15 +2644,6 @@ class API:
         """Returns version information for Ollama API compatibility."""
         return {"version": "1.0.0"}
 
-    def _calculate_total_available_memory(self) -> Memory:
-        """Calculate total available memory across all nodes in bytes."""
-        total_available = Memory()
-
-        for memory in self.state.node_memory.values():
-            total_available += memory.ram_available
-
-        return total_available
-
     async def get_models(self, status: str | None = Query(default=None)) -> ModelList:
         """Returns list of available models, optionally filtered by being downloaded."""
         cards = await model_cards.card_cache.list_all()
@@ -2437,12 +2688,7 @@ class API:
                 status_code=400, detail=f"Failed to fetch model: {exc}"
             ) from exc
 
-        await self.command_sender.send(
-            ForwarderCommand(
-                origin=self._system_id,
-                command=AddCustomModelCard(model_card=card),
-            )
-        )
+        await self._apply_cluster_command(AddCustomModelCard(model_card=card))
 
         # Immediately update the local cache so the subsequent GET /models
         # returns the new model without waiting for the event round-trip.
@@ -2466,12 +2712,7 @@ class API:
         if card is None or not card.is_custom:
             raise HTTPException(status_code=404, detail="Custom model card not found")
 
-        await self.command_sender.send(
-            ForwarderCommand(
-                origin=self._system_id,
-                command=DeleteCustomModelCard(model_id=model_id),
-            )
-        )
+        await self._apply_cluster_command(DeleteCustomModelCard(model_id=model_id))
 
         return JSONResponse(
             {"message": "Model card deleted", "model_id": str(model_id)}
@@ -2529,56 +2770,19 @@ class API:
                 tg.start_soon(self._apply_state)
                 tg.start_soon(self._pause_on_new_election)
                 tg.start_soon(self._cleanup_expired_images)
-                tg.start_soon(self._resend_lost_finishes)
+                tg.start_soon(self._serving.run)
                 tg.start_soon(self.run_api, shutdown_ev)
                 tg.start_soon(self._print_banner_once_serving)
                 try:
                     await anyio.sleep_forever()
                 finally:
-                    with anyio.CancelScope(shield=True):
-                        # IMPORTANT: when new queues are added, update this (for proper shutdown semantics)
-                        self._shutdown_queues(self._text_generation_queues)
-                        self._shutdown_queues(self._image_generation_queues)
-
-                        shutdown_ev.set()
+                    shutdown_ev.set()
         finally:
             self.command_sender.close()
             self.event_receiver.close()
 
-    @staticmethod
-    def _shutdown_queues[K, V](queues: dict[K, Sender[V]]):
-        for v in queues.values():
-            v.close()
-
     async def run_api(self, ev: anyio.Event):
-        cfg = Config()
-        # Serve the socket the node bound when it started; hypercorn takes ownership of it
-        cfg.bind = [f"fd://{self._listening_socket.detach()}"]
-        # nb: shared.logging needs updating if any of this changes
-        cfg.accesslog = None
-        cfg.errorlog = "-"
-        cfg.logger_class = InterceptLogger
-
-        # prevents hangs when mid-request and connection refuses to close
-        cfg.graceful_timeout = 2  # seconds
-        cfg.shutdown_timeout = 3  # seconds
-
-        with anyio.CancelScope(shield=True):
-            try:
-                await serve(
-                    cast(ASGIFramework, self.app),
-                    cfg,
-                    shutdown_trigger=ev.wait,
-                )
-                if not ev.is_set():
-                    raise ShutdownError(
-                        "Server exited without shutdown trigger - exiting abnormally"
-                    )
-            except LifespanTimeoutError as e:
-                logger.warning(
-                    "Graceful server shutdown timed out, some connections forcebly closed"
-                )
-                logger.opt(exception=e).debug("")
+        await serve_on_socket(self.app, self._listening_socket, ev)
 
     async def _print_banner_once_serving(self) -> None:
         """Print the startup banner once the API answers requests, so its URL works when shown."""
@@ -2599,197 +2803,55 @@ class API:
                     continue
                 self._recent_events.append(i_event.event)
                 self.state = apply(self.state, i_event)
-                event = i_event.event
-
-                if isinstance(event, TaskCreated) and isinstance(
-                    event.task, TextGenerationTask
-                ):
-                    self._mark_accepted(event.task.command_id)
-                if isinstance(event, ChunkGenerated):
-                    if self.is_master:
-                        self._record_chunk_metrics(event)
-                    self._mark_accepted(event.command_id)
-                    if queue := self._image_generation_queues.get(
-                        event.command_id, None
-                    ):
-                        # Image runners report failures as ErrorChunks
-                        assert isinstance(event.chunk, (ImageChunk, ErrorChunk))
-                        try:
-                            await queue.send(event.chunk)
-                        except (BrokenResourceError, ClosedResourceError):
-                            self._image_generation_queues.pop(event.command_id, None)
-                    if queue := self._text_generation_queues.get(
-                        event.command_id, None
-                    ):
-                        assert not isinstance(event.chunk, ImageChunk)
-                        try:
-                            await queue.send(event.chunk)
-                        except (BrokenResourceError, ClosedResourceError):
-                            self._text_generation_queues.pop(event.command_id, None)
+                self._note_applied_cluster_commands()
+                if isinstance(i_event.event, TracesCollected):
+                    self._collect_traces(i_event.event)
                 if (
-                    isinstance(event, NodeGatheredInfo)
-                    and event.node_id == self.node_id
+                    isinstance(i_event.event, NodeGatheredInfo)
+                    and i_event.event.node_id == self.node_id
                 ):
-                    record_node_gathered_info(event.node_id, event.info)
-                if isinstance(event, InstanceDeleted):
-                    self._close_streams_for_instance(event.instance_id)
-                if isinstance(event, TracesMerged):
-                    self._save_merged_trace(event)
-                if (
-                    isinstance(event, TaskStatusUpdated)
-                    and event.task_status == TaskStatus.Failed
-                ):
-                    self._fail_stream_for_task(event.task_id)
-
-    def _record_chunk_metrics(self, event: ChunkGenerated) -> None:
-        chunk = event.chunk
-        record_chunk_generated(chunk)
-        # Tool-call parse failures arrive as ErrorChunks (no GenerationStats),
-        # so they never reach record_generation_complete below. Count them here
-        # by kind — this is the only place the parse-failure rate is observable.
-        if (
-            isinstance(chunk, ErrorChunk)
-            and chunk.tool_call_parse_failure_kind is not None
-        ):
-            instance_id = self._find_instance_for_command(event.command_id)
-            if instance_id is not None:
-                record_tool_call_parse_failure(
-                    instance_id=instance_id,
-                    model_id=str(chunk.model),
-                    failure_kind=chunk.tool_call_parse_failure_kind,
-                )
-            return
-        if not isinstance(chunk, (TokenChunk, ToolCallChunk)):
-            return
-        if chunk.stats is None or chunk.finish_reason is None:
-            return
-        instance_id = self._find_instance_for_command(event.command_id)
-        if instance_id is None:
-            return
-        record_generation_complete(
-            instance_id=instance_id,
-            model_id=str(chunk.model),
-            stats=chunk.stats,
-            finish_reason=chunk.finish_reason,
-        )
-
-    def _find_instance_for_command(self, command_id: CommandId) -> InstanceId | None:
-        for task in self.state.tasks.values():
-            if (
-                isinstance(
-                    task, (TextGenerationTask, ImageGenerationTask, ImageEditsTask)
-                )
-                and task.command_id == command_id
-            ):
-                return task.instance_id
-        return None
-
-    def _find_task_for_command(self, command_id: CommandId) -> TaskId | None:
-        """Mirrors ``_find_instance_for_command`` -- the API layer has no
-        direct access to the master's own ``command_task_mapping`` dict
-        (that lives on the master process, not the API process), so a
-        command's ``task_id`` is found the same way its instance is:
-        scanning ``self.state.tasks`` for the matching ``command_id``.
-        Used by ``cancel_command`` to poll for the real cancellation path
-        (TaskCancelled -> worker planner -> CancelTask -> runner) actually
-        completing, per that method's own docstring."""
-        for task in self.state.tasks.values():
-            if (
-                isinstance(
-                    task, (TextGenerationTask, ImageGenerationTask, ImageEditsTask)
-                )
-                and task.command_id == command_id
-            ):
-                return task.task_id
-        return None
-
-    def _fail_stream_for_task(self, task_id: TaskId) -> None:
-        """Surface a worker-side task failure (``TaskStatus.Failed``) to the
-        HTTP client waiting on this command's stream, and stop the stream.
-
-        Without this, a task that fails AFTER the runner already accepted it
-        (e.g. an in-place jaccl transport reconnect recovers the RDMA link
-        but drops all in-flight sequences, per
-        ``ExoBatchGenerator.reset_after_reconnect``'s own docstring) leaves
-        the client's ``_token_chunk_stream`` awaiting a chunk that will never
-        arrive on ``_text_generation_queues``/``_image_generation_queues`` --
-        those queues are ONLY ever fed by real ``ChunkGenerated`` events, and
-        a plain ``TaskStatusUpdated(Failed)`` transition was previously never
-        translated into either an ``ErrorChunk`` or a queue close, so the
-        client's request hangs indefinitely with no timeout of its own
-        (confirmed on real 2-node hardware, 2026-08-08: a jaccl reconnect
-        correctly failed the task at the worker level -- runner returned to
-        idle, ``/state`` showed ``TaskStatus.Failed`` -- but the client that
-        submitted the request received nothing, ever). This method closes
-        that gap generically for ANY worker-side task failure, not just the
-        jaccl-reconnect path -- the runner has many other `send_task_status
-        (..., TaskStatus.Failed)` call sites and all of them had the same
-        silent-hang bug before this fix.
-        """
-        task = self.state.tasks.get(task_id)
-        if task is None or not isinstance(
-            task, (TextGenerationTask, ImageGenerationTask, ImageEditsTask)
-        ):
-            return
-        command_id = task.command_id
-        error_message = task.error_message or "Task failed"
-        model = ModelId(task.task_params.model)
-        if sender := self._text_generation_queues.pop(command_id, None):
-            error_chunk = ErrorChunk(model=model, error_message=error_message)
-            with contextlib.suppress(
-                BrokenResourceError, ClosedResourceError, anyio.WouldBlock
-            ):
-                sender.send_nowait(error_chunk)
-            sender.close()
-        if sender := self._image_generation_queues.pop(command_id, None):
-            error_chunk = ErrorChunk(model=model, error_message=error_message)
-            with contextlib.suppress(
-                BrokenResourceError, ClosedResourceError, anyio.WouldBlock
-            ):
-                sender.send_nowait(error_chunk)
-            sender.close()
+                    record_node_gathered_info(self.node_id, i_event.event.info)
 
     def _apply_snapshot(self, snapshot: StateSnapshot) -> None:
+        # Requests in flight carry on: their output doesn't come through here
+        lost_changes = self._changes_lost_with_old_master(snapshot)
         self.state = snapshot.state
-        # Output for in-flight requests may have been in the events we skipped
-        in_flight = [
-            *self._text_generation_queues.values(),
-            *self._image_generation_queues.values(),
-        ]
-        if in_flight:
+        self._master_session = snapshot.session
+        self._note_applied_cluster_commands()
+        # A snapshot comes from a master that is up and answering: usually a new one, which
+        # never saw the commands sent to the old one. Send them again now rather than at the
+        # next resend.
+        for pending in self._pending_cluster_commands.values():
+            pending.wake.set()
+        for command in lost_changes:
             logger.warning(
-                f"Ending {len(in_flight)} in-flight request(s) that may have missed "
-                "output while this node caught up from a state snapshot"
+                f"{type(command).__name__} {command.command_id} applied under the previous "
+                "master is missing from the new master's state; sending it again"
             )
-        for sender in in_flight:
-            sender.close()
-        self._text_generation_queues.clear()
-        self._image_generation_queues.clear()
+            self._tg.start_soon(self._send_lost_change_again, command)
 
-    def _close_streams_for_instance(self, instance_id: InstanceId) -> None:
-        """Close any active generation streams for commands running on the given instance."""
-        for task in self.state.tasks.values():
-            if task.instance_id != instance_id:
-                continue
-            if not isinstance(
-                task, (TextGenerationTask, ImageGenerationTask, ImageEditsTask)
-            ):
-                continue
-            if sender := self._text_generation_queues.pop(task.command_id, None):
-                sender.close()
-            if sender := self._image_generation_queues.pop(task.command_id, None):
-                sender.close()
-
-    def _save_merged_trace(self, event: TracesMerged) -> None:
+    def _collect_traces(self, event: TracesCollected) -> None:
+        """Keep each rank's traces of an image request from this node, and save them merged
+        once every rank has sent its own"""
+        ranks = self._trace_ranks.get(event.task_id)
+        if ranks is None:
+            return  # another node's request
+        collected = self._pending_traces.setdefault(event.task_id, {})
+        collected[event.rank] = event.traces
+        if len(collected) < ranks:
+            return
+        del self._pending_traces[event.task_id]
+        del self._trace_ranks[event.task_id]
         traces = [
             TraceEvent(
-                name=t.name,
-                start_us=t.start_us,
-                duration_us=t.duration_us,
-                rank=t.rank,
-                category=t.category,
+                name=trace.name,
+                start_us=trace.start_us,
+                duration_us=trace.duration_us,
+                rank=trace.rank,
+                category=trace.category,
             )
-            for t in event.traces
+            for rank_traces in collected.values()
+            for trace in rank_traces
         ]
         output_path = EXO_TRACING_CACHE_DIR / f"trace_{event.task_id}.json"
         export_trace(traces, output_path)
@@ -2814,54 +2876,32 @@ class API:
                 logger.debug(f"Cleaned up {removed} expired images")
 
     @functools.cached_property
-    def _awaiting_acceptance(self) -> dict[CommandId, anyio.Event]:
-        """Chat requests sent but not yet seen as a task."""
+    def _pending_cluster_commands(self) -> dict[CommandId, PendingClusterCommand]:
+        """Commands that change the cluster, sent but not yet seen applied."""
         return {}
 
     @functools.cached_property
-    def _request_inputs(self) -> dict[CommandId, list[SendInputChunk]]:
-        """The image chunks sent ahead of chat requests not yet seen as a task."""
+    def _applied_cluster_commands(
+        self,
+    ) -> dict[
+        DeploymentId | InstanceId | InstanceLinkId | ModelId, AppliedClusterCommand
+    ]:
+        """The changes this node's requests made recently, by what they change: the latest
+        request about each deployment, instance, link or card. See
+        _changes_lost_with_old_master."""
         return {}
 
     @functools.cached_property
-    def _finished_at(self) -> dict[CommandId, float]:
-        """When this API finished each request whose task may still need a TaskFinished. Kept
-        across resets: a change of master is when finishes get lost."""
+    def _withdrawn_cluster_commands(
+        self,
+    ) -> dict[
+        DeploymentId | InstanceId | InstanceLinkId | ModelId, WithdrawnClusterCommand
+    ]:
+        """Launches and new links answered 503, by what they change, to undo should they still
+        apply. Kept until then, or until a request about the same deployment or link."""
         return {}
-
-    async def _finish(self, command_id: CommandId) -> None:
-        self._finished_at[command_id] = time.monotonic()
-        await self._send_from_cleanup(TaskFinished(finished_command_id=command_id))
-
-    async def _resend_lost_finishes(self) -> None:
-        while True:
-            await anyio.sleep(RESEND_INTERVAL_SECONDS)
-            resend, forget = finishes_to_resend(
-                self._finished_at, self.state, time.monotonic()
-            )
-            for command_id in forget:
-                del self._finished_at[command_id]
-            for command_id in resend:
-                logger.info(
-                    f"Resending the finish of {command_id}: its task is still in state"
-                )
-                await self._send(TaskFinished(finished_command_id=command_id))
 
     async def _send(self, command: Command):
-        await self._forward(command)
-        match command:
-            case SendInputChunk(chunk=chunk):
-                self._request_inputs.setdefault(chunk.command_id, []).append(command)
-            case TextGeneration() if (
-                command.command_id not in self._awaiting_acceptance
-                and self._tg.is_running()
-            ):
-                self._awaiting_acceptance[command.command_id] = anyio.Event()
-                self._tg.start_soon(self._resend_until_accepted, command)
-            case _:
-                pass
-
-    async def _forward(self, command: Command) -> None:
         while self.paused:
             await self.paused_ev.wait()
         tracing = command_trace_enabled()
@@ -2873,59 +2913,171 @@ class API:
         if tracing:
             logger.info(f"[CMDX] publish done {command_meta(command)}")
 
-    async def _send_from_cleanup(self, command: Command) -> None:
-        # Stream cleanup runs after a client disconnect has cancelled the
-        # stream, so an unshielded send would be cancelled before it reaches
-        # the master. Skip _send's election pause too: a shielded wait on it
-        # could block shutdown forever.
-        with anyio.CancelScope(shield=True):
-            if command_trace_enabled():
-                logger.info(f"[CMDX] cleanup publish begin {command_meta(command)}")
-            await self.command_sender.send(
-                ForwarderCommand(origin=self._system_id, command=command)
+    async def _apply_cluster_command(self, command: ClusterCommand) -> None:
+        """Send a command that changes the cluster, and return once this node's state shows
+        it applied. Raises a 503 if the change isn't seen within CLUSTER_COMMAND_TIMEOUT.
+
+        Before, a launch sent as the master died was answered as accepted and never happened.
+        After a 503 a launch or a new link is called off: should a copy still apply, this
+        node undoes it, so the failure the client was told of holds.
+        """
+        target = changed_by(command)
+        # A request about what a failed one called off takes over from it: its outcome is
+        # the one the client acts on. If a late copy of the failed one is being undone, it
+        # starts from the state after that.
+        withdrawn = self._withdrawn_cluster_commands.pop(target, None)
+        if withdrawn is not None and withdrawn.undo_finished is not None:
+            await withdrawn.undo_finished.wait()
+        undo = undoing_command(command, self.state)
+        if await self._send_until_applied(command):
+            return
+        logger.warning(
+            f"Giving up on {type(command).__name__} {command.command_id}: not applied "
+            f"after {CLUSTER_COMMAND_TIMEOUT:.0f}s"
+        )
+        if undo is None:
+            raise HTTPException(status_code=503, detail=_NOT_APPLIED_MESSAGE)
+        self._withdrawn_cluster_commands[target] = WithdrawnClusterCommand(
+            command=command, undo=undo
+        )
+        raise HTTPException(
+            status_code=503,
+            detail=_LAUNCH_WITHDRAWN_MESSAGE
+            if isinstance(command, CreateDeployment)
+            else _WITHDRAWN_MESSAGE,
+        )
+
+    async def _send_until_applied(self, command: ClusterCommand) -> bool:
+        """Send a command that changes the cluster until this node's state shows it applied,
+        and say whether it did within CLUSTER_COMMAND_TIMEOUT.
+
+        The master publishes only the events a command leads to, so the effect in the state is
+        the only sign it arrived. The command is sent again whenever this node catches up from
+        a new master's state, and every CLUSTER_COMMAND_RESEND_INTERVAL otherwise. Applying one
+        of these commands twice changes nothing, and one that would change nothing now (a
+        repeat) isn't sent at all.
+        """
+        if command_already_applied(command, self.state):
+            self._keep_applied(command)
+            return True
+        command_id = command.command_id
+        pending = PendingClusterCommand(command=command)
+        self._pending_cluster_commands[command_id] = pending
+        try:
+            with anyio.move_on_after(CLUSTER_COMMAND_TIMEOUT):
+                while not pending.applied:
+                    await self._send(command)
+                    with anyio.move_on_after(CLUSTER_COMMAND_RESEND_INTERVAL):
+                        await pending.wake.wait()
+                    pending.wake = anyio.Event()
+                    if not pending.applied:
+                        logger.warning(
+                            f"{type(command).__name__} {command_id} not applied yet; "
+                            "sending it again"
+                        )
+            # One last look: the state may have caught up just as time ran out
+            return pending.applied or command_applied(command, self.state)
+        finally:
+            self._pending_cluster_commands.pop(command_id, None)
+
+    def _note_applied_cluster_commands(self) -> None:
+        """Mark the pending cluster commands the state now shows applied, and undo the
+        withdrawn ones that applied after all. Called after every change to the state, so a
+        change undone soon after (an instance created, then deleted as its node is lost)
+        still counts as applied."""
+        for pending in self._pending_cluster_commands.values():
+            if not pending.applied and command_applied(pending.command, self.state):
+                pending.applied = True
+                pending.wake.set()
+                self._keep_applied(pending.command)
+        now = time.monotonic()
+        # A kept change the state no longer shows was changed again since (by another
+        # request, or by the master): it is no longer this node's to restore
+        for target, applied in list(self._applied_cluster_commands.items()):
+            if (
+                now - applied.applied_at > CLUSTER_COMMAND_TIMEOUT
+                or not command_in_effect(applied.command, self.state)
+            ):
+                del self._applied_cluster_commands[target]
+        # A called-off change is watched for a copy that still applies for
+        # CLUSTER_COMMAND_TIMEOUT after its request was answered: as long as a copy sent before
+        # the answer can take to reach a master that applies it, through a change of master. A
+        # copy applied later (at the heal of a longer split) isn't undone. Without a limit, a
+        # launch the master refused would be checked on every event for the life of the node.
+        for target, withdrawn in list(self._withdrawn_cluster_commands.items()):
+            if withdrawn.undo_finished is not None:
+                continue
+            if command_applied(withdrawn.command, self.state):
+                withdrawn.undo_finished = anyio.Event()
+                self._tg.start_soon(self._undo_withdrawn_command, withdrawn)
+            elif now - withdrawn.withdrawn_at > CLUSTER_COMMAND_TIMEOUT:
+                del self._withdrawn_cluster_commands[target]
+
+    def _keep_applied(self, command: ClusterCommand) -> None:
+        self._applied_cluster_commands[changed_by(command)] = AppliedClusterCommand(
+            command=command,
+            applied_at=time.monotonic(),
+            session=self._master_session,
+        )
+
+    def _changes_lost_with_old_master(
+        self, snapshot: StateSnapshot
+    ) -> list[ClusterCommand]:
+        """The changes this node's requests made, still in its state, that a new master's
+        snapshot lacks: the master that applied them was replaced by one that never saw
+        them (the other side of a split that healed, or a master lost before its last events
+        reached the next one), so they are sent again, under a new command id. The request
+        was already answered.
+
+        A change is kept for CLUSTER_COMMAND_TIMEOUT after it applied, the longest a lost
+        master takes to be replaced. A change this node saw undone since isn't restored, and
+        neither is one missing from a snapshot of the same master (this node fell behind,
+        and the master changed it in the events skipped)."""
+        lost: list[ClusterCommand] = []
+        now = time.monotonic()
+        for target, applied in list(self._applied_cluster_commands.items()):
+            if now - applied.applied_at > CLUSTER_COMMAND_TIMEOUT:
+                del self._applied_cluster_commands[target]
+            elif not command_applied(applied.command, snapshot.state):
+                del self._applied_cluster_commands[target]
+                if applied.session != snapshot.session:
+                    lost.append(applied.command)
+        return lost
+
+    async def _send_lost_change_again(self, command: ClusterCommand) -> None:
+        # Under a new id: the new master may have seen the old one (as the link came back,
+        # say) and not applied it, and it ignores a command id it has processed. The instance,
+        # link or card the change names keeps it from being applied twice.
+        command = command.model_copy(update={"command_id": CommandId()})
+        if not await self._send_until_applied(command):
+            logger.error(
+                f"{type(command).__name__} {command.command_id}, lost with the previous "
+                f"master, was not applied again within {CLUSTER_COMMAND_TIMEOUT:.0f}s"
             )
 
-    async def _resend_until_accepted(self, command: TextGeneration) -> None:
-        """Send a chat request again until the cluster has accepted it.
-
-        A command can be lost on its way to the master: dropped under load, or sent just as
-        the master changed. The request would then wait forever for tokens that never come.
-        The master ignores a command it has already processed, so sending it again can't
-        start the request twice.
-        """
-        command_id = command.command_id
-        accepted = self._awaiting_acceptance[command_id]
+    async def _undo_withdrawn_command(self, withdrawn: WithdrawnClusterCommand) -> None:
+        command, undo = withdrawn.command, withdrawn.undo
+        logger.warning(
+            f"{type(command).__name__} {command.command_id} applied after its request "
+            f"was answered as failed; undoing it with {type(undo).__name__}"
+        )
+        finished = withdrawn.undo_finished
+        assert finished is not None
         try:
-            for wait in REQUEST_RESEND_WAITS:
-                with anyio.move_on_after(wait):
-                    await accepted.wait()
-                    return
-                if command_id not in self._text_generation_queues:
-                    return  # the request has already ended
-                logger.warning(
-                    f"Chat request {command_id} not accepted after {wait:.0f}s; sending it again"
-                )
-                for chunk in self._request_inputs.get(command_id, []):
-                    await self._forward(chunk)
-                await self._forward(command)
-            if (queue := self._text_generation_queues.get(command_id)) is not None:
-                logger.warning(
-                    f"Giving up on chat request {command_id}: never accepted"
-                )
-                with contextlib.suppress(BrokenResourceError, ClosedResourceError):
-                    await queue.send(
-                        ErrorChunk(
-                            model=command.task_params.model,
-                            error_message=_NOT_ACCEPTED_MESSAGE,
-                        )
-                    )
+            undone = await self._send_until_applied(undo)
         finally:
-            self._awaiting_acceptance.pop(command_id, None)
-            self._request_inputs.pop(command_id, None)
-
-    def _mark_accepted(self, command_id: CommandId) -> None:
-        if (accepted := self._awaiting_acceptance.get(command_id)) is not None:
-            accepted.set()
+            finished.set()
+        target = changed_by(command)
+        if undone:
+            if self._withdrawn_cluster_commands.get(target) is withdrawn:
+                del self._withdrawn_cluster_commands[target]
+            return
+        logger.error(
+            f"Couldn't undo {type(command).__name__} {command.command_id}: "
+            f"{type(undo).__name__} not applied after {CLUSTER_COMMAND_TIMEOUT:.0f}s; "
+            "trying again at the next change to the state"
+        )
+        withdrawn.undo_finished = None
 
     async def _send_download(self, command: DownloadCommand):
         await self.download_command_sender.send(
@@ -2935,20 +3087,36 @@ class API:
     async def start_download(
         self, payload: StartDownloadParams
     ) -> StartDownloadResponse:
-        from exo.worker.plan import find_peer_repo_url
-
-        repo_url = payload.repo_url if hasattr(payload, "repo_url") else None
-        if repo_url is None:
-            repo_url = find_peer_repo_url(
-                node_id=payload.target_node_id,
-                model_id=str(payload.shard_metadata.model_card.model_id),
-                global_download_status=self.state.downloads,
-                node_network=self.state.node_network,
+        if payload.shard_metadata is not None:
+            shard = payload.shard_metadata
+        else:
+            # Only the catalogue: no lookup on Hugging Face, which would add a card for an
+            # unknown id on this node alone
+            card = next(
+                (
+                    card
+                    for card in await model_cards.card_cache.list_all()
+                    if card.model_id == payload.model_id
+                ),
+                None,
             )
+            if card is None:
+                raise HTTPException(
+                    status_code=404,
+                    detail=f"{payload.model_id} isn't in the model catalogue. Add it as "
+                    "a custom model first.",
+                )
+            shard = whole_model_shard(card)
         command = StartDownload(
             target_node_id=payload.target_node_id,
-            shard_metadata=payload.shard_metadata,
-            repo_url=repo_url,
+            shard_metadata=shard,
+            # Copied from a node that has it, where there is one (adurham fork)
+            repo_url=find_peer_repo_url(
+                node_id=payload.target_node_id,
+                model_id=str(shard.model_card.model_id),
+                global_download_status=self.state.downloads,
+                node_network=self.state.node_network,
+            ),
         )
         await self._send_download(command)
         return StartDownloadResponse(command_id=command.command_id)

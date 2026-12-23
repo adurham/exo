@@ -26,7 +26,7 @@ class FullMoEBench(nn.Module):
         n_shared = 1  # shared experts count for DSv4-Flash
         
         # Routed expert weights (mxfp4 b4 g32)
-        from mlx_lm.models.switch_layers import SwitchGLU, SwitchLinear
+        from mlx_lm.layers.moe import SwitchGLU, SwitchLinear
         from mlx_lm.models.deepseek_v4 import LimitedSwiGLU
         self.switch_mlp = SwitchGLU(K, N, E, activation=LimitedSwiGLU(7.0))
         

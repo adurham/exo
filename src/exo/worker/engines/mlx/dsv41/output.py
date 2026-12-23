@@ -16,7 +16,7 @@ same order, from the same pieces -- with two V4.1 substitutions:
                           -> map_responses_to_chunks
                           ^
                           +-- same shape as ``parse_deepseek_v4`` (exo's
-                              ``_parse_dsml_stream`` + orphan stripping +
+                              ``parse_dsml_stream`` + orphan stripping +
                               sentinel-less recovery), but parameterized on the
                               V4.1 wrapper markers ``<|DSML| calls>`` /
                               ``</|DSML| calls>`` and the V4.1 body parser.
@@ -47,9 +47,11 @@ from exo.worker.engines.mlx.dsv41.dsml import (
     resolve_dsml_v41_ids,
     strip_orphan_dsml_v41,
 )
-from exo.worker.runner.llm_inference.model_output_parsers import (
-    _parse_dsml_stream,
+from exo.worker.engines.mlx.models.deepseek_v3.parser import parse_dsml_stream
+from exo.worker.engines.mlx.models.deepseek_v4.parser import (
     _recover_or_fail_sentinelless_tool_call,
+)
+from exo.worker.runner.llm_inference.model_output_parsers import (
     count_reasoning_tokens,
     map_responses_to_chunks,
     parse_thinking_models,
@@ -73,7 +75,7 @@ def parse_dsv41(
     as readable content rather than stripped or rerouted. An empty set keeps
     the text-only fallback for tokenizers that cannot resolve the id.
     """
-    stream = _parse_dsml_stream(
+    stream = parse_dsml_stream(
         responses,
         CALLS_START_V41,
         CALLS_END_V41,

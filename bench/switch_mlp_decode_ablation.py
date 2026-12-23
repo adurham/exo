@@ -83,7 +83,7 @@ def bytes_per_expert(bits, mode):
 def main():
     mx.random.seed(0)
     results = {}
-    from mlx_lm.models.switch_layers import _gather_sort, _scatter_unsort
+    from mlx_lm.layers.moe import _gather_sort, _scatter_unsort
 
     def build_runner(gu_q, dn_q, kw, B, use_sort, core_only=False):
         x0 = mx.random.normal((B, 1, HIDDEN)).astype(mx.bfloat16)

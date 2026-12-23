@@ -20,19 +20,19 @@ import pytest
 from mlx_lm.models.llama import Model as LlamaModel
 from mlx_lm.models.llama import ModelArgs
 
-from exo.worker.engines.mlx.auto_parallel import (
-    PipelineFirstLayer,
-    PipelineLastLayer,
-    _set_layers,
-    get_inner_model,
-    get_layers,
-)
+from exo.worker.engines.mlx.auto_parallel import _set_layers
 from exo.worker.engines.mlx.pp_batched_correctness import _RankGroup
 from exo.worker.engines.mlx.pp_batched_decode_layers import (
     BatchedMetaFramedPipelineFirstLayer,
     BatchedMetaFramedPipelineLastLayer,
     get_batched_pipeline_info,
     install_batched_decode_pipeline_layers,
+)
+from exo.worker.engines.mlx.sharding.pipeline import (
+    PipelineFirstLayer,
+    PipelineLastLayer,
+    get_inner_model,
+    get_layers,
 )
 
 _ARGS = ModelArgs(
@@ -175,6 +175,9 @@ def test_install_batched_decode_pipeline_layers_preserves_original_layer_weights
         return mx.zeros(template.shape, dtype=template.dtype)
 
     model = _random_model(seed=3)
+    # As models run on the cluster: the batched layers always send bfloat16, the plain ones only
+    # what JACCL can't (float16), so a float32 model would differ by the rounding
+    model.set_dtype(mx.bfloat16)
     group = cast(mx.distributed.Group, cast(object, _RankGroup(0, 1)))
     inner = get_inner_model(model)
     layers = list(get_layers(inner))

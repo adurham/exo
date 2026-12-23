@@ -20,7 +20,7 @@ from typing import Any
 import numpy as np
 
 from exo.worker.engines.mlx.dsv41 import prompt_encoding as pe
-from exo.worker.engines.mlx.vendor.deepseek_v4_encoding import encode_messages
+from exo.worker.engines.mlx.models.deepseek_v4.encoding import encode_messages
 
 EOS, USER, ASSIST = "<｜end▁of▁sentence｜>", "<｜User｜>", "<｜Assistant｜>"
 

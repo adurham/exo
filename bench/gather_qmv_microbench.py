@@ -38,7 +38,7 @@ def main():
     M = 1             # M=1 decode
     
     # Build a SwitchLinear layer with mxfp4 quantization
-    from mlx_lm.models.switch_layers import SwitchLinear
+    from mlx_lm.layers.moe import SwitchLinear
     sl = SwitchLinear(K, N, E, bias=False)
     # Quantize to mxfp4 bits=4 group=32
     nn.quantize(sl, group_size=32, bits=4, mode="mxfp4")

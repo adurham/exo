@@ -7,12 +7,14 @@ from dataclasses import dataclass, field
 from typing import BinaryIO
 
 import mlx.core as mx
+from jinja2 import TemplateError
 from mlx_lm.tokenizer_utils import TokenizerWrapper
 
 from exo.shared.constants import EXO_DSV4_BATCHED_PREFILL, EXO_MAX_CONCURRENT_REQUESTS
+from exo.shared.request_errors import user_facing_detail
 from exo.shared.types.chunks import ErrorChunk, GenerationChunk, PrefillProgressChunk
 from exo.shared.types.common import ModelId
-from exo.shared.types.events import ChunkGenerated, Event
+from exo.shared.types.events import ChunkGenerated, RunnerEvent
 from exo.shared.types.tasks import (
     CANCEL_ALL_TASKS,
     GenerationTask,
@@ -37,6 +39,7 @@ from exo.worker.engines.mlx.generator.generate import (
     mlx_generate,
     warmup_inference,
 )
+from exo.worker.engines.mlx.models.registry import model_type_of
 from exo.worker.engines.mlx.phase_marks import runner_phase_marks
 from exo.worker.engines.mlx.types import Model
 from exo.worker.engines.mlx.utils_mlx import (
@@ -49,6 +52,11 @@ from exo.worker.engines.mlx.utils_mlx import (
 )
 from exo.worker.engines.mlx.vision import VisionProcessor
 from exo.worker.runner.bootstrap import logger
+from exo.worker.runner.context_length import (
+    InvalidRequestError,
+    RequestRefusedError,
+)
+from exo.worker.runner.failures import describe_failure
 
 from .model_output_parsers import apply_all_parsers, map_responses_to_chunks
 from .tool_parsers import ToolParser
@@ -91,6 +99,19 @@ def _check_for_debug_prompts(task_params: TextGenerationTaskParams) -> None:
         time.sleep(100)
 
 
+def _render_prompt(
+    tokenizer: TokenizerWrapper, params: TextGenerationTaskParams, model: Model
+) -> str:
+    """The request's prompt, from the model's chat template. A template that can't render the
+    request (roles out of order, say) refuses it: the request is at fault, not the model."""
+    try:
+        return apply_chat_template(tokenizer, params, model_type_of(model))
+    except TemplateError as error:
+        raise InvalidRequestError(
+            f"the model's chat template failed: {user_facing_detail(str(error))}"
+        ) from error
+
+
 @dataclass(eq=False)
 class SequentialGenerator(Engine):
     model: Model
@@ -101,7 +122,7 @@ class SequentialGenerator(Engine):
     model_id: ModelId
     device_rank: int
     cancel_receiver: MpReceiver[TaskId]
-    event_sender: MpSender[Event]
+    event_sender: MpSender[RunnerEvent]
     vision_processor: VisionProcessor | None = None
     check_for_cancel_every: int = 50
     max_kv_tokens: int | None = None
@@ -113,6 +134,8 @@ class SequentialGenerator(Engine):
     default_presence_penalty: float | None = None
     default_repetition_penalty: float | None = None
     default_frequency_penalty: float | None = None
+    # The longest context the model takes; 0 if unknown (see context_length)
+    context_length: int = 0
 
     _cancelled_tasks: set[TaskId] = field(default_factory=set, init=False)
     _maybe_queue: list[TextGeneration] = field(default_factory=list, init=False)
@@ -241,22 +264,23 @@ class SequentialGenerator(Engine):
     ) -> Iterator[
         tuple[TaskId, GenerationChunk | FinishedResponse | CancelledResponse]
     ]:
+        output: list[
+            tuple[TaskId, GenerationChunk | CancelledResponse | FinishedResponse]
+        ] = []
         if self._active is None:
             self.agree_on_tasks()
 
             if self._queue:
-                self._start_next()
-            else:
-                return map(
-                    lambda task: (task, CancelledResponse()), self._cancelled_tasks
+                output.extend(self._start_next())
+            if self._active is None:
+                return itertools.chain(
+                    output,
+                    map(
+                        lambda task: (task, CancelledResponse()), self._cancelled_tasks
+                    ),
                 )
 
-        assert self._active is not None
-
         task, gen, queue, output_generator = self._active
-        output: list[
-            tuple[TaskId, GenerationChunk | CancelledResponse | FinishedResponse]
-        ] = []
         try:
             response = next(gen)
             queue.push(response)
@@ -268,7 +292,14 @@ class SequentialGenerator(Engine):
             output.append((task.task_id, FinishedResponse()))
             self._active = None
             if self._queue:
-                self._start_next()
+                output.extend(self._start_next())
+
+        except RequestRefusedError as refusal:
+            # Raised as the prompt is tokenized, the same way on every rank
+            output.extend(self._refuse(task, refusal))
+            self._active = None
+            if self._queue:
+                output.extend(self._start_next())
 
         except Exception as e:
             self._send_error(task, e)
@@ -280,13 +311,40 @@ class SequentialGenerator(Engine):
             map(lambda task: (task, CancelledResponse()), self._cancelled_tasks),
         )
 
-    def _start_next(self) -> None:
-        task = self._queue.popleft()
-        try:
-            gen = self._build_generator(task)
-        except Exception as e:
-            self._send_error(task, e)
-            raise
+    def _start_next(self) -> list[tuple[TaskId, FinishedResponse]]:
+        """Start the next request; what to report for those refused on the way"""
+        refused: list[tuple[TaskId, FinishedResponse]] = []
+        while self._queue:
+            task = self._queue.popleft()
+            try:
+                prompt = _render_prompt(self.tokenizer, task.task_params, self.model)
+                gen = self._build_generator(task, prompt)
+            except RequestRefusedError as refusal:
+                refused.extend(self._refuse(task, refusal))
+                continue
+            except Exception as e:
+                self._send_error(task, e)
+                raise
+            self._activate(task, gen, prompt)
+            break
+        return refused
+
+    def _refuse(
+        self, task: TextGeneration, refusal: RequestRefusedError
+    ) -> list[tuple[TaskId, FinishedResponse]]:
+        logger.info(f"Refusing request {task.command_id}: {refusal}")
+        if self.device_rank == 0:
+            self.event_sender.send(
+                ChunkGenerated(
+                    command_id=task.command_id,
+                    chunk=ErrorChunk(model=self.model_id, error_message=str(refusal)),
+                )
+            )
+        return [(task.task_id, FinishedResponse())]
+
+    def _activate(
+        self, task: TextGeneration, gen: Generator[GenerationResponse], prompt: str
+    ) -> None:
         queue = GeneratorQueue[GenerationResponse]()
 
         if task.task_params.bench:
@@ -296,7 +354,7 @@ class SequentialGenerator(Engine):
         else:
             output_generator = apply_all_parsers(
                 queue.gen(),
-                apply_chat_template(self.tokenizer, task.task_params),
+                prompt,
                 self.tool_parser,
                 self.tokenizer,
                 type(self.model),
@@ -313,14 +371,15 @@ class SequentialGenerator(Engine):
                     chunk=ErrorChunk(
                         model=self.model_id,
                         finish_reason="error",
-                        error_message=str(e),
+                        error_message=describe_failure(e),
                     ),
                 )
             )
 
-    def _build_generator(self, task: TextGeneration) -> Generator[GenerationResponse]:
+    def _build_generator(
+        self, task: TextGeneration, prompt: str
+    ) -> Generator[GenerationResponse]:
         _check_for_debug_prompts(task.task_params)
-        prompt = apply_chat_template(self.tokenizer, task.task_params)
 
         def on_prefill_progress(processed: int, total: int) -> None:
             if self.device_rank == 0:
@@ -375,6 +434,7 @@ class SequentialGenerator(Engine):
             instance_presence_penalty=self.default_presence_penalty,
             instance_repetition_penalty=self.default_repetition_penalty,
             instance_frequency_penalty=self.default_frequency_penalty,
+            context_length=self.context_length,
         )
 
     def close(self) -> None:
@@ -407,7 +467,7 @@ class BatchGenerator(Engine):
     model_id: ModelId
     device_rank: int
     cancel_receiver: MpReceiver[TaskId]
-    event_sender: MpSender[Event]
+    event_sender: MpSender[RunnerEvent]
     check_for_cancel_every: int = 50
     vision_processor: VisionProcessor | None = None
     max_kv_tokens: int | None = None
@@ -419,6 +479,8 @@ class BatchGenerator(Engine):
     default_presence_penalty: float | None = None
     default_repetition_penalty: float | None = None
     default_frequency_penalty: float | None = None
+    # The longest context the model takes; 0 if unknown (see context_length)
+    context_length: int = 0
 
     _cancelled_tasks: set[TaskId] = field(default_factory=set, init=False)
     _maybe_queue: list[TextGeneration] = field(default_factory=list, init=False)
@@ -476,6 +538,7 @@ class BatchGenerator(Engine):
             default_presence_penalty=self.default_presence_penalty,
             default_repetition_penalty=self.default_repetition_penalty,
             default_frequency_penalty=self.default_frequency_penalty,
+            context_length=self.context_length,
         )
 
     def warmup(self):
@@ -494,9 +557,7 @@ class BatchGenerator(Engine):
         # `prewarm_coord_group` in utils_mlx.
         prewarm_coord_group(self.group)
 
-    def count_prompt_tokens(
-        self, task_params: TextGenerationTaskParams
-    ) -> int | None:
+    def count_prompt_tokens(self, task_params: TextGenerationTaskParams) -> int | None:
         """Prompt token count for admission classification.
 
         The runner calls this only for an UNLABELLED non-streaming request to
@@ -509,7 +570,11 @@ class BatchGenerator(Engine):
         if tokenizer is None:
             return None
         try:
-            prompt = apply_chat_template(tokenizer, task_params)
+            prompt = apply_chat_template(
+                tokenizer,
+                task_params,
+                model_type_of(getattr(self, "model")),  # noqa: B009
+            )
             return int(encode_prompt(tokenizer, prompt).size)
         except Exception:
             return None
@@ -812,7 +877,9 @@ class BatchGenerator(Engine):
                     else:
                         output_generator = apply_all_parsers(
                             queue.gen(),
-                            apply_chat_template(self.tokenizer, task.task_params),
+                            _render_prompt(
+                                self.tokenizer, task.task_params, self.model
+                            ),
                             self.tool_parser,
                             self.tokenizer,
                             type(self.model),
@@ -821,17 +888,32 @@ class BatchGenerator(Engine):
                         )
                     self._active_tasks[uid] = (task, queue, output_generator)
 
+        refused: list[tuple[TaskId, FinishedResponse]] = []
+        # Submit any queued tasks to the engine
         while self._queue and len(self._active_tasks) < EXO_MAX_CONCURRENT_REQUESTS:
             task = self._queue.popleft()
             try:
                 with T("batch_gen.start_task"):
-                    uid = self._start_task(task)
+                    with T("start_task.apply_chat_template"):
+                        prompt = _render_prompt(
+                            self.tokenizer, task.task_params, self.model
+                        )
+                    # Round-11 b2 (template_rendered): delta since b1 task_received (or
+                    # since the previous mark if this runner is mid-sequence for another
+                    # task). See exo.worker.engines.mlx.phase_marks module docstring for
+                    # the same-clock-delta-only design rule.
+                    runner_phase_marks.mark("template_rendered_ms")
+                    uid = self._start_task(task, prompt)
             except PrefillCancelled:
                 # Same greppable marker as the step() handler below.
                 logger.info(
                     "PREFILL_CANCELLED_PATH: prefill cancelled inside "
                     "_start_task (single-task submit path)"
                 )
+                continue
+            except RequestRefusedError as refusal:
+                # Raised as the prompt is tokenized, the same way on every rank
+                refused.append(self._refuse(task, refusal))
                 continue
             except Exception as e:
                 self._send_error(task, e)
@@ -845,7 +927,7 @@ class BatchGenerator(Engine):
             else:
                 output_generator = apply_all_parsers(
                     queue.gen(),
-                    apply_chat_template(self.tokenizer, task.task_params),
+                    prompt,
                     self.tool_parser,
                     self.tokenizer,
                     type(self.model),
@@ -866,7 +948,7 @@ class BatchGenerator(Engine):
         # share call_id space with the model TP forward. Race fix
         # 2026-05-07 — see get_coord_group in utils_mlx.
         if not mx_any(self._gen.has_work, get_coord_group(self.group)):
-            return self._apply_cancellations()
+            return itertools.chain(refused, self._apply_cancellations())
 
         self._jaccl_dump_step("pre_gen_step")
 
@@ -919,11 +1001,11 @@ class BatchGenerator(Engine):
                 "deferred (batched-decode) prefill inside step(); "
                 "reporting the cancellation and keeping the runner alive"
             )
-            return self._apply_cancellations()
+            return itertools.chain(refused, self._apply_cancellations())
 
         output: list[
             tuple[TaskId, GenerationChunk | CancelledResponse | FinishedResponse]
-        ] = []
+        ] = [*refused]
         for uid, response in results:
             if uid not in self._active_tasks:
                 # should we error here?
@@ -1179,22 +1261,28 @@ class BatchGenerator(Engine):
                     chunk=ErrorChunk(
                         model=self.model_id,
                         finish_reason="error",
-                        error_message=str(e),
+                        error_message=describe_failure(e),
                     ),
                 )
             )
 
-    def _start_task(self, task: TextGeneration) -> int:
+    def _refuse(
+        self, task: TextGeneration, refusal: RequestRefusedError
+    ) -> tuple[TaskId, FinishedResponse]:
+        logger.info(f"Refusing request {task.command_id}: {refusal}")
+        if self.device_rank == 0:
+            self.event_sender.send(
+                ChunkGenerated(
+                    command_id=task.command_id,
+                    chunk=ErrorChunk(model=self.model_id, error_message=str(refusal)),
+                )
+            )
+        return task.task_id, FinishedResponse()
+
+    def _start_task(self, task: TextGeneration, prompt: str) -> int:
         from exo.worker.engines.mlx.trace import T, request_trace
 
         _check_for_debug_prompts(task.task_params)
-        with T("start_task.apply_chat_template"):
-            prompt = apply_chat_template(self.tokenizer, task.task_params)
-        # Round-11 b2 (template_rendered): delta since b1 task_received (or
-        # since the previous mark if this runner is mid-sequence for another
-        # task). See exo.worker.engines.mlx.phase_marks module docstring for
-        # the same-clock-delta-only design rule.
-        runner_phase_marks.mark("template_rendered_ms")
 
         def on_prefill_progress(processed: int, total: int) -> None:
             if self.device_rank == 0:
@@ -1349,7 +1437,7 @@ class BatchGenerator(Engine):
             _check_for_debug_prompts(task.task_params)
 
             with T("batched_start_task.apply_chat_template"):
-                prompt = apply_chat_template(self.tokenizer, task.task_params)
+                prompt = _render_prompt(self.tokenizer, task.task_params, self.model)
 
             # Closures bind to ``task`` so each task's prefill-progress
             # event and cancellation poll target its own task_id.

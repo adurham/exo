@@ -46,7 +46,7 @@ from exo.shared.types.worker.runner_response import (
     GenerationResponse,
     ToolCallResponse,
 )
-from exo.worker.engines.mlx.vendor.dsml_encoding import parse_dsml_output
+from exo.worker.engines.mlx.models.deepseek_v3.dsml_encoding import parse_dsml_output
 from exo.worker.runner.bootstrap import logger
 
 if TYPE_CHECKING:  # MLX only, and only for the annotations below: this module

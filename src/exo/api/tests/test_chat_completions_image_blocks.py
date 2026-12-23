@@ -133,7 +133,7 @@ async def test_adapter_blocks_survive_the_vendored_encoder() -> None:
     This is the exact hop that failed in production -- worth pinning both
     sides together rather than trusting each in isolation.
     """
-    from exo.worker.engines.mlx.vendor.deepseek_v4_encoding import (
+    from exo.worker.engines.mlx.models.deepseek_v4.encoding import (
         IMAGE_PLACEHOLDER,
         process_image_messages,
     )

@@ -7,8 +7,8 @@ import time
 
 import mlx.nn as nn
 from loguru import logger
-from mlx_lm.models.qwen3_5 import DecoderLayer, GatedDeltaNet
-from mlx_lm.models.qwen3_next import Qwen3NextAttention, Qwen3NextSparseMoeBlock
+from mlx_lm.models.qwen3_5.layers import DecoderLayer, GatedDeltaNet
+from mlx_lm.models.qwen3_next.layers import Qwen3NextAttention, Qwen3NextSparseMoeBlock
 
 from .common import (
     _patch_down_proj,

@@ -9,7 +9,15 @@ import pytest
 from exo.master.placement import placement_storage
 from exo.shared.types.memory import Memory
 
-CARD = SimpleNamespace(engine="dsv41", storage_size=Memory.from_gb(196.5), n_layers=40)
+
+def _card(engine: str | None, gb: float) -> SimpleNamespace:
+    size = Memory.from_gb(gb)
+    return SimpleNamespace(
+        engine=engine, storage_size=size, resident_size=size, n_layers=40
+    )
+
+
+CARD = _card("dsv41", 196.5)
 
 
 @pytest.fixture(autouse=True)
@@ -56,7 +64,7 @@ def test_unusable_values_mean_streaming_is_off(monkeypatch, raw):
 
 def test_other_engines_are_untouched(monkeypatch):
     monkeypatch.setenv("EXO_DSV41_STREAM_SLOTS", "188")
-    other = SimpleNamespace(engine=None, storage_size=Memory.from_gb(60))
+    other = _card(None, 60)
     assert placement_storage(other).in_bytes == other.storage_size.in_bytes
 
 
@@ -100,5 +108,5 @@ def test_a_subset_of_a_streaming_lane_shrinks_both(monkeypatch):
 
 def test_a_subset_ignores_other_engines(monkeypatch):
     monkeypatch.setenv("EXO_DSV41_LAYERS", "0,1")
-    other = SimpleNamespace(engine=None, storage_size=Memory.from_gb(60), n_layers=40)
+    other = _card(None, 60)
     assert placement_storage(other).in_bytes == other.storage_size.in_bytes

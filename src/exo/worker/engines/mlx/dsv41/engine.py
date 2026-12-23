@@ -9,8 +9,8 @@ deliberately does NOT route through ``mlx_generate`` / ``ExoBatchGenerator`` /
 (``deepseek_v41.ModelCache``), its own speculative round, and no batched decode.
 
 REUSED FROM EXO (unchanged):
-  * tokenizer loading + ``apply_chat_template`` (a model id containing
-    ``deepseek-v4`` already routes through the vendored DSv4 encoder),
+  * tokenizer loading + ``apply_chat_template``, told to use the vendored DSv4
+    encoder (``prompt_encoding.PROMPT_MODEL_TYPE``),
   * ``parse_thinking_models`` / ``parse_deepseek_v4`` / ``map_responses_to_chunks``
     (see ``dsv41/output.py``),
   * task/cancel agreement (``mx_any`` / ``mx_all_gather_tasks``, coord subgroup),
@@ -73,7 +73,7 @@ from exo.shared.types.chunks import (
     LoopCause,
     PrefillProgressChunk,
 )
-from exo.shared.types.events import ChunkGenerated, Event
+from exo.shared.types.events import ChunkGenerated, RunnerEvent
 from exo.shared.types.memory import Memory
 from exo.shared.types.tasks import GenerationTask, TaskId, TextGeneration
 from exo.shared.types.text_generation import InputMessage, TextGenerationTaskParams
@@ -96,6 +96,7 @@ from exo.worker.engines.mlx.dsv41 import (
     prompt_encoding,
     sync_cadence,
 )
+from exo.worker.engines.mlx.dsv41 import rounds as _rounds_mod
 from exo.worker.engines.mlx.dsv41.agreement import RankAgreement
 from exo.worker.engines.mlx.dsv41.coord import ParkCoordinator
 from exo.worker.engines.mlx.dsv41.degeneration import (
@@ -128,19 +129,18 @@ from exo.worker.engines.mlx.dsv41.reasoning_budget import (
     budget_tokens_from_request,
     make_reasoning_budget_limiter,
 )
-from exo.worker.engines.mlx.dsv41 import rounds as _rounds_mod
 from exo.worker.engines.mlx.dsv41.rounds import (
     _cache_capacity,
     _final_response,
     _mid_response,
     _one_round,
-    newbuf_mark,
     _queue_of,
     _refuse_unsupported,
     _row_logprobs,
     _spec_policy,
     _stop_index,
     _stop_sequences,
+    newbuf_mark,
 )
 from exo.worker.engines.mlx.dsv41.sampling import Sampling, resolve_sampling
 from exo.worker.engines.mlx.dsv41.session import (
@@ -725,7 +725,7 @@ class Dsv41Engine(Engine):
     model_id: ModelId
     group: mx.distributed.Group | None
     cancel_receiver: MpReceiver[TaskId]
-    event_sender: MpSender[Event]
+    event_sender: MpSender[RunnerEvent]
     device_rank: int
     max_kv_tokens: int | None = None
     prefill_chunk_size: int | None = None
@@ -917,7 +917,9 @@ class Dsv41Engine(Engine):
             temperature=0.0,
             enable_thinking=False,
         )
-        prompt = apply_chat_template(self.loaded.tokenizer, params)
+        prompt = apply_chat_template(
+            self.loaded.tokenizer, params, prompt_encoding.PROMPT_MODEL_TYPE
+        )
         started = time.perf_counter()
         tokens = 0
         for _response in self._generate(params, prompt, task_id=None):
@@ -1295,7 +1297,9 @@ class Dsv41Engine(Engine):
                 return render_prompt(
                     self.loaded.tokenizer, params, self.vision_processor.placeholder
                 )
-            return apply_chat_template(self.loaded.tokenizer, params)
+            return apply_chat_template(
+                self.loaded.tokenizer, params, prompt_encoding.PROMPT_MODEL_TYPE
+            )
         except ValueError as e:
             reclassify_input_error(e)
             raise
@@ -2320,7 +2324,9 @@ class Dsv41Engine(Engine):
             except Exception:
                 pass
         if os.environ.get("DSV41_DONATION_PROBE") == "who":
-            from mlx_lm.models.deepseek_v41 import donation_probe as _dp  # diagnostic: who else holds a big array (a second owner makes the first pool write COPY the pool)
+            from mlx_lm.models.deepseek_v41 import (
+                donation_probe as _dp,  # diagnostic: who else holds a big array (a second owner makes the first pool write COPY the pool)
+            )
 
             _dp.who("decode start (prefill done, before round 1)")
         policy = (

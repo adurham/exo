@@ -11,8 +11,8 @@ from exo.shared.constants import RESOURCES_DIR
 from exo.shared.models.model_cards import ModelCard, ModelId
 from exo.shared.topology import Topology
 from exo.shared.types.backends import Backend
-from exo.shared.types.commands import PlaceInstance
-from exo.shared.types.common import CommandId, NodeId
+from exo.shared.types.common import NodeId
+from exo.shared.types.placement import PlacementRequest
 from exo.shared.types.worker.instances import InstanceMeta
 from exo.shared.types.worker.shards import Sharding
 
@@ -38,8 +38,7 @@ def test_qwen4_card_is_placeable_with_speculative_enabled(
     available = int(card.storage_size.in_bytes) + 16 * 1024**3
     node_memory = {node_id: create_node_memory(available)}
     node_network = {node_id: create_node_network()}
-    command = PlaceInstance(
-        command_id=CommandId(),
+    command = PlacementRequest(
         model_card=card,
         sharding=Sharding.Pipeline,
         instance_meta=InstanceMeta.MlxRing,

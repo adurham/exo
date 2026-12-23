@@ -8,10 +8,9 @@ import pytest
 from exo.routing import router as router_module
 from exo.routing.router import TopicRouter, wire_pack, wire_unpack
 from exo.routing.topics import LOCAL_EVENTS
-from exo.shared.models.model_cards import ModelId
-from exo.shared.types.chunks import ErrorChunk
-from exo.shared.types.common import CommandId, NodeId, SessionId, SystemId
-from exo.shared.types.events import ChunkGenerated, LocalForwarderEvent
+from exo.shared.types.common import NodeId, SessionId, SystemId
+from exo.shared.types.events import LocalForwarderEvent, RunnerStatusUpdated
+from exo.shared.types.worker.runners import RunnerFailed, RunnerId
 from exo.utils.channels import Receiver, channel
 
 
@@ -20,9 +19,9 @@ def event_with_message(message: str) -> LocalForwarderEvent:
         origin=SystemId(),
         origin_idx=0,
         session=SessionId(master_node_id=NodeId("master"), election_clock=0),
-        event=ChunkGenerated(
-            command_id=CommandId(),
-            chunk=ErrorChunk(model=ModelId("test-model"), error_message=message),
+        event=RunnerStatusUpdated(
+            runner_id=RunnerId("runner"),
+            runner_status=RunnerFailed(error_message=message, diagnostics=[]),
         ),
     )
 

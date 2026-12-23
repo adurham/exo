@@ -26,6 +26,8 @@ from typing import Any, Optional
 import mlx.core as mx
 import mlx.nn as nn
 
+from exo.worker.engines.mlx.model_layout import lm_head_owner, text_transformer
+
 # Token-tree drafting alpha-distribution probe. Gated by
 # EXO_DSV4_TREE_ALPHA_PROBE=1. When ON, draft_tokens() appends a record per
 # draft step into _TREE_ALPHA_PROBE_STEPS containing the MTP head's top-5
@@ -54,8 +56,8 @@ def speculative_forward(model, inputs, cache, speculative=False):
     Returns:
         (pre_norm, logits) — pre-RMSNorm hidden states and vocab logits
     """
-    inner = getattr(model, "model", None) or model.language_model.model
-    text_model = getattr(model, "model", None) or model.language_model
+    inner: Any = text_transformer(model)
+    text_model = lm_head_owner(model)
     S = inputs.shape[1]
     do_spec = speculative and S > 1
 
@@ -79,12 +81,14 @@ def speculative_forward(model, inputs, cache, speculative=False):
 
     spec_all_states = []
     if do_spec:
-        import mlx_lm.models.qwen3_5 as _qwen3_5_mod
+        # Where GatedDeltaNet looks the function up
+        import mlx_lm.models.qwen3_5.layers as _qwen3_5_mod
 
         _orig_gdu = _qwen3_5_mod.gated_delta_update
         _qwen3_5_mod.gated_delta_update = _make_speculative_gdu(spec_all_states)
 
-    from mlx_lm.models.qwen3_5 import create_attention_mask, create_ssm_mask
+    from mlx_lm.layers.attention import create_attention_mask
+    from mlx_lm.layers.recurrent import create_ssm_mask
 
     fa_mask = create_attention_mask(hidden_states, cache_list[inner.fa_idx])
     ssm_mask = create_ssm_mask(hidden_states, cache_list[inner.ssm_idx])
@@ -159,7 +163,7 @@ def _make_speculative_gdu(all_states_list):
 
     Returns (y, state_out) — same interface as original gated_delta_update.
     """
-    from mlx_lm.models.gated_delta import compute_g
+    from mlx_lm.layers.recurrent import compute_g
 
     from .speculative_gdn_kernel import speculative_gated_delta_kernel
 
@@ -199,8 +203,8 @@ class MTPPredictor:
             skip_mlp: skip MoE/MLP weights (saves ~13GB for PP mode)
         """
         self.model = model
-        self._inner = getattr(model, "model", None) or model.language_model.model
-        self._text_model = getattr(model, "model", None) or model.language_model
+        self._inner: Any = text_transformer(model)
+        self._text_model = lm_head_owner(model)
 
         # Shared components
         self.embed_tokens = self._inner.embed_tokens
@@ -365,7 +369,8 @@ class MTPPredictor:
                 or getattr(getattr(self._text_model, "model", None), "args", None)
                 or getattr(self.model, "args", None)
             )
-            self.mlp = moe_class(args)
+            # A multimodal model's args keep the text model's under `text`
+            self.mlp = moe_class(getattr(args, "text", args))
             # Quantize the fresh block to match the pre-quantized weight format
             # Skip layers that were too small to quantize (min dim < 64)
             if _is_prequantized:

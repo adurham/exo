@@ -205,8 +205,8 @@ def test_batch_b2_qwen35_moe() -> None:
     Right-padded BatchKVCache keeps data at position 0 for all sequences,
     so flash attention sees identical data layout as B=1 → bit-exact output.
     """
-    from mlx_lm.models.qwen3_5_moe import Model as Qwen35MoeModel
-    from mlx_lm.models.qwen3_5_moe import ModelArgs
+    from mlx_lm.models.qwen3_5 import Model as Qwen35MoeModel
+    from mlx_lm.models.qwen3_5 import ModelArgs
 
     mx.random.seed(42)
     config = {

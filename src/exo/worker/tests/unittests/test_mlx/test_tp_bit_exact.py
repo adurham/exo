@@ -30,7 +30,8 @@ MODEL_CONFIGS = {
         ),
     ),
     "qwen3_5_moe": dict(
-        module="mlx_lm.models.qwen3_5_moe",
+        # mlx-lm has one module for both since its new layout (ml-explore/mlx-lm#2082)
+        module="mlx_lm.models.qwen3_5",
         args=dict(
             model_type="qwen3_5_moe",
             text_config=dict(
@@ -235,7 +236,7 @@ MODEL_CONFIGS = {
         ),
     ),
     "deepseek_v4": dict(
-        module="mlx_lm.models.deepseek_v4",
+        module="exo.worker.engines.mlx.models.deepseek_v4.model",
         args=dict(
             model_type="deepseek_v4",
             vocab_size=256,

@@ -145,7 +145,11 @@
                 # `rust/exo_rs/**` as a whole cannot go in the global excludes
                 # above, because rustfmt and taplo legitimately own the `.rs` and
                 # `.toml` files in that directory.
-                excludes = [ "rust/exo_rs/exo_rs.pyi" ];
+                excludes = [
+                  "rust/exo_rs/exo_rs.pyi"
+                  # vendored verbatim, see its header
+                  "src/exo/worker/engines/mlx/models/deepseek_v4/model.py"
+                ];
               };
               rustfmt = {
                 enable = true;

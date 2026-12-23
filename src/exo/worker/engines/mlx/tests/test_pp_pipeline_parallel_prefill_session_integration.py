@@ -36,7 +36,6 @@ import mlx.utils
 from mlx_lm.models.llama import Model as LlamaModel
 from mlx_lm.models.llama import ModelArgs
 
-from exo.worker.engines.mlx.auto_parallel import get_inner_model
 from exo.worker.engines.mlx.generator.generate import (
     _pipeline_parallel_prefill_steps,
     pipeline_parallel_prefill,
@@ -47,6 +46,7 @@ from exo.worker.engines.mlx.pp_prefill_session import (
     ResumablePrefillSession,
     supports_chunked_prefill_interruption,
 )
+from exo.worker.engines.mlx.sharding.pipeline import get_inner_model
 
 _ARGS = ModelArgs(
     model_type="llama",

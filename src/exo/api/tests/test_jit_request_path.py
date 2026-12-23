@@ -20,6 +20,7 @@ from fastapi import HTTPException
 
 import exo.api.main as api_main
 from exo.api.main import API, JitPlacementUnavailableError
+from exo.routing.tests.fake_membership import FakeMembership
 from exo.shared.models.model_cards import ModelCard, ModelId, ModelTask
 from exo.shared.types.backends import Backend
 from exo.shared.types.common import NodeId
@@ -41,6 +42,15 @@ def _make_api(state: State) -> API:
     api = object.__new__(API)
     api.state = state
     api._jit_inflight_loads = {}
+    # Reaching every node an instance runs on
+    api.membership = FakeMembership(
+        NodeId("api-node"),
+        *(
+            node_id
+            for instance in state.instances.values()
+            for node_id in instance.shard_assignments.node_to_runner
+        ),
+    )
     return api
 
 

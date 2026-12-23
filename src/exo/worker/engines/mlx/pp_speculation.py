@@ -32,10 +32,12 @@ from mlx.utils import tree_flatten, tree_map
 from mlx_lm.generate import generation_stream
 from mlx_lm.models.cache import BatchPoolingCache, CacheList, PoolingCache
 
-from .auto_parallel import (
+from exo.worker.engines.mlx.model_layout import lm_head_owner, text_transformer
+from exo.worker.engines.mlx.sharding.pipeline import (
     PipelineFirstLayer,
     PipelineLastLayer,
 )
+
 from .pp_speculation_spec_tag import (
     HIT_MISS_HIT,
     HIT_MISS_MISS,
@@ -645,8 +647,7 @@ def _install_hidden_capture(model: nn.Module) -> dict[str, mx.array]:
     prior chat-completions request in this process), reuses the same
     capture dict and reset its contents — does NOT stack another wrapper.
     """
-    inner = getattr(model, "language_model", model)
-    inner_model = getattr(inner, "model", inner)
+    inner_model: Any = text_transformer(model)
     current_norm = inner_model.norm
 
     if isinstance(current_norm, _CapturingNorm):
@@ -697,15 +698,13 @@ def pp_speculative_decode_loop(
     is_last_rank = pp_rank == pp_world_size - 1
 
     # Get model's inner structure for hidden size
-    inner = getattr(model, "language_model", model)
-    inner_model = getattr(inner, "model", inner)
+    inner_model: Any = text_transformer(model)
     embed_tokens = inner_model.embed_tokens
     hidden_size = getattr(embed_tokens, "dims", embed_tokens.weight.shape[1])
 
     # Find speculative layer wrappers (already installed by caller)
     # FIX (2026-07-17): must scan/install on inner_model.layers (the real,
-    # persistent layer list), not inner.layers. For DeepSeek-V4 (no
-    # language_model attr, inner falls back to `model` itself), `model`'s
+    # persistent layer list), not model.layers. For DeepSeek-V4, `model`'s
     # own `.layers` is a PROPERTY returning `self.model.pipeline_layers`
     # -- itself a property computing a FRESH slice of the real list on
     # every access. Scanning/mutating that disposable slice has zero
@@ -750,7 +749,7 @@ def pp_speculative_decode_loop(
     # for the duration of this decode loop (restored in the `finally`
     # block below) rather than relying on the dead attribute or the
     # global, file-polling debug toggle.
-    _lm_head_owner = getattr(model, "language_model", model)
+    _lm_head_owner = lm_head_owner(model)
     _real_lm_head = None
     if is_rank0:
         _real_lm_head = getattr(_lm_head_owner, "lm_head", None)
@@ -1290,8 +1289,7 @@ def pp_chained_decode_loop(
     # have dispatched to pp_speculative_decode_loop instead, but clamp
     # defensively rather than silently no-op the whole mechanism.
 
-    inner = getattr(model, "language_model", model)
-    inner_model = getattr(inner, "model", inner)
+    inner_model: Any = text_transformer(model)
     embed_tokens = inner_model.embed_tokens
     hidden_size = getattr(embed_tokens, "dims", embed_tokens.weight.shape[1])
 
@@ -1311,7 +1309,7 @@ def pp_chained_decode_loop(
     if is_rank0:
         mtp_predictor.reset_cache()
 
-    _lm_head_owner = getattr(model, "language_model", model)
+    _lm_head_owner = lm_head_owner(model)
     _real_lm_head = None
     if is_rank0:
         _real_lm_head = getattr(_lm_head_owner, "lm_head", None)
@@ -1731,8 +1729,7 @@ def pp_dspark_decode_loop(
     is_rank0 = pp_rank == 0
     is_last_rank = pp_rank == pp_world_size - 1
 
-    inner = getattr(model, "language_model", model)
-    inner_model = getattr(inner, "model", inner)
+    inner_model: Any = text_transformer(model)
     embed_tokens = inner_model.embed_tokens
 
     spec_first, spec_last = None, None

@@ -83,7 +83,7 @@ def _vanilla_decoder_call(self, x, mask=None, cache=None):
 
 def _fused_prefill_gdn_call(self, inputs, mask=None, cache=None):
     """GDN __call__ with merged in_proj_b + in_proj_a (1 dispatch instead of 2)."""
-    from mlx_lm.models.gated_delta import gated_delta_update
+    from mlx_lm.layers.recurrent import gated_delta_update
 
     B, S, _ = inputs.shape
 
@@ -202,7 +202,7 @@ def _pre_oproj_attention_call(self, x, mask=None, cache=None):
         queries = self.rope(queries)
         keys = self.rope(keys)
 
-    from mlx_lm.models.qwen3_next import scaled_dot_product_attention
+    from mlx_lm.layers.attention import scaled_dot_product_attention
 
     output = scaled_dot_product_attention(
         queries, keys, values, cache=cache, scale=self.scale, mask=mask
@@ -226,7 +226,7 @@ def _pre_oproj_qwen35_linear_attn_call(
     qwen3_next.Qwen3NextGatedDeltaNet (merged projections). They are
     different classes with different __call__ bodies.
     """
-    from mlx_lm.models.gated_delta import gated_delta_update
+    from mlx_lm.layers.recurrent import gated_delta_update
 
     B, S, _ = inputs.shape
 

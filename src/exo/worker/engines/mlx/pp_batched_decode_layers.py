@@ -88,7 +88,6 @@ import mlx.core as mx
 import mlx.nn as nn
 from loguru import logger
 
-from exo.worker.engines.mlx.auto_parallel import _LayerCallable
 from exo.worker.engines.mlx.pp_metaframe import (
     MetaFramedPipelineFirstLayer,
     MetaFramedPipelineLastLayer,
@@ -97,6 +96,7 @@ from exo.worker.engines.mlx.pp_metaframe import (
     recv_metaframe,
     send_metaframe,
 )
+from exo.worker.engines.mlx.sharding.blocks import LayerCallable
 
 # Per-layer decode phase attribution, opt-in via
 # EXO_DECODE_PHASE_TRACE=1 (Section 63). Read once at import so the hot
@@ -289,7 +289,7 @@ class BatchedMetaFramedPipelineLastLayer(MetaFramedPipelineLastLayer):
 
     def __init__(
         self,
-        original_layer: _LayerCallable,
+        original_layer: LayerCallable,
         r: int,
         s: int,
         group: mx.distributed.Group,
@@ -498,10 +498,10 @@ def install_batched_decode_pipeline_layers(
     ``EXO_PP_METAFRAME`` pattern this function's caller uses
     identically).
     """
-    from exo.worker.engines.mlx.auto_parallel import (
+    from exo.worker.engines.mlx.auto_parallel import _set_layers
+    from exo.worker.engines.mlx.sharding.pipeline import (
         PipelineFirstLayer,
         PipelineLastLayer,
-        _set_layers,
         get_inner_model,
         get_layers,
     )

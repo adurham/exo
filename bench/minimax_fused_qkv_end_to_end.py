@@ -18,9 +18,10 @@ import time
 
 import mlx.core as mx
 import mlx.nn as nn
-from mlx_lm.models.base import scaled_dot_product_attention
+from mlx_lm.layers.attention import scaled_dot_product_attention
 from mlx_lm.models.cache import QuantizedKVCache
-from mlx_lm.models.minimax import MiniMaxAttention, ModelArgs
+from mlx_lm.models.minimax import ModelArgs
+from mlx_lm.models.minimax.layers import MiniMaxAttention
 
 from exo.worker.engines.mlx.patches.minimax.fused_qkv import (
     fused_qkv_is_installed,

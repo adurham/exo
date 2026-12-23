@@ -1,7 +1,7 @@
 [project]
 name = "exo"
 version = "0.3.70"
-description = "Exo"
+description = "EXO connects your devices into one AI cluster."
 readme = "README.md"
 requires-python = "==3.13.*"
 dependencies = [
@@ -25,7 +25,7 @@ dependencies = [
   "python-multipart>=0.0.21",
   "msgspec>=0.19.0",
   "zstandard>=0.23.0",
-  "transformers>=5.6.2",
+  "transformers>=5.14.0",
   "python-daemon>=3.1.2",
   "prometheus-client>=0.22.1",
 ]
@@ -49,9 +49,10 @@ dev = [
 build = ["nanobind"]
 mlx-none = ["anyio"]
 mlx = [
-  "mlx>=0.32.0",
+  "mlx>=0.32.3",
   "mlx-lm",
-  "mlx-vlm>=0.3.11",
+  # 0.6.5 is the first that runs with mlx-lm's new module layout (ml-explore/mlx-lm#2082)
+  "mlx-vlm>=0.6.5",
   "mflux==0.17.5",
   "torch==2.10.0; sys_platform == 'darwin'",
   "torch==2.10.0; sys_platform == 'linux'",
@@ -60,15 +61,15 @@ mlx = [
   "torchvision==0.25.0; sys_platform == 'darwin'",
   "torchvision==0.25.0; sys_platform == 'linux'",
 ]
-mlx-cpu = ["exo[mlx]", "mlx-cpu==0.31.2; sys_platform == 'linux'"]
+mlx-cpu = ["exo[mlx]", "mlx-cpu==0.32.4; sys_platform == 'linux'"]
 mlx-cuda12 = [
   "exo[mlx]",
-  "mlx-cuda-12==0.32.0; sys_platform == 'linux'",
+  "mlx-cuda-12==0.32.4; sys_platform == 'linux'",
   "nvidia-ml-py>=13.595.45",
 ]
 mlx-cuda13 = [
   "exo[mlx]",
-  "mlx-cuda-13==0.32.0; sys_platform == 'linux'",
+  "mlx-cuda-13==0.32.4; sys_platform == 'linux'",
   "nvidia-ml-py>=13.595.45",
 ]
 
@@ -87,37 +88,14 @@ mlx = [
   # (same SHA as of 2026-05-29); pin tracks main now so future fork work flows in
   # via `git push adurham main`. To switch back to Leo's fork, replace with:
   # { git = "https://github.com/rltakashige/mlx-jaccl-fix-small-recv.git", branch = "address-rdma-gpu-locks", marker = "sys_platform == 'darwin'" }
+  # Linux: PyPI's wheels, as upstream (the CUDA build it used to come from didn't match mlx-cpu).
   { git = "https://github.com/adurham/mlx.git", branch = "main", marker = "sys_platform == 'darwin'" },
-  { url = "https://github.com/rltakashige/mlx-jaccl-fix-small-recv/releases/download/mlx_cuda/mlx-0.32.0-cp313-cp313-manylinux_2_35_aarch64.whl", marker = "sys_platform == 'linux' and platform_machine == 'aarch64'" },
-  { url = "https://github.com/rltakashige/mlx-jaccl-fix-small-recv/releases/download/mlx_cuda/mlx-0.32.0-cp313-cp313-manylinux_2_35_x86_64.whl", marker = "sys_platform == 'linux' and platform_machine != 'aarch64'" },
 ]
-mlx-cuda-12 = [
-  { url = "https://github.com/rltakashige/mlx-jaccl-fix-small-recv/releases/download/mlx_cuda/mlx_cuda_12-0.32.0-py3-none-manylinux_2_35_aarch64.whl", marker = "sys_platform == 'linux' and platform_machine == 'aarch64'" },
-  { url = "https://github.com/rltakashige/mlx-jaccl-fix-small-recv/releases/download/mlx_cuda/mlx_cuda_12-0.32.0-py3-none-manylinux_2_35_x86_64.whl", marker = "sys_platform == 'linux' and platform_machine != 'aarch64'" },
-]
-mlx-cuda-13 = [
-  { url = "https://github.com/rltakashige/mlx-jaccl-fix-small-recv/releases/download/mlx_cuda/mlx_cuda_13-0.32.0-py3-none-manylinux_2_35_aarch64.whl", marker = "sys_platform == 'linux' and platform_machine == 'aarch64'" },
-  { url = "https://github.com/rltakashige/mlx-jaccl-fix-small-recv/releases/download/mlx_cuda/mlx_cuda_13-0.32.0-py3-none-manylinux_2_35_x86_64.whl", marker = "sys_platform == 'linux' and platform_machine != 'aarch64'" },
-]
-# mlx-lm: our fork's main (= former eagle-soft-emb perf work + upstream sync,
-# incl. Gemma 4 KV-projection fix). To switch back to Leo's
-# fork: { git = "https://github.com/rltakashige/mlx-lm", branch = "leo/deepseek-v4" }
-#
-# Pin tracks `main` again as of 2026-09-09. The DSv4 vision work has LANDED on
-# mlx-lm's `main` (adurham/mlx-lm main == 04381d9, which carries `Model.encode_image`,
-# the `vision`/`aligner` modules, the four sentinel embedding parameters, the
-# `bias_vl` MoE gate, the image-span visibility mask, and the embed_tokens
-# bounds check), so the temporary `dsv4-vision-port` pin that existed for the
-# duration of the port is no longer needed -- and leaving CI pointed at a
-# feature branch that may be deleted was the reason that pin carried a
-# TODO(merge) to undo it.
-#
-# The invariant this pin has to satisfy is enforced mechanically by
-# `src/exo/shared/tests/test_submodule_lock_pin_alignment.py`: the committed
-# `mlx-lm` gitlink and the `uv.lock` pin must be the SAME sha. Advancing the
-# submodule WITHOUT `uv lock --upgrade-package mlx-lm` leaves the lock behind
-# and makes CI validate an mlx-lm the cluster does not run.
-mlx-lm = { git = "https://github.com/adurham/mlx-lm.git", rev = "9a8f286323eaa8b70792ae614ecde63e3f2dad79" }
+# mlx-lm: our fork. The committed `mlx-lm` gitlink and the `uv.lock` pin must be the SAME sha
+# (src/exo/shared/tests/test_submodule_lock_pin_alignment.py checks it): start_cluster.sh installs
+# the submodule, CI what uv.lock says. To move it: change the rev here, check that commit out in
+# mlx-lm/, then `uv lock --upgrade-package mlx-lm`.
+mlx-lm = { git = "https://github.com/adurham/mlx-lm.git", rev = "65d3072105b1a7b19a361396a69fc4a5ee75b31b" }
 mflux = { git = "https://github.com/evanev7/mflux", branch = "exo2" }
 torch = [
   { index = "pytorch-cpu", marker = "sys_platform == 'linux' and extra == 'mlx-cpu' and extra != 'mlx-cuda13' and extra != 'mlx-cuda12'" },
@@ -210,7 +188,14 @@ root = "tools/src"
 required-version = ">=0.8.6"
 prerelease = "allow"
 environments = ["sys_platform == 'darwin'", "sys_platform == 'linux'"]
-override-dependencies = ["opencv-python; python_version < '0'"]
+override-dependencies = [
+  "opencv-python; python_version < '0'",
+  # mlx-vlm asks for these for its own server, structured output and audio, which exo doesn't
+  # use. Its starlette 1 would replace the web stack that exo's API is tested with.
+  "starlette>=0.50.0,<0.51.0",
+  "llguidance; python_version < '0'",
+  "mlx-audio; python_version < '0'",
+]
 conflicts = [
   [
     { extra = "mlx-cuda13" },
@@ -284,6 +269,8 @@ extend-exclude = [
   # `src/`, and already excluded from the pytest run (`--ignore=tmp` below).
   "bench/**",
   "tmp/**",
+  # Vendored verbatim from mlx-lm, see its header
+  "src/exo/worker/engines/mlx/models/deepseek_v4/model.py",
 ]
 
 [tool.ruff.lint]
@@ -318,7 +305,10 @@ known-third-party = ["mlx", "mlx_lm", "mlx_vlm", "mflux"]
 [tool.pytest.ini_options]
 pythonpath = "."
 asyncio_mode = "auto"
-markers = ["slow: marks tests as slow (deselected by default)"]
+markers = [
+  "slow: marks tests as slow (deselected by default)",
+  "cluster: starts real exo nodes on this machine with exo.testkit (deselected by default; run with -m 'cluster and not slow')",
+]
 env = ["EXO_TESTS=1"]
-addopts = "-m 'not slow' --ignore=tests --ignore=tmp"
+addopts = "-m 'not slow and not cluster' --ignore=tests --ignore=tmp"
 filterwarnings = ["ignore:builtin type Swig:DeprecationWarning"]

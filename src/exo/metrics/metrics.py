@@ -3,9 +3,10 @@
 Each node's API exposes a `/metrics` endpoint rendered from the default
 registry. To avoid double-counting when VictoriaMetrics scrapes every node:
 
-* Per-generation metrics (counters, histograms) are recorded only by the
-  current elected master — the one node whose `_apply_state` is treated as
-  authoritative for the cluster. Callers gate on `API.is_master`.
+* Per-generation metrics (counters, histograms) are recorded by the node whose
+  API the request came to: its output streams there and nowhere else (upstream
+  #2597 took requests off the master, which recorded them before). The sum over
+  the nodes is the cluster's; a node's own series are its own requests.
 * Per-node system metrics are recorded only when the event's `node_id`
   matches the observer — each node reports its own macmon/memory/disk.
 * Cluster gauges are refreshed on scrape against the master's view of state.
@@ -80,7 +81,7 @@ _is_master_gauge: Final[Gauge] = Gauge(
     registry=_registry,
 )
 
-# --- Per-generation (master only) ---
+# --- Per-generation (the node whose API the request came to) ---
 
 _generation_requests: Final[Counter] = Counter(
     "exo_generation_requests_total",
@@ -162,7 +163,7 @@ _peak_memory: Final[Gauge] = Gauge(
 
 _chunk_events: Final[Counter] = Counter(
     "exo_chunk_events_total",
-    "Count of chunks observed at the master, bucketed by chunk kind.",
+    "Count of chunks streamed to this node's clients, bucketed by chunk kind.",
     ["kind"],
     registry=_registry,
 )
@@ -252,6 +253,15 @@ _rdma_enabled: Final[Gauge] = Gauge(
     registry=_registry,
 )
 
+# --- Requests now (refreshed on scrape) ---
+
+_requests_in_flight: Final[Gauge] = Gauge(
+    "exo_requests_in_flight",
+    "Requests this node's API is serving now (accepted by an instance, not finished).",
+    ["node_id"],
+    registry=_registry,
+)
+
 # --- Cluster gauges (refreshed on scrape; master only) ---
 
 _instances_by_model: Final[Gauge] = Gauge(
@@ -277,8 +287,14 @@ def set_is_master(node_id: NodeId, is_master: bool) -> None:
     _is_master_gauge.labels(node_id=str(node_id)).set(1.0 if is_master else 0.0)
 
 
+def set_requests_in_flight(node_id: NodeId, count: int) -> None:
+    """The requests in flight are no longer in the cluster's state (`/state` tasks): this is
+    where monitoring reads how many there are."""
+    _requests_in_flight.labels(node_id=str(node_id)).set(float(count))
+
+
 def record_chunk_generated(chunk: GenerationChunk) -> None:
-    """Cheap counter on every ChunkGenerated. Call only from master."""
+    """Cheap counter on every chunk of a request's output."""
     _chunk_events.labels(kind=type(chunk).__name__).inc()
 
 
@@ -288,7 +304,7 @@ def record_tool_call_parse_failure(
     failure_kind: ToolCallParseFailureKind,
 ) -> None:
     """Record a tool-call generation that failed to parse and cleanly failed
-    the turn (for hermes-side retry). Call only from master.
+    the turn (for hermes-side retry).
 
     These failures do NOT show up in ``exo_generation_requests_total`` (an
     ErrorChunk carries no GenerationStats, so ``record_generation_complete`` is
@@ -307,7 +323,7 @@ def record_generation_complete(
     stats: GenerationStats,
     finish_reason: str,
 ) -> None:
-    """Record completion of a text-generation request. Call only from master."""
+    """Record completion of a text-generation request."""
     iid = str(instance_id)
     _generation_requests.labels(
         instance_id=iid, model_id=model_id, finish_reason=finish_reason
@@ -351,8 +367,11 @@ def record_mtp_cycle(model_id: str, n_accepted: int) -> None:
 
 
 # Per-instance state: last seen MTP cumulative counters from each
-# worker's GenerationStats. Master diffs across successive completions
+# worker's GenerationStats. The API node diffs across successive completions
 # to derive per-completion deltas without double-counting on restart.
+# (With requests coming in through several nodes' APIs, each sees part of a
+# worker's completions, and the cycles between two of its own are counted by
+# each: use one API node, as we do, for these counters.)
 _mtp_last_seen: dict[tuple[str, str], tuple[int, int]] = {}
 
 

@@ -10,7 +10,11 @@ Usage:
     apply_lpb_patches(model, batch_size=4)
 """
 
+from typing import Any
+
 import mlx.nn as nn
+
+from exo.worker.engines.mlx.model_layout import text_transformer
 
 from .custom_qmv_loop_over_b import custom_qmv_loop_over_b
 
@@ -51,7 +55,7 @@ def apply_lpb_patches(model, batch_size=4):
     Skips N <= K projections (down_proj, o_proj, k_proj, v_proj)
     where vanilla is already efficient.
     """
-    inner = getattr(model, "model", None) or model.language_model.model
+    inner: Any = text_transformer(model)
     patched = 0
 
     for _li, layer in enumerate(inner.layers):

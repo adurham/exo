@@ -396,13 +396,17 @@ def render_prompt(tokenizer: Any, params: TextGenerationTaskParams, placeholder:
     only difference is that an image content block survives as the placeholder
     text instead of being flattened away.
     """
+    from exo.worker.engines.mlx.dsv41.prompt_encoding import PROMPT_MODEL_TYPE
+    from exo.worker.engines.mlx.models.deepseek_v4.prompt import (
+        applies_to as uses_v4_encoder,
+    )
     from exo.worker.engines.mlx.utils_mlx import (
         apply_chat_template,
         render_chat_template,
     )
 
     if not params.images:
-        return apply_chat_template(tokenizer, params)
+        return apply_chat_template(tokenizer, params, PROMPT_MODEL_TYPE)
 
     if params.chat_template_messages is not None:
         messages: list[dict[str, Any]] = [
@@ -423,16 +427,15 @@ def render_prompt(tokenizer: Any, params: TextGenerationTaskParams, placeholder:
             "and the message content must agree -- expanding them would pair "
             "images with the wrong spans."
         )
-    from exo.worker.engines.mlx.utils_mlx import (
-        _needs_v4_encoding,  # pyright: ignore[reportPrivateUsage]
-    )
-
-    if _needs_v4_encoding(params):
+    if uses_v4_encoder(params):
         # The vendored Vision-Exp encoder substitutes image blocks itself (and
         # rejects placeholder text in a string), so hand it the blocks as-is.
-        return render_chat_template(tokenizer, messages, params)
+        return render_chat_template(tokenizer, messages, params, PROMPT_MODEL_TYPE)
     return render_chat_template(
-        tokenizer, _substitute_placeholders(messages, placeholder), params
+        tokenizer,
+        _substitute_placeholders(messages, placeholder),
+        params,
+        PROMPT_MODEL_TYPE,
     )
 
 

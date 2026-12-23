@@ -17,7 +17,8 @@ import time
 
 import mlx.core as mx
 from mlx_lm.models.cache import KVCache, QuantizedKVCache
-from mlx_lm.models.minimax import MiniMaxAttention, ModelArgs
+from mlx_lm.models.minimax import ModelArgs
+from mlx_lm.models.minimax.layers import MiniMaxAttention
 
 
 def make_args(use_qk_norm: bool = True) -> ModelArgs:
@@ -86,7 +87,7 @@ def measure_sub_ops(cache_type: str, bits: int, seq_ctx: int):
     5 sub-spans already tracked in ``auto_parallel.py``:
       qkv_proj, qk_norm, reshape_rope_cache, sdpa, o_proj.
     """
-    from mlx_lm.models.base import scaled_dot_product_attention
+    from mlx_lm.layers.attention import scaled_dot_product_attention
 
     args = make_args()
     attn = MiniMaxAttention(args)

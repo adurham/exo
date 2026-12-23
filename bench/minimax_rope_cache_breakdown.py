@@ -33,7 +33,8 @@ import time
 import mlx.core as mx
 
 from mlx_lm.models.cache import QuantizedKVCache
-from mlx_lm.models.minimax import MiniMaxAttention, ModelArgs
+from mlx_lm.models.minimax.layers import MiniMaxAttention
+from mlx_lm.models.minimax import ModelArgs
 
 
 def make_args() -> ModelArgs:

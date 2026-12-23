@@ -5,6 +5,7 @@ from pathlib import Path
 import mlx.nn as nn
 from loguru import logger
 
+from exo.worker.engines.mlx.model_layout import text_transformer
 from exo.worker.engines.mlx.patches.opt_batch_gen import apply_batch_gen_patch
 from exo.worker.engines.mlx.patches.standard_yarn_rope import patch_yarn_rope
 
@@ -21,8 +22,6 @@ def apply_mlx_patches() -> None:
     # which MTPBatchGenerator overrides for speculative decoding. NOTE: this
     # also gates upstream #2393's PromptProcessingBatch.prompt sync (same
     # apply_batch_gen_patch) -- deployed speculative path unchanged.
-    # upstream #2379 patch_detokenizer is NOT applied: our mlx-lm fork's
-    # TokenizerWrapper.detokenizer already copies one prebuilt detokenizer.
     if os.environ.get("EXO_SPECULATIVE") != "1":
         apply_batch_gen_patch()
 
@@ -41,9 +40,9 @@ def _qwen35_moe_patches_supported(model: nn.Module) -> tuple[bool, str]:
     False with a reason if the assumption is broken.
     """
     try:
-        layers = model.language_model.model.layers  # type: ignore[attr-defined]
+        layers = text_transformer(model).layers  # type: ignore[attr-defined]
     except AttributeError:
-        return False, "model has no language_model.model.layers attribute"
+        return False, "model has no layers"
 
     for layer in layers:
         moe = getattr(layer, "mlp", None)

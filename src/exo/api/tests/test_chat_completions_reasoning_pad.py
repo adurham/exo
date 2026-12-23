@@ -9,11 +9,13 @@ from __future__ import annotations
 
 from typing import Any, cast
 
-from exo.api.adapters.chat_completions import chat_request_to_text_generation, normalize_reasoning_pad
+from exo.api.adapters.chat_completions import (
+    chat_request_to_text_generation,
+    normalize_reasoning_pad,
+)
 from exo.api.types.api import ChatCompletionMessage, ChatCompletionRequest
 from exo.shared.models.model_cards import ModelId
-from exo.worker.engines.mlx.vendor.deepseek_v4_encoding import encode_messages
-
+from exo.worker.engines.mlx.models.deepseek_v4.encoding import encode_messages
 
 _TOOLS = [{"type": "function", "function": {"name": "terminal", "description": "run a command", "parameters": {"type": "object", "properties": {"command": {"type": "string"}}, "required": ["command"]}}}]
 

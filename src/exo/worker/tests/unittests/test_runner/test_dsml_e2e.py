@@ -7,7 +7,7 @@ from exo.shared.types.worker.runner_response import (
     GenerationResponse,
     ToolCallResponse,
 )
-from exo.worker.engines.mlx.vendor.dsml_encoding import (
+from exo.worker.engines.mlx.models.deepseek_v3.dsml_encoding import (
     ASSISTANT_TOKEN,
     BOS_TOKEN,
     DSML_TOKEN,
@@ -20,9 +20,9 @@ from exo.worker.engines.mlx.vendor.dsml_encoding import (
     encode_messages,
     parse_dsml_output,
 )
+from exo.worker.engines.mlx.models.deepseek_v3.parser import parse_deepseek_v32
+from exo.worker.engines.mlx.models.deepseek_v4.parser import parse_deepseek_v4
 from exo.worker.runner.llm_inference.model_output_parsers import (
-    parse_deepseek_v4,
-    parse_deepseek_v32,
     parse_thinking_models,
 )
 
@@ -2503,8 +2503,8 @@ class TestE2EDeepseekV4SeparateTerminalChunk:
         recovery — thinking content was never tool-call XML. Buffered
         (non-triggered) content flushes and the terminal item passes through
         untouched."""
-        from exo.worker.runner.llm_inference.model_output_parsers import (
-            _recover_or_fail_sentinelless_tool_call,  # pyright: ignore[reportPrivateUsage]
+        from exo.worker.engines.mlx.models.deepseek_v4.parser import (
+            _recover_or_fail_sentinelless_tool_call,
         )
 
         def _stream() -> Generator[GenerationResponse | ToolCallResponse | None]:
@@ -2574,7 +2574,7 @@ class TestE2EDeepseekV4StructuralTagGarbleRepair:
     def test_well_formed_block_is_not_modified(self):
         """A correct block must pass through ``_repair_dsml_tag_garbles``
         unchanged (no over-repair)."""
-        from exo.worker.engines.mlx.vendor.dsml_encoding import (
+        from exo.worker.engines.mlx.models.deepseek_v3.dsml_encoding import (
             _repair_dsml_tag_garbles,
         )
 
@@ -2610,7 +2610,7 @@ class TestE2EDeepseekV4StructuralTagGarbleRepair:
         ``invoke``/``parameter`` tags, not the wrapper, so a well-formed
         inner block inside a ``tool_calls`` wrapper still parses — this
         documents that the wrapper name is not repair-gated."""
-        from exo.worker.engines.mlx.vendor.dsml_encoding import (
+        from exo.worker.engines.mlx.models.deepseek_v3.dsml_encoding import (
             _repair_dsml_tag_garbles,
         )
 
@@ -2623,7 +2623,7 @@ class TestE2EDeepseekV4StructuralTagGarbleRepair:
         """A ``<｜DSML｜randomword>`` that doesn't end with a known structural
         name must NOT be repaired — left as-is so the strict regex fails loudly
         (preserving the existing fail-the-turn behavior for unknown garbles)."""
-        from exo.worker.engines.mlx.vendor.dsml_encoding import (
+        from exo.worker.engines.mlx.models.deepseek_v3.dsml_encoding import (
             _repair_dsml_tag_garbles,
         )
 
@@ -2639,7 +2639,7 @@ class TestE2EDeepseekV4StructuralTagGarbleRepair:
         recovery — it is 4 edits away). So it is left untouched. This documents
         the conservative scope: recovery only fires for unambiguous garbles
         (suffix-doubling or a single-character slip), never arbitrary infixes."""
-        from exo.worker.engines.mlx.vendor.dsml_encoding import (
+        from exo.worker.engines.mlx.models.deepseek_v3.dsml_encoding import (
             _repair_dsml_tag_garbles,
         )
 
@@ -2689,7 +2689,7 @@ class TestE2EDeepseekV4StructuralTagGarbleRepair:
         """``_recover_structural_name`` recovers a canonical name from each
         single-edit shape (substitution / insertion / deletion) and refuses
         junk + already-valid names."""
-        from exo.worker.engines.mlx.vendor.dsml_encoding import (
+        from exo.worker.engines.mlx.models.deepseek_v3.dsml_encoding import (
             _recover_structural_name,
         )
 

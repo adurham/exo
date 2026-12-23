@@ -19,11 +19,9 @@ from types import SimpleNamespace
 import mlx.core as mx
 import mlx.nn as nn
 from loguru import logger
-from mlx_lm.models.qwen3_5 import (
-    DecoderLayer,
-    TextModelArgs,
-)
-from mlx_lm.models.qwen3_next import Qwen3NextSparseMoeBlock
+from mlx_lm.models.qwen3_5.config import TextModelArgs
+from mlx_lm.models.qwen3_5.layers import DecoderLayer
+from mlx_lm.models.qwen3_next.layers import Qwen3NextSparseMoeBlock
 
 # ── Compute dtype configuration ──
 # EXO_COMPUTE_DTYPE controls the activation/accumulation dtype for inference.
@@ -79,7 +77,7 @@ def _patch_swiglu_weights(moe):
     routed-experts kernel and the batched MoE kernel both read them from
     the same place.
     """
-    from mlx_lm.models.switch_layers import BatchedSwitchGLU, SwitchGLU
+    from mlx_lm.layers.moe import BatchedSwitchGLU, SwitchGLU
 
     swl = moe.switch_mlp
     if not isinstance(swl, BatchedSwitchGLU) and isinstance(swl, SwitchGLU):

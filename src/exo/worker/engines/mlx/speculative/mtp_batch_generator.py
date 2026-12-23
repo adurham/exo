@@ -21,6 +21,8 @@ import mlx.core as mx
 from loguru import logger
 from mlx_lm.generate import BatchGenerator, GenerationBatch, PromptProcessingBatch
 
+from exo.worker.engines.mlx.model_layout import text_transformer
+
 from .mtp_module import MTPPredictor, draft_tokens, speculative_forward
 
 if TYPE_CHECKING:
@@ -63,7 +65,7 @@ class MTPBatchGenerator(BatchGenerator):
         ``prompt_pre_norm`` so the caller's ``submit()`` path can build the
         MTP cache from it before generation starts.
         """
-        inner = getattr(self.model, "model", None) or self.model.language_model.model
+        inner: Any = text_transformer(self.model)
         original_norm = inner.norm
         captured = self._captured
 
