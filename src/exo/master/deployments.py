@@ -201,15 +201,22 @@ def announced(
     a node, and one this master has is lifted for a deployment the node's previous master was
     running."""
     events: list[Event] = []
+    placed = {instance.deployment_id for instance in state.instances.values()}
     for deployment_id, at in announcement.removed.items():
+        here = state.deployments.get(deployment_id)
         if (
-            deployment_id in state.deployments
-            or deployment_id not in state.removed_deployments
+            here is not None
+            and deployment_id in placed
+            and is_managed(here.spec.model_id)
         ):
+            # adurham fork: it runs here. The node was alone for a moment, after a restart or a
+            # cut, saw no instance of it, and took it for over (as below). Whether it is, is for
+            # the controller to say, which is on this master's side
+            continue
+        if here is not None or deployment_id not in state.removed_deployments:
             events.append(DeploymentRemoved(deployment_id=deployment_id, at=at))
     restored = set(announcement.restored)
     running = set(announcement.running)
-    placed = {instance.deployment_id for instance in state.instances.values()}
     for record in announcement.deployments:
         deployment_id = record.deployment_id
         if (

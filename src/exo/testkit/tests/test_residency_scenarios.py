@@ -494,6 +494,27 @@ def test_a_cut_cable(studios: Studios) -> None:
     assert len(it.runners(0)) == len(it.runners(1)) == 1
 
 
+def test_the_other_node_comes_back_and_this_one_goes_on(studios: Studios) -> None:
+    """After a game: exo starts again there, and is alone and its own master until it has found
+    this node. It has this node's model on its disk, and sees no instance of it: no reason for this
+    node, which it tells about that later, to stop its own."""
+    it = studios
+    assert it.ask(QWEN).ok
+    before = it.runners(0)
+    it.cluster.kill(1)
+    it.cluster.cut(0, 1)
+    it.cluster.restart(1)
+    time.sleep(12)
+    it.cluster.heal()
+    it.cluster.wait_for(
+        lambda: len(it.status()["freeGib"]) == 2, timeout=90, what="both nodes"
+    )
+    time.sleep(6)
+    assert it.runners(0) == before
+    assert it.status()["models"]["home"]["crashes"] == 0
+    assert it.ask(DEEPSEEK, "both of them [stub tokens=5]").ok
+
+
 def test_a_restart_beside_a_second_home_model(studios: Studios) -> None:
     """exo restarts on the API's node while the other one has a home model too: that one goes (the
     new master doesn't know it), the first comes back, and both nodes can be used again"""

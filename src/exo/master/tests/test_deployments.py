@@ -805,6 +805,19 @@ def test_a_managed_model_does_not_come_back_from_a_nodes_disk(managed: State) ->
         assert _announced(after, announcement) == []
 
 
+def test_a_managed_model_that_runs_here_is_not_ended_from_elsewhere(
+    managed: State,
+) -> None:
+    """A node that was alone for a moment, after a restart or a cut, saw no instance of it, and
+    took it for over (as above). It says so when it is back."""
+    ended = _announce([], removed={only(managed).deployment_id: NOW.isoformat()})
+    assert _announced(managed, ended) == []
+    # One that doesn't run here is over
+    assert [type(event) for event in _announced(lost(managed), ended)] == [
+        DeploymentRemoved
+    ]
+
+
 def test_a_new_master_keeps_a_managed_model_that_runs(managed: State) -> None:
     record = record_of(only(managed), [STAYS])
     assert (
