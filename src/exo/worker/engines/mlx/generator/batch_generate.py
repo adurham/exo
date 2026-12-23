@@ -516,22 +516,19 @@ def _stop_sequences(task_params: TextGenerationTaskParams) -> list[str]:
     return task_params.stop
 
 
-def _is_separator_only_text(text: str) -> bool:
-    """True when decoded text carries NO word/number content.
+def _is_wordless_text(text: str) -> bool:
+    """True when decoded text has no letters: only digits, punctuation, whitespace.
 
-    A token that decodes to whitespace or punctuation ONLY -- a rule dash, a
-    fence/banner run, an ellipsis dot, a table bar/plus -- is a SEPARATOR glyph.
-    A run of one such glyph is legitimate formatting (a markdown horizontal rule
-    ``----------``, an ``=====`` banner, a ``...`` ellipsis, a code-fence or
-    ASCII-art row, a table separator row) and must NOT be read as decode
-    degeneration. Word and whitespace+word tokens (`` the``) DO carry content
-    and are detected exactly as before.
+    A run of one separator (a markdown rule ``----------``, an ``=====`` banner, a
+    table row) is formatting. A run of one digit is a number: Qwen4 writes one
+    digit per token, so ``1000000`` and ``0x00000000`` are six or more equal
+    tokens, and ``[0, 0, 0, 0, 0, 0]`` is six equal cycles. Neither is decode
+    degeneration. Words, also with whitespace (`` the``), are detected as before.
 
-    An EMPTY decode (an unknown/special id) is deliberately NOT a separator: with
-    no text we cannot tell, and the conservative choice is the detector's
-    pre-existing behaviour (keep scanning).
+    An EMPTY decode (an unknown/special id) is deliberately NOT wordless: with no
+    text we cannot tell, and the conservative choice is to report the cycle.
     """
-    return text != "" and not any(ch.isalnum() for ch in text)
+    return text != "" and not any(ch.isalpha() for ch in text)
 
 
 def _detect_token_loop(
@@ -548,22 +545,17 @@ def _detect_token_loop(
     no allocation beyond slices. Used only for logging — never gates output.
 
     ``token_text`` (optional) decodes a list of token ids to text. When given, a
-    tail whose last ``max_period`` tokens carry NO word/number content (only
-    whitespace/punctuation -- see :func:`_is_separator_only_text`) is EXEMPT: a
-    markdown horizontal rule, an ``=====`` banner, a dotted ellipsis, a
-    code-fence/ASCII-art row or a table separator row is formatting, not
-    degeneration, and a period-1 hit on it was a false positive that killed
-    legitimate turns. Every candidate cycle is a suffix of that window, so one
-    decode decides the whole call; word and whitespace+word cycles (`` the``)
-    still fire exactly as before. Sustained single-glyph spam is still caught,
-    later, by the block-hash long-period detector (72+ identical tokens = 3
-    identical 24-token blocks). With ``token_text=None`` the detector behaves
-    exactly as it did before this option existed.
+    cycle without letters is EXEMPT (see :func:`_is_wordless_text`): a rule, a
+    table row or a number is legitimate, and a hit on it killed such turns (four
+    in 80 seconds on 2026-12-23, each for a run of six zeros). The scan goes on
+    to longer periods, which can have words. Sustained single-glyph spam is still
+    caught, later, by the block-hash long-period detector (72+ identical tokens =
+    3 identical 24-token blocks). With ``token_text=None`` all cycles count.
     """
     n = len(token_ids)
     if n < min_repeats:
         return None
-    exempt: bool | None = None
+    wordless = 0  # the tail of this many tokens has no letters
     for period in range(1, max_period + 1):
         if n < period * min_repeats:
             break
@@ -575,18 +567,14 @@ def _detect_token_loop(
             repeats += 1
             pos -= period
         if repeats >= min_repeats:
-            if token_text is not None and exempt is None:
-                # ONE decode, on the (rare) first match: if the window has no
-                # word/number content the tail is pure separator formatting and
-                # no candidate period is degeneration.
-                window = token_ids[max(0, n - max_period) :]
+            if token_text is not None and period > wordless:
                 try:
-                    exempt = _is_separator_only_text(token_text(window))
+                    if _is_wordless_text(token_text(cycle)):
+                        wordless = period * repeats
                 except Exception:  # noqa: BLE001 - a decode fault must not weaken it
-                    exempt = False
-            if exempt:
-                return None
-            return period, repeats
+                    pass
+            if period > wordless:
+                return period, repeats
     return None
 
 
