@@ -5,7 +5,8 @@ import faulthandler
 import multiprocessing as mp
 import os
 import sys
-from collections.abc import Callable, Iterable, Mapping
+from collections.abc import Callable, Iterable, Iterator, Mapping
+from multiprocessing import resource_tracker
 from multiprocessing.process import BaseProcess
 from multiprocessing.resource_sharer import DupFd
 from typing import final
@@ -46,13 +47,16 @@ class AsyncProcess:
         kwargs: Mapping[str, object] | None = None,
         *,
         daemon: bool | None = None,
+        env: Mapping[str, str] | None = None,
     ) -> None:
+        """`env` is the child's whole environment; without it, it inherits this process's."""
         # setup state
         self._target = target
         self._name = name
         self._args = args
         self._kwargs = kwargs
         self._daemon = daemon
+        self._env = env
 
         # lifecycle state
         self._process: BaseProcess | None = None
@@ -99,7 +103,8 @@ class AsyncProcess:
                     kwargs={} if self._kwargs is None else self._kwargs,
                     daemon=self._daemon,
                 )
-                process.start()
+                with _environment(self._env):
+                    process.start()
                 pid = process.pid
                 if pid is None:
                     raise RuntimeError("started process has no pid")
@@ -241,6 +246,38 @@ class AsyncProcess:
                 if self.exitcode is not None or not process.is_alive():
                     break
             logger.warning(f"That took {j} attempts :(")
+
+
+@contextlib.contextmanager
+def _environment(env: Mapping[str, str] | None) -> Iterator[None]:
+    """Give a child started inside this block `env` as its environment (adurham fork).
+
+    multiprocessing has no parameter for it: a spawned child gets this process's environment as
+    it is while Process.start() runs. Setting variables in the child instead would be too late,
+    because it imports the modules its target and arguments come from before any code of ours
+    runs, and some read variables as they are imported. Nothing may be awaited inside the block:
+    what else runs in this process must not see the environment."""
+    if env is None:
+        yield
+        return
+    # Started by the first child otherwise, it would keep that child's environment for as long
+    # as this process lives, and every later child shares it
+    resource_tracker.ensure_running()
+    before = dict(os.environ)
+    try:
+        _set_environment(env)
+        yield
+    finally:
+        _set_environment(before)
+
+
+def _set_environment(env: Mapping[str, str]) -> None:
+    # Only what differs: another thread may read a variable meanwhile
+    for name in os.environ.keys() - env.keys():
+        del os.environ[name]
+    for name, value in env.items():
+        if os.environ.get(name) != value:
+            os.environ[name] = value
 
 
 # Spawn-mode multiprocessing requires a module-level target that can be pickled.

@@ -84,17 +84,20 @@ DELETION_REQUEST_RETRY = 10.0
 RUNNER_SHUTDOWN_GRACE = 3.0
 
 
-def runner_shutdown_grace() -> float:
-    """RUNNER_SHUTDOWN_GRACE, or EXO_SHUTDOWN_TASK_TIMEOUT_SECONDS when that is set.
+def runner_shutdown_grace(environment: Mapping[str, str] | None = None) -> float:
+    """RUNNER_SHUTDOWN_GRACE, or EXO_SHUTDOWN_TASK_TIMEOUT_SECONDS when that is set, in the
+    model's own environment (exo.worker.runner.model_env) if the runner has one.
 
     adurham fork: with EXO_DSV41_SHUTDOWN_PARK=1 a runner whose instance is deleted parks its
     resident conversations as it shuts down (park-on-delete). It takes up its Shutdown only
     between steps, so in the middle of a turn it needs longer than the default, or its process
     is terminated before it can park.
     """
+    environment = os.environ if environment is None else environment
     try:
         return float(
-            os.environ.get("EXO_SHUTDOWN_TASK_TIMEOUT_SECONDS") or RUNNER_SHUTDOWN_GRACE
+            environment.get("EXO_SHUTDOWN_TASK_TIMEOUT_SECONDS")
+            or RUNNER_SHUTDOWN_GRACE
         )
     except ValueError:
         return RUNNER_SHUTDOWN_GRACE
@@ -461,7 +464,7 @@ class Worker:
                         instance = runner.bound_instance.instance
                         await runner.stop(
                             task,
-                            runner_shutdown_grace(),
+                            runner_shutdown_grace(runner.environment),
                             why_runner_stopped(
                                 self.state,
                                 instance,

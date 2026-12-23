@@ -511,6 +511,10 @@ class Master:
                     logger.warning(
                         f"Holding deployment {deployment_id}: {hold.kind} {hold.message}"
                     )
+                case DeploymentRemoved(deployment_id=deployment_id):
+                    logger.info(
+                        f"Deployment {deployment_id} of a guest model ended with its instance"
+                    )
                 case _:
                     pass
             self._index(event)

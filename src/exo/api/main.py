@@ -215,6 +215,7 @@ from exo.shared.election import (
 )
 from exo.shared.model_readiness import (
     MODEL_READY_WAIT_SECONDS,
+    TURN_OF_ANOTHER_MODEL,
     NotReady,
     instance_is_ready,
     is_launched,
@@ -239,6 +240,7 @@ from exo.shared.serving import (
 )
 from exo.shared.topology import Topology
 from exo.shared.tracing import TraceEvent, compute_stats, export_trace, load_trace_file
+from exo.shared.turns import takes_turns
 from exo.shared.types.chunks import (
     Chunk,
     ErrorChunk,
@@ -1688,6 +1690,9 @@ class API:
         # A model whose instance is being placed again, or waits, gets a 503 with
         # Retry-After (model_readiness), not a 404: clients retry a 503
         if not is_launched(self.state, model_id):
+            # adurham fork: a model that takes turns with others is away, not unknown
+            if takes_turns(model_id):
+                raise ModelNotReadyError(TURN_OF_ANOTHER_MODEL)
             if not self._model_is_downloaded(model_id):
                 await self._trigger_notify_user_to_download_model(model_id)
 
