@@ -21,7 +21,8 @@ cluster from one resident model to another WITHOUT restarting any exo process:
 4. ROLLBACK: if the new model fails or times out, its launch is stopped, and
    (``reload_on_failure``) the unloaded model is placed again with its old
    settings/sharding/meta. Only for one unloaded instance: after ``unload_all`` a failure
-   leaves the cluster empty, for the caller to fill.
+   leaves the cluster empty, for the caller to fill. Such a swap also gives way (409) to
+   whatever is launched while it waits for the memory: someone has taken the devices back.
 
 One swap at a time: the API's ``_swap_lock`` answers 409 while another swap runs.
 """
@@ -250,10 +251,16 @@ async def _place(
     wait_ready_s: float,
     *,
     coordinator_prefix: str | None = None,
+    into_empty: bool = False,
 ) -> dict[str, Any]:
     placement = await _placement(
         api, model_id, sharding, instance_meta, min_nodes, coordinator_prefix
     )
+    if into_empty and _anything_launched(api):
+        raise HTTPException(
+            status_code=409,
+            detail=f"something else was launched before {model_id} could be: giving way to it",
+        )
     instance = placement.model_copy(update=settings) if settings else placement
     created = await api.create_instance(CreateInstanceParams(instance=instance))
     try:
@@ -263,6 +270,14 @@ async def _place(
         # running until it is stopped) next to whatever is placed instead of it
         await _withdraw(api, created.deployment_id)
         raise
+
+
+def _anything_launched(api: Any) -> bool:
+    """Whether the cluster runs a model, or is about to. A deployment on hold isn't: one that a
+    node had on its disk comes back like that."""
+    return bool(api.state.instances) or any(
+        deployment.hold is None for deployment in api.state.deployments.values()
+    )
 
 
 async def _placement(
@@ -485,6 +500,7 @@ async def swap_instances(api: Any, payload: SwapInstanceParams) -> dict[str, Any
                 settings,
                 payload.wait_ready_s,
                 coordinator_prefix=payload.coordinator_prefix,
+                into_empty=payload.unload_all,
             )
         except HTTPException as exc:
             detail: dict[str, Any] = {"stage": "place", "error": str(exc.detail)}

@@ -139,7 +139,7 @@ class FakeAPI:
         self.calls.append(("create", instance))
         model = instance.shard_assignments.model_id
         self.state.instances[instance.instance_id] = instance
-        self.state.deployments[instance.deployment_id] = SimpleNamespace()
+        self.state.deployments[instance.deployment_id] = SimpleNamespace(hold=None)
         for node, rid in instance.shard_assignments.node_to_runner.items():
             self.processes.setdefault(node, set()).add(rid)
             if self.new_failed and model == NEW:
@@ -416,7 +416,7 @@ def _seed_home(api: FakeAPI) -> list[MlxJacclInstance]:
         )
         home.append(instance)
         api.state.instances[instance.instance_id] = instance
-        api.state.deployments[instance.deployment_id] = SimpleNamespace()
+        api.state.deployments[instance.deployment_id] = SimpleNamespace(hold=None)
         api.state.runners[RunnerId(f"r-old-{n}")] = RunnerReady.model_construct()
         api.processes[NodeId(f"node-{n}")] = {RunnerId(f"r-old-{n}")}
     return home
@@ -438,7 +438,7 @@ async def test_swap_unloads_every_instance_and_every_waiting_deployment() -> Non
     _seed_home(api)
     # One more deployment of the old model, waiting for a device: the cluster would place it
     # beside the new model as soon as it could
-    api.state.deployments[DeploymentId("dep-waiting")] = SimpleNamespace()
+    api.state.deployments[DeploymentId("dep-waiting")] = SimpleNamespace(hold=None)
 
     res = await swap_instances(api, _all())
 
@@ -487,6 +487,47 @@ async def test_unload_all_puts_nothing_back() -> None:
     assert "rollback" not in json.loads(ei.value.detail)
     assert api.state.instances == {}
     assert api.state.deployments == {}
+
+
+@pytest.mark.parametrize("launched", ["an instance", "a deployment"])
+async def test_unload_all_gives_way_to_a_launch_made_meanwhile(
+    launched: str, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Someone ends the window while the memory comes back: the old model is placed again, and
+    the new one must not land beside it."""
+    api = FakeAPI()
+    _seed_home(api)
+    api.coordinators = ["100.64.0.1", "192.168.201.1"]
+
+    async def launch(_seconds: float) -> None:
+        api.state.deployments[DeploymentId("dep-back")] = SimpleNamespace(hold=None)
+        if launched == "an instance":
+            back = _instance(OLD, "inst-back", ["r-back"])
+            api.state.instances[back.instance_id] = back
+
+    monkeypatch.setattr("exo.api.swap.anyio.sleep", launch)
+    with pytest.raises(HTTPException) as ei:
+        await swap_instances(api, _all(coordinator_prefix="192.168.201."))
+
+    assert ei.value.status_code == 409
+    assert "giving way" in json.loads(ei.value.detail)["error"]
+    assert "create" not in api.called()
+
+
+async def test_a_deployment_on_hold_does_not_stop_a_swap(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """After a restart of the cluster, launches that a node had on its disk come back on hold."""
+    api = FakeAPI()
+    api.coordinators = ["100.64.0.1", "192.168.201.1"]
+
+    async def node_arrives(_seconds: float) -> None:
+        api.state.deployments[DeploymentId("dep-disk")] = SimpleNamespace(
+            hold=SimpleNamespace(kind="Restored")
+        )
+
+    monkeypatch.setattr("exo.api.swap.anyio.sleep", node_arrives)
+    assert (await swap_instances(api, _all(coordinator_prefix="192.168.201.")))["ok"]
 
 
 async def test_unload_all_does_not_go_with_one_target() -> None:
