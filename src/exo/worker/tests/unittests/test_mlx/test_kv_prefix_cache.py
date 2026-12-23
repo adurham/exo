@@ -1,4 +1,5 @@
 # type: ignore
+import random
 import time
 from typing import cast
 from unittest.mock import patch
@@ -16,6 +17,7 @@ from exo.worker.engines.mlx.cache import (
     _copy_pooling_cache,
     _find_nearest_snapshot,
     _select_spaced_snapshots,
+    _thin_snapshots,
     cache_length,
     encode_prompt,
     get_prefix_length,
@@ -1295,6 +1297,42 @@ class TestSpacedSnapshotRetention:
         snaps = [_snap(t) for t in (1000, 2000, 3000)]
         out = _select_spaced_snapshots(snaps, keep=1)
         assert [s.token_count for s in out] == [3000]
+
+
+class TestThinnedSnapshots:
+    """What a chat of a cache with shared rows keeps (``_thin_snapshots``)."""
+
+    @staticmethod
+    def _chat(seed: int, tip: int = 340_000) -> list[CacheSnapshot]:
+        """An agent's chat: a snapshot after each turn, thinned each time."""
+        steps = random.Random(seed)
+        depth = 30_000
+        kept = [_snap(24_592), _snap(depth)]
+        while depth < tip:
+            depth += steps.choice([300, 600, 1000, 2000, 3000, 5000, 9000])
+            kept = _thin_snapshots([*kept, _snap(depth)], keep=10)
+        return kept
+
+    @pytest.mark.parametrize("seed", range(10))
+    def test_the_way_back_is_short_near_the_end(self, seed: int):
+        kept = self._chat(seed)
+        assert len(kept) == 10
+        assert kept[0].token_count == 24_592  # where other chats leave this one
+        tip = kept[-1].token_count
+        for changed in (500, 1500, 5000, 20_000):
+            snap = _find_nearest_snapshot(kept, tip - changed)
+            assert snap is not None
+            again = tip - snap.token_count
+            assert again <= max(2.5 * changed, changed + 15_000), (changed, again)
+
+    def test_nothing_is_dropped_below_the_limit(self):
+        kept = _thin_snapshots([_snap(t) for t in (300, 100, 200)], keep=10)
+        assert [s.token_count for s in kept] == [100, 200, 300]
+        assert _thin_snapshots([], keep=10) == []
+
+    def test_of_two_at_one_place_the_newer_is_kept(self):
+        old, new = _snap(100), _snap(100)
+        assert _thin_snapshots([old, new], keep=10) == [new]
 
 
 class TestStrictSnapshotRestore:

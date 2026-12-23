@@ -9,10 +9,12 @@ that a new engine gives for the same prompt, and a cached prompt must not be rea
 
 from __future__ import annotations
 
+import gc
 from typing import Any
 
 import mlx.core as mx
 import pytest
+from mlx_lm.models import qwen4_qsa
 from mlx_lm.models.qwen4_moe import Model, ModelArgs, QSAKVCache
 from mlx_lm.tokenizer_utils import TokenizerWrapper
 from tokenizers import Tokenizer, models, pre_tokenizers
@@ -20,7 +22,9 @@ from transformers import PreTrainedTokenizerFast
 
 from exo.shared.types.common import ModelId
 from exo.shared.types.text_generation import TextGenerationTaskParams
+from exo.worker.engines.mlx import cache as cache_module
 from exo.worker.engines.mlx.cache import KVPrefixCache
+from exo.worker.engines.mlx.generator import batch_generate
 from exo.worker.engines.mlx.generator.batch_generate import ExoBatchGenerator
 
 VOCAB = 128
@@ -140,13 +144,16 @@ class _Lane:
         (answer,) = self.finish(uid)
         return answer, self.cached[uid]
 
-    def histories(self) -> int:
-        stored: list[Any] = []
+    def histories(self) -> list[int]:
+        """How many buffers the snapshots of each stored prompt use. No two prompts share."""
+        used: list[set[int]] = []
         for leaf in self.prefix_cache._leaves.values():
-            stored += leaf.leaf_layer_caches
+            stored = list(leaf.leaf_layer_caches)
             for snapshot in leaf.leaf_snapshots or []:
                 stored += snapshot.states
-        return len({id(c.history) for c in stored if isinstance(c, QSAKVCache)})
+            used.append({id(c.history) for c in stored if isinstance(c, QSAKVCache)})
+        assert len(set().union(*used)) == sum(len(one) for one in used)
+        return [len(one) for one in used]
 
 
 @pytest.fixture(scope="module")
@@ -160,13 +167,30 @@ def _without_metal(monkeypatch: pytest.MonkeyPatch) -> None:
         monkeypatch.setattr(mx.metal, "gpu_time_ns", lambda: 0, raising=False)
 
 
+@pytest.fixture
+def copies(monkeypatch: pytest.MonkeyPatch) -> list[int]:
+    """The rows of every copy that a cache makes of its history."""
+    rows: list[int] = []
+    copy_of = qwen4_qsa._History.copy_of
+
+    def counted(history: Any, kv_rows: int, index_rows: int) -> Any:
+        rows.append(kv_rows)
+        return copy_of(history, kv_rows, index_rows)
+
+    monkeypatch.setattr(qwen4_qsa._History, "copy_of", counted)
+    return rows
+
+
+# The model has two sparse layers, so there are two histories for each chat.
 def _cold(model: Model, prompt: list[int], n: int = 6) -> list[int]:
     answer, cached = _Lane(model).ask(prompt, n)
     assert cached == 0
     return answer
 
 
-def test_every_turn_of_a_chat_continues_the_last(model: Model) -> None:
+def test_every_turn_of_a_chat_continues_the_last(
+    model: Model, copies: list[int]
+) -> None:
     lane = _Lane(model)
     chat = _tokens(1300, seed=1)
     known = 0
@@ -177,8 +201,7 @@ def test_every_turn_of_a_chat_continues_the_last(model: Model) -> None:
         assert cached == known
         known = len(chat) - 2  # the next turn adds the answer and a new message
         chat = chat + answer + _tokens(70, seed=10 + turn)
-    # two sparse layers, one buffer each for all snapshots of the chat
-    assert lane.histories() == 2
+    assert lane.histories() == [2] and copies == []
 
 
 def test_two_requests_at_once_both_continue_their_chat(model: Model) -> None:
@@ -221,7 +244,9 @@ def test_a_short_request_does_not_wait_for_a_long_prompt(model: Model) -> None:
     assert lane.answers == {slow: _cold(model, long), fast: _cold(model, short)}
 
 
-def test_a_side_request_and_the_next_turn_share_the_chat(model: Model) -> None:
+def test_a_side_request_and_the_next_turn_share_the_chat(
+    model: Model, copies: list[int]
+) -> None:
     """Both start from the same stored prompt while the first is still written."""
     lane = _Lane(model)
     chat = _tokens(1300, seed=1)
@@ -234,6 +259,149 @@ def test_a_side_request_and_the_next_turn_share_the_chat(model: Model) -> None:
     answers = lane.finish(first, second)
     assert lane.cached == {**lane.cached, first: 1298, second: 1298}
     assert answers == [_cold(model, turn, 40), _cold(model, side, 12)]
+    assert copies == [1298] * 2  # only the second one needs its own
     # The chat's stored prompt is still good at least up to where the two part.
     after, cached = lane.ask(turn)
     assert after == answers[0][:6] and cached >= 1298
+
+
+def test_a_chat_whose_last_steps_were_rewritten_keeps_its_cache(
+    model: Model, copies: list[int]
+) -> None:
+    """An agent takes back its last two steps. With evenly spaced snapshots, that was 288K of
+    338K tokens to read again: the next snapshot below was the one of the second turn."""
+    lane = _Lane(model)
+    chat = _tokens(1300, seed=1)
+    ends: list[int] = []
+    for turn in range(12):
+        answer, _ = lane.ask(chat)
+        ends.append(len(chat) - 2)
+        chat = chat + answer + _tokens(70, seed=10 + turn)
+    rewritten = chat[: ends[-3] + 20] + _tokens(120, seed=99)
+    answer, cached = lane.ask(rewritten)
+    assert cached == ends[-3]
+    assert answer == _cold(model, rewritten)
+    # One chat in one slot, and the new end was written in the place of the old one
+    assert lane.histories() == [2] and copies == []
+
+
+def test_a_cancelled_rewrite_leaves_a_good_cache(model: Model) -> None:
+    """The new end overwrites the rows of the old one before the request is cancelled."""
+    lane = _Lane(model)
+    chat = _tokens(1300, seed=1)
+    for turn in range(3):
+        answer, _ = lane.ask(chat)
+        before, chat = chat, chat + answer + _tokens(400, seed=10 + turn)
+    lane.ask(chat)
+    (uid,) = lane.submit(lane.task(before[:-9] + _tokens(1000, seed=99), 6))
+    for _ in range(3):
+        lane.step()
+    lane.engine.cancel([uid])
+    answer, cached = lane.ask(chat + _tokens(30, seed=5))
+    assert answer == _cold(model, chat + _tokens(30, seed=5))
+    assert 1298 <= cached < len(before)
+
+
+@pytest.fixture
+def _small_scale(monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setattr(batch_generate, "_MIN_MARKED_TOKENS", 256)
+    monkeypatch.setattr(batch_generate, "_MARK_EVERY", 64)
+    monkeypatch.setattr(cache_module, "_MAX_REWRITTEN_TOKENS", 256)
+
+
+@pytest.mark.usefixtures("_small_scale")
+@pytest.mark.parametrize("system", [700, 1100])
+@pytest.mark.parametrize("first_message", [600, 40])
+def test_a_new_chat_starts_after_the_system_prompt_of_another(
+    model: Model, system: int, first_message: int, copies: list[int]
+) -> None:
+    """The second chat marks the place where it leaves the first one, and the third starts
+    there. None of them takes the slot of another."""
+    lane = _Lane(model)
+    start = _tokens(system, seed=1)
+    chats = [start + _tokens(first_message, seed=20 + i) for i in range(4)]
+    cached: list[int] = []
+    for chat in chats:
+        answer, known = lane.ask(chat)
+        assert answer == _cold(model, chat)
+        cached.append(known)
+        chat += answer + _tokens(40, seed=len(chat))
+    mark = system // 64 * 64
+    assert cached == [0, 0, mark, mark]
+    assert copies == [mark] * 4  # two chats, two layers
+    assert lane.histories() == [2] * 4
+    if first_message > 500:
+        for chat in chats:
+            assert lane.ask(chat)[1] == system + first_message - 2
+
+
+def _pressure(monkeypatch: pytest.MonkeyPatch, total: int) -> None:
+    """The system stays at 95 % whatever is freed: macOS shows that up to a second later."""
+    monkeypatch.setattr(cache_module, "get_memory_used_percentage", lambda: 0.95)
+    monkeypatch.setattr(cache_module, "_total_memory", lambda: total)
+    monkeypatch.setattr(cache_module, "_MEMORY_THRESHOLD", 0.85)
+
+
+def test_memory_pressure_drops_no_more_prompts_than_needed(
+    model: Model, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """It dropped all of them, since it did not see what it had freed. The prompts of a chat of
+    343K and one of 278K tokens went that way, both times for a health check of 25 tokens."""
+    lane = _Lane(model)
+    for seed in range(5):
+        lane.ask(_tokens(1300, seed=seed))
+    size = lane.prefix_cache._total_bytes() // 5
+    gc.collect()  # what earlier tests left would count as freed
+    _pressure(monkeypatch, total=round(size * 1.5 / 0.1))  # two prompts are enough
+    lane.ask(_tokens(25, seed=9))
+    kept = sorted(len(prompt) for prompt in lane.prefix_cache.prompts.values())
+    assert kept == [25, 1300, 1300, 1300]
+
+
+def test_memory_pressure_does_not_drop_the_chat(
+    model: Model, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    lane = _Lane(model)
+    chat = _tokens(1300, seed=1)
+    lane.ask(_tokens(1200, seed=2))
+    answer, _ = lane.ask(chat)
+    _pressure(monkeypatch, total=2**60)  # nothing that is freed helps
+    lane.ask(_tokens(25, seed=9), 6)
+    assert [len(p) for p in lane.prefix_cache.prompts.values()] == [1300, 25]
+    assert lane.ask(chat + answer + _tokens(30, seed=3))[1] == 1298
+
+
+def test_the_same_prompt_again_takes_no_other_slot(model: Model) -> None:
+    """The health check sends the same 25 tokens every 5 minutes."""
+    lane = _Lane(model)
+    for _ in range(3):
+        lane.ask(_tokens(25, seed=9))
+    assert len(lane.prefix_cache.prompts) == 1
+
+
+@pytest.mark.usefixtures("_small_scale")
+def test_a_dropped_chat_leaves_nothing_behind(model: Model) -> None:
+    """Chats with the same system prompt start from the snapshots of each other. When one is
+    dropped, or its request is cancelled, nothing of the others may hold its buffers."""
+    lane = _Lane(model)
+    start = _tokens(512, seed=1)
+    first = start + _tokens(300, seed=2)
+    lane.ask(first)
+    lane.ask(start + _tokens(5000, seed=3))
+    (uid,) = lane.submit(lane.task(start + _tokens(5000, seed=4), 6))
+    for _ in range(4):
+        lane.step()
+    lane.engine.cancel([uid])
+    big = lane.prefix_cache._total_bytes()
+    assert lane.prefix_cache._evict_lru_once(
+        "test"
+    )  # the first is worth less: 300 tokens
+    assert [len(p) for p in lane.prefix_cache.prompts.values()] == [5512]
+    lane.ask(first)
+    lane.prefix_cache.release_active_leaf()  # it started from the other one
+    lane.prefix_cache._leaves[1].low_priority = True
+    assert lane.prefix_cache._evict_lru_once("test")
+    assert [len(p) for p in lane.prefix_cache.prompts.values()] == [len(first)]
+    assert lane.prefix_cache._total_bytes() < big / 4
+    assert lane.histories() == [2]
+    assert lane.ask(first)[1] == len(first) - 2

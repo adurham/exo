@@ -101,6 +101,11 @@ if TYPE_CHECKING:
     )
 
 _MIN_PREFIX_HIT_RATIO_TO_UPDATE = 0.5
+# The place where a prompt leaves the cached ones gets a snapshot if it is at least this far
+# after the last one before it. It is moved back to a multiple of the second number: two chats
+# can have the first words of their first message in common, and a third one has not.
+_MIN_MARKED_TOKENS = 1024
+_MARK_EVERY = 512
 # Re-exported from `remote_prefill`, which now owns the whole remote-routing
 # rule (threshold + the vision exclusion) in one place. Kept as a module
 # attribute here because callers and tests import it from this module.
@@ -2407,6 +2412,17 @@ class ExoBatchGenerator:
                 return None
         return classify_task(task_params, prompt_tokens_len)
 
+    @staticmethod
+    def _place_to_mark(common: int, restored: int, prompt_tokens: int) -> int:
+        """After how many of the tokens to read this prompt leaves the cached ones, with which
+        it has the first ``common`` tokens in common.
+
+        A chat that starts with the system prompt of another one can't start from there if
+        no snapshot is at that place. With one kept now, the next such chat can. 0: not
+        worth it."""
+        place = min(common, prompt_tokens - 3) // _MARK_EVERY * _MARK_EVERY - restored
+        return place if place >= _MIN_MARKED_TOKENS else 0
+
     def _reserve_mlx_uid(self) -> int:
         """Reserve the uid mlx-lm's BatchGenerator will assign to this
         sequence.  mlx-lm hands out uids sequentially from ``_uid_count`` at
@@ -2687,6 +2703,7 @@ class ExoBatchGenerator:
         )
 
         prefix_hit_length = 0
+        cached_in_common = 0
         matched_index: int | None = None
         is_exact_hit = False
         prompt_tokens = all_prompt_tokens
@@ -2699,6 +2716,7 @@ class ExoBatchGenerator:
                     )
                 )
                 local_hit_length = len(all_prompt_tokens) - len(remaining_tokens)
+                cached_in_common = self.kv_prefix_cache.last_match_length
 
                 if pp_no_coord_collective:
                     if local_hit_length == 0:
@@ -2801,6 +2819,17 @@ class ExoBatchGenerator:
             else:
                 cache = make_kv_cache(self.model, max_kv_size=self.max_kv_tokens)
 
+        min_prefix_hit_length = (
+            max(1000, system_prompt_token_count(task_params, self.tokenizer))
+            if self.kv_prefix_cache is not None and not is_bench
+            else 1000
+        )
+        if self._takes_cached_slot(
+            matched_index, all_prompt_tokens, prefix_hit_length, min_prefix_hit_length
+        ):
+            assert self.kv_prefix_cache is not None and matched_index is not None
+            self.kv_prefix_cache.let_go_of_end(matched_index, prefix_hit_length)
+
         # API-admitted requests always carry a resolved seed (random when the
         # client sent none — api/main.py resolves it at admission so every PP
         # rank seeds identically). The 42 fallback below is only reachable for
@@ -2886,9 +2915,6 @@ class ExoBatchGenerator:
 
             with T("submit.save_prefix_cache"):
                 if not is_bench:
-                    min_prefix_hit_length = max(
-                        1000, system_prompt_token_count(task_params, self.tokenizer)
-                    )
                     self._save_prefix_cache(
                         all_prompt_tokens,
                         list(cache),
@@ -3135,6 +3161,9 @@ class ExoBatchGenerator:
                 distributed_prompt_progress_callback,
                 prefill_step_size=self.prefill_step_size,
                 snapshot_offset=prefix_hit_length,
+                snapshot_after=self._place_to_mark(
+                    cached_in_common, prefix_hit_length, len(all_prompt_tokens)
+                ),
             )
             reserved_uid = self._reserve_mlx_uid()
             self._pending_prefills.append(
@@ -5743,6 +5772,25 @@ class ExoBatchGenerator:
         self._mlx_gen.close()
         mx.clear_cache()
 
+    def _takes_cached_slot(
+        self,
+        matched_index: int | None,
+        all_prompt_tokens: mx.array,
+        prefix_hit_length: int,
+        min_prefix_hit_length: int,
+    ) -> bool:
+        """Whether this prompt goes into the slot of the cached one that it started from."""
+        if self.kv_prefix_cache is None or matched_index is None:
+            return False
+        hit_ratio = prefix_hit_length / max(len(all_prompt_tokens), 1)
+        return self.kv_prefix_cache.takes_slot_of(
+            matched_index,
+            all_prompt_tokens,
+            prefix_hit_length,
+            long_hit=prefix_hit_length >= min_prefix_hit_length
+            and hit_ratio >= _MIN_PREFIX_HIT_RATIO_TO_UPDATE,
+        )
+
     def _save_prefix_cache(
         self,
         all_prompt_tokens: mx.array,
@@ -5767,14 +5815,11 @@ class ExoBatchGenerator:
             )
 
         try:
-            hit_ratio = (
-                prefix_hit_length / len(all_prompt_tokens)
-                if len(all_prompt_tokens) > 0
-                else 0.0
-            )
-            if matched_index is not None and (
-                prefix_hit_length >= min_prefix_hit_length
-                and hit_ratio >= _MIN_PREFIX_HIT_RATIO_TO_UPDATE
+            if matched_index is not None and self._takes_cached_slot(
+                matched_index,
+                all_prompt_tokens,
+                prefix_hit_length,
+                min_prefix_hit_length,
             ):
                 self.kv_prefix_cache.update_kv_cache(
                     matched_index,
@@ -5794,6 +5839,8 @@ class ExoBatchGenerator:
                     media_regions=media_regions,
                     low_priority=low_priority,
                     high_priority=high_priority,
+                    started_from=matched_index,
+                    restore_pos=prefix_hit_length,
                 )
         except Exception:
             logger.warning("Failed to save prefix cache", exc_info=True)

@@ -1307,6 +1307,9 @@ class LocalChunkedPrefill:
     BatchGenerator then decodes the last two prompt tokens exactly as it does
     after ``prefill()``.
 
+    With ``snapshot_after``, the result also has the snapshot at that place, before
+    the last one.
+
     Single-rank only: no pipeline layers, no distributed collectives.  The
     caller gates on ``group is None or group.size() == 1`` and
     ``not _has_pipeline_communication_layer(model)``; chunked-image prompts
@@ -1323,6 +1326,7 @@ class LocalChunkedPrefill:
         distributed_prompt_progress_callback: Callable[[], None] | None = None,
         prefill_step_size: int | None = None,
         snapshot_offset: int = 0,
+        snapshot_after: int = 0,
     ) -> None:
         self.model = model
         self.prompt = prompt_inputs
@@ -1334,6 +1338,9 @@ class LocalChunkedPrefill:
             prefill_step_size = int(os.environ.get("EXO_PREFILL_STEP_SIZE", "4096"))
         self.prefill_step_size = max(1, int(prefill_step_size))
         self.snapshot_offset = int(snapshot_offset)
+        # Also keep the state after this many tokens (0: no). A chunk ends there.
+        self.snapshot_after = int(snapshot_after)
+        self.kept_snapshots: list[CacheSnapshot] = []
         self.num_tokens = int(len(prompt_inputs))
         self.has_ssm = has_non_kv_caches(cache)
         self.snapshots: list[CacheSnapshot] = []
@@ -1370,6 +1377,10 @@ class LocalChunkedPrefill:
             )
             if len(self.snapshots) > _SNAPSHOT_RETENTION:
                 self.snapshots.pop(0)
+        elif self.has_ssm and 0 < processed == self.snapshot_after:
+            self.kept_snapshots.append(
+                snapshot_ssm_states(self.cache, self.snapshot_offset + processed)
+            )
         if self.on_prefill_progress is not None:
             self.on_prefill_progress(processed, total)
 
@@ -1408,6 +1419,8 @@ class LocalChunkedPrefill:
         remaining = self.num_tokens - self.processed
         if remaining > 1:
             n = min(budget, remaining - 1)
+            if self.processed < self.snapshot_after:
+                n = min(n, self.snapshot_after - self.processed)
             self._forward(self.prompt[self.processed : self.processed + n])
             remaining = self.num_tokens - self.processed
             if remaining > 1:
@@ -1440,7 +1453,7 @@ class LocalChunkedPrefill:
         set_pipeline_prefill(self.model, is_prefill=False)
         elapsed = time.perf_counter() - self.start_time
         tokens_per_sec = self.num_tokens / elapsed if elapsed > 0 else 0.0
-        final_snapshots = self.snapshots[:-1] if self.snapshots else []
+        final_snapshots = self.kept_snapshots + self.snapshots[:-1]
         self.snapshots = final_snapshots
         self._result = (tokens_per_sec, self.num_tokens, final_snapshots)
         self.done = True

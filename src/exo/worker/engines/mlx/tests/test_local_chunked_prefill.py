@@ -216,6 +216,38 @@ def test_snapshots_follow_prefill_retention_and_offset(
     assert snapshot_calls == [100 + 12, 100 + 13]
 
 
+@pytest.mark.parametrize(
+    "place,chunks", [(7, [5, 2, 5]), (5, [5, 5, 2]), (0, [5, 5, 2])]
+)
+def test_a_snapshot_at_a_given_place(
+    place: int, chunks: list[int], monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """The place where this prompt leaves a cached one, for the next one that does."""
+    monkeypatch.setattr(gen_mod, "has_non_kv_caches", lambda _cache: True)
+    monkeypatch.setattr(
+        gen_mod,
+        "snapshot_ssm_states",
+        lambda cache, n: CacheSnapshot(states=[None] * len(cache), token_count=n),  # type: ignore[arg-type]
+    )
+    done = [0]
+    driver = LocalChunkedPrefill(
+        _random_model(3),
+        _prompt(14)[:-1],
+        _random_model(3).make_cache(),
+        None,
+        on_prefill_progress=lambda processed, _total: done.append(processed),
+        prefill_step_size=5,
+        snapshot_offset=100,
+        snapshot_after=place,
+    )
+    while not driver.advance():
+        pass
+    read = [b - a for a, b in zip(done[1:], done[2:], strict=False)]
+    assert read == [*chunks, 1]
+    marked = [100 + place] if place else []
+    assert [s.token_count for s in driver.result()[2]] == [*marked, 112]
+
+
 def test_zero_token_prompt_finishes_immediately() -> None:
     model = _random_model(4)
     prompt = _prompt(1)  # full prompt 1 token -> prompt_inputs empty

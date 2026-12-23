@@ -1,6 +1,7 @@
 import gc
 import os
 import time
+from collections.abc import Sequence
 from copy import deepcopy
 from typing import TYPE_CHECKING, Any, Callable
 
@@ -84,6 +85,15 @@ _PREFIX_CACHE_TRACE = bool(int(os.environ.get("EXO_PREFIX_CACHE_TRACE", "0")))
 # safe, just slower for that rare case). 4 covers the current turn's tail plus
 # the immediately-preceding turn's, with O(1) memory.
 _LEAF_SNAPSHOT_RETENTION = int(os.environ.get("EXO_LEAF_SNAPSHOT_RETENTION", "4"))
+
+# The same for caches that share their rows (Qwen4's QSA). A snapshot of these costs only the
+# states of the linear-attention layers, 61 MB for the 35B at any depth.
+_SHARED_LEAF_SNAPSHOT_RETENTION = int(
+    os.environ.get("EXO_SHARED_LEAF_SNAPSHOT_RETENTION", "10")
+)
+# A turn may change this much of the end of a cached prompt (4 s to read again) and still take
+# the slot of it.
+_MAX_REWRITTEN_TOKENS = 4096
 
 # ── Cache-eviction timing instrumentation ─────────────────────────────────────
 #
@@ -498,6 +508,71 @@ def _select_spaced_snapshots(
     return sorted(chosen.values(), key=lambda s: s.token_count)
 
 
+def _thin_snapshots(snapshots: list[CacheSnapshot], keep: int) -> list[CacheSnapshot]:
+    """``keep`` snapshots: close to each other near both ends of the prompt, far apart between.
+
+    A prompt mostly changes near its end (an agent takes back its last steps), or has only the
+    start in common with a cached one (the system prompt and tools of another chat). So the way
+    back to the next snapshot should be a part of the distance to the nearer end. With
+    ``_select_spaced_snapshots``, a chat of 338K tokens of which the last 1.5K had changed was
+    read again from 50K (2026-12-23, 8 minutes).
+    """
+    kept = sorted(
+        {snap.token_count: snap for snap in snapshots}.values(),
+        key=lambda snap: snap.token_count,
+    )
+    depths = [snap.token_count for snap in kept]
+    while len(kept) > max(keep, 2):
+
+        def gap_without(i: int) -> float:
+            to_an_end = min(depths[i], depths[-1] - depths[i])
+            return (depths[i + 1] - depths[i - 1]) / (to_an_end + 1024)
+
+        least_needed = min(range(1, len(kept) - 1), key=gap_without)
+        del kept[least_needed], depths[least_needed]
+    return kept
+
+
+def _shares_rows(states: Sequence[object] | None) -> bool:
+    """Whether copies of these layer caches (of at least one) use the same buffers (QSA)."""
+    return any(callable(getattr(state, "share", None)) for state in states or ())
+
+
+def _retained_snapshots(snapshots: list[CacheSnapshot]) -> list[CacheSnapshot]:
+    """Those of the snapshots of a prompt that it keeps."""
+    if any(_shares_rows(snap.states) for snap in snapshots):
+        return _thin_snapshots(snapshots, _SHARED_LEAF_SNAPSHOT_RETENTION)
+    if len(snapshots) > _LEAF_SNAPSHOT_RETENTION:
+        return _select_spaced_snapshots(snapshots, _LEAF_SNAPSHOT_RETENTION)
+    return snapshots
+
+
+def _at_depth(cache: Any, depth: int) -> Any:
+    """The first ``depth`` rows of a cache that shares them."""
+    part = cache.share()
+    part.trim(part.offset - depth)
+    return part
+
+
+def _with_own_rows(
+    snapshots: list[CacheSnapshot], cache: KVCacheType
+) -> list[CacheSnapshot]:
+    """The snapshots of a prompt, with the rows of ``cache``, which has all of it.
+
+    Some come from another chat with the same start, or from before the end of the prompt was
+    replaced, and would keep the buffers of that one alive. The rows are the same."""
+    if not _shares_rows(cache):
+        return snapshots
+    own: list[CacheSnapshot] = []
+    for snap in snapshots:
+        states = [
+            _at_depth(whole, state.offset) if _shares_rows([state, whole]) else state
+            for state, whole in zip(snap.states, cache, strict=True)
+        ]
+        own.append(CacheSnapshot(states=states, token_count=snap.token_count))
+    return own
+
+
 def _unseen_shared_nbytes(entry: object, seen: set[int]) -> int | None:
     """Bytes of the buffers of a cache that shares them (QSA), without the ones in
     ``seen``, which gets them. None for all other caches."""
@@ -510,6 +585,15 @@ def _unseen_shared_nbytes(entry: object, seen: set[int]) -> int | None:
             seen.add(id(array))  # type: ignore[reportAny]
             total += int(array.nbytes)  # type: ignore[reportAny]
     return total
+
+
+def _unseen_state_nbytes(entry: object, seen: set[int]) -> int:
+    """Bytes of the arrays of a recurrent layer (ArraysCache), without the ones in ``seen``."""
+    if not isinstance(entry, ArraysCache):
+        return 0
+    arrays = [a for a in entry.cache if isinstance(a, mx.array) and id(a) not in seen]
+    seen.update(id(a) for a in arrays)
+    return sum(int(a.nbytes) for a in arrays)
 
 
 def _snapshot_nbytes(snap: CacheSnapshot, seen: set[int] | None = None) -> int:
@@ -544,7 +628,7 @@ def _snapshot_nbytes(snap: CacheSnapshot, seen: set[int] | None = None) -> int:
         if shared is not None:
             total += shared
             continue
-        total += _attr_bytes(st)
+        total += _attr_bytes(st) + _unseen_state_nbytes(st, seen)
         sub = getattr(st, "caches", None)
         if isinstance(sub, (list, tuple)):
             for c in sub:  # type: ignore[reportUnknownVariableType]
@@ -739,6 +823,7 @@ class _Leaf:
         "leaf_snapshots",
         "low_priority",
         "high_priority",
+        "clock",
     )
 
     def __init__(
@@ -780,6 +865,8 @@ class _Leaf:
         # high-priority leaf can still be evicted when nothing else remains (no
         # starvation).
         self.high_priority = high_priority
+        # KVPrefixCache._clock when it was last used
+        self.clock = 0
 
 
 class _CacheProxy:
@@ -864,6 +951,13 @@ class KVPrefixCache:
         # transient memory peak, then re-prefilled next turn — 270:1
         # prefill:decode.
         self._active_leaf_id: int | None = None
+        # How many tokens the prompt of the last lookup had in common with a cached one. More
+        # than could be restored means that there was no snapshot at that place.
+        self.last_match_length = 0
+        # While memory is freed: how full it was before, and how much was freed since
+        self._freeing: tuple[float, int] | None = None
+        # What the most valuable prompt that was evicted so far was worth, see _worth
+        self._clock = 0
         # Per-instance KV quantization override; see BaseInstance.kv_cache_bits.
         # Forwarded to `make_kv_cache` on every cache-miss path so an instance
         # can opt in (positive int), opt out (0), or defer to the global env
@@ -939,11 +1033,26 @@ class KVPrefixCache:
         prefill_tps: float = 0.0,
         low_priority: bool = False,
         high_priority: bool = False,
+        started_from: int | None = None,
+        restore_pos: int = 0,
     ) -> int:
         """Insert a new session. Splits existing edges at divergence points.
 
+        ``started_from`` is the leaf whose snapshot at ``restore_pos`` it started from.
         Returns the newly assigned leaf id.
         """
+        donor = None if started_from is None else self._leaves.get(started_from)
+        if donor is not None and _shares_rows(donor.leaf_layer_caches):
+            # The other leaf can be evicted, and then the next chat with the same start
+            # finds these here.
+            inherited = [
+                snap
+                for snap in donor.leaf_snapshots or []
+                if snap.token_count <= restore_pos
+            ]
+            ssm_snapshots = _with_own_rows(
+                _retained_snapshots(inherited + (ssm_snapshots or [])), cache
+            )
         timing_on = _CACHE_EVICT_TIMING_LOG
         _t_add_start = time.perf_counter() if timing_on else 0.0
         self._evict_if_needed()
@@ -979,6 +1088,7 @@ class KVPrefixCache:
             low_priority=low_priority,
             high_priority=high_priority,
         )
+        leaf.clock = self._clock
         self._leaves[leaf_id] = leaf
         self._increment_ref_count(node)
         self._trace(
@@ -1089,8 +1199,7 @@ class KVPrefixCache:
         # the same COUNT (memory ceiling unchanged; actually cheaper since
         # shallow snapshots are smaller) while covering a divergence at any
         # depth. See _select_spaced_snapshots.
-        if len(merged) > _LEAF_SNAPSHOT_RETENTION:
-            merged = _select_spaced_snapshots(merged, _LEAF_SNAPSHOT_RETENTION)
+        merged = _with_own_rows(_retained_snapshots(merged), cache)
         if merged:
             try:
                 seen: set[int] = set()
@@ -1140,6 +1249,51 @@ class KVPrefixCache:
             f"(diverged from old {old_depth})"
         )
 
+    def takes_slot_of(
+        self,
+        leaf_id: int,
+        prompt_tokens: mx.array,
+        restored: int,
+        *,
+        long_hit: bool,
+    ) -> bool:
+        """Whether the prompt goes into the slot of the leaf that it started from, at
+        ``restored`` tokens.
+
+        ``long_hit``: that is after the system prompt and after half of its tokens. For caches
+        that share rows, more counts. If all of the old prompt is in the new one, nothing is
+        lost. Otherwise the prompt must be the same chat with another end. A chat that only
+        starts alike goes on from the first snapshot of the old one, and gets its own slot."""
+        leaf = self._leaves.get(leaf_id)
+        if leaf is None or not _shares_rows(leaf.leaf_layer_caches):
+            return long_hit
+        old = _tokens_to_np(leaf.full_tokens)
+        lost = len(old) - _np_prefix_length(old, _tokens_to_np(prompt_tokens), 0)
+        if lost == 0:
+            return True
+        first = min((s.token_count for s in leaf.leaf_snapshots or []), default=0)
+        return long_hit and restored > first and lost <= _MAX_REWRITTEN_TOKENS
+
+    def let_go_of_end(self, leaf_id: int, depth: int) -> None:
+        """The prompt that is read now will take the slot of this leaf, and has only the first
+        ``depth`` tokens of it.
+
+        With nothing else that uses the rows after these, the new ones are written in their
+        place. Otherwise the caches must first copy all rows before them (8 GB for 343K
+        tokens), and both copies stay until the new prompt is stored."""
+        leaf = self._leaves.get(leaf_id)
+        if leaf is None or not _shares_rows(leaf.leaf_layer_caches):
+            return
+        leaf.leaf_snapshots = [
+            snap for snap in leaf.leaf_snapshots or [] if snap.token_count <= depth
+        ]
+        leaf.leaf_layer_caches = [
+            _at_depth(layer, min(layer.offset, depth))  # type: ignore[reportOptionalMemberAccess]
+            if _shares_rows([layer])
+            else layer
+            for layer in leaf.leaf_layer_caches
+        ]
+
     def _leaf_is_prefix_of(
         self, leaf: _Leaf, new_prompt: mx.array, old_depth: int
     ) -> bool:
@@ -1170,11 +1324,16 @@ class KVPrefixCache:
         shared prefix is NOT re-sliced or re-copied.
         """
         sliceable_mask = _sliceable_layer_mask(cache)
+        # Like the snapshots (_with_own_rows). A copy of these costs nothing; for all other
+        # caches the notes below hold.
+        leaf.leaf_layer_caches = [
+            _at_depth(whole, whole.offset) if _shares_rows([whole]) else old  # type: ignore[reportAny]
+            for old, whole in zip(leaf.leaf_layer_caches, cache, strict=True)
+        ]
 
         # Pure metadata refresh: new prompt length equals the existing leaf.
         if new_length == old_depth:
-            self._access_counter += 1
-            leaf.last_used = self._access_counter
+            self._touch(leaf)
             leaf.full_tokens = prompt_tokens
             leaf.prefill_tps = prefill_tps
             leaf.leaf_snapshots = ssm_snapshots
@@ -1239,8 +1398,7 @@ class KVPrefixCache:
         # ~108GB at 128K tokens. Keep the existing leaf_layer_caches; the
         # creation-time deepcopy (line 509) and _rebuild_leaf_in_place (748)
         # cover parked/donor correctness.
-        self._access_counter += 1
-        leaf.last_used = self._access_counter
+        self._touch(leaf)
 
     def _rebuild_leaf_in_place(
         self,
@@ -1281,6 +1439,7 @@ class KVPrefixCache:
             low_priority=was_low_priority,
             high_priority=was_high_priority,
         )
+        new_leaf.clock = self._clock
         self._leaves[leaf_id] = new_leaf
         self._increment_ref_count(node)
 
@@ -1320,6 +1479,7 @@ class KVPrefixCache:
         match_node, match_length = self._longest_prefix_match(
             prompt_tokens, query_regions
         )
+        self.last_match_length = match_length
         if _diag:
             logger.info(
                 f"[PREFIX_DIAG rank={_diag_rank}] match_length={match_length} "
@@ -1347,6 +1507,14 @@ class KVPrefixCache:
         # leaf in match_node's subtree whose path passes through the truncation
         # point works — pick the most recent.
         donor_leaf = self._pick_leaf_under(match_node)
+        if (
+            donor_leaf is not None
+            and _shares_rows(donor_leaf.leaf_layer_caches)
+            and not query_regions
+        ):
+            donor_leaf, match_length = self._best_restore(
+                donor_leaf, match_length, prompt_tokens
+            )
         # Round-11 b4 (trie_matched): delta since b3 tokenized. Placed here
         # (not right after _longest_prefix_match) so it also covers
         # _pick_leaf_under's O(leaves x depth) pure-Python scan -- CODE-READ
@@ -1530,8 +1698,7 @@ class KVPrefixCache:
                 False,
             )
 
-        self._access_counter += 1
-        donor_leaf.last_used = self._access_counter
+        self._touch(donor_leaf)
         # Mark this leaf as the in-flight session so eviction can't drop it
         # while we're prefilling/decoding against it this turn. Cleared by the
         # subsequent add/update for this turn (or by clear()).
@@ -1551,6 +1718,12 @@ class KVPrefixCache:
         timing_on = _CACHE_EVICT_TIMING_LOG
         _t0 = time.perf_counter() if timing_on else 0.0
         local_pressure: float = get_memory_used_percentage()
+        if self._freeing is not None:
+            # macOS counts the buffers that the GPU gave back as used for up to a second.
+            # Without them being subtracted here, the eviction of one prompt changed nothing,
+            # so the next one went, until none was left.
+            before, freed = self._freeing
+            local_pressure = min(local_pressure, before - freed / _total_memory())
         _t_local = time.perf_counter() if timing_on else 0.0
 
         if self._group is None:
@@ -1891,6 +2064,51 @@ class KVPrefixCache:
 
         return node, matched
 
+    @staticmethod
+    def _restorable(leaf: _Leaf, query: np.ndarray) -> tuple[int, int]:
+        """How much of a prompt can be restored from the snapshots of this leaf, and how much
+        the two have in common."""
+        shared = _np_prefix_length(_tokens_to_np(leaf.full_tokens), query, 0)
+        snap = _find_nearest_snapshot(leaf.leaf_snapshots or [], shared)
+        return (0 if snap is None else snap.token_count), shared
+
+    def _best_restore(
+        self, donor: _Leaf, match_length: int, prompt_tokens: mx.array
+    ) -> tuple[_Leaf, int]:
+        """The leaf from which the most of the prompt can be restored, and the length of what
+        the two have in common.
+
+        Without rows to slice, that is not always the leaf with the longest match (``donor``):
+        a prompt can only start from a snapshot, and another leaf may have a deeper one."""
+        query = _tokens_to_np(prompt_tokens)
+        best, best_length, best_rank = donor, match_length, (0, 0)
+        for leaf in self._leaves.values():
+            depth, shared = self._restorable(leaf, query)
+            if depth and (depth, leaf.last_used) > best_rank:
+                best, best_length, best_rank = leaf, shared, (depth, leaf.last_used)
+        return best, best_length
+
+    def _touch(self, leaf: _Leaf) -> None:
+        self._access_counter += 1
+        leaf.last_used = self._access_counter
+        leaf.clock = self._clock
+
+    def _worth(self, leaf: _Leaf) -> int:
+        """What it would cost to lose this prompt, for the choice of the one to evict.
+
+        That is what its next turn would read again: all tokens, less what another leaf has
+        too, so an older version of the same chat is worth little. To this comes the clock at
+        its last use, which rises to the worth of each prompt that is evicted. So a chat of
+        343K tokens outlives many side chats of 45K, but not forever (GreedyDual). By age
+        alone, eight new side chats were enough to drop it."""
+        tokens = _tokens_to_np(leaf.full_tokens)
+        elsewhere = [
+            self._restorable(other, tokens)[0]
+            for other in self._leaves.values()
+            if other is not leaf
+        ]
+        return leaf.clock + len(tokens) - max(elsewhere, default=0)
+
     def _pick_leaf_under(self, node: _TrieNode) -> _Leaf | None:
         """Return the most-recently-used leaf whose node is in node's subtree."""
         best: _Leaf | None = None
@@ -2054,6 +2272,7 @@ class KVPrefixCache:
             for snapshot in leaf.leaf_snapshots or []:
                 for state in snapshot.states:
                     total += _unseen_shared_nbytes(state, seen) or 0
+                    total += _unseen_state_nbytes(state, seen)
             for layer in leaf.leaf_layer_caches:
                 if layer is None:
                     continue
@@ -2076,11 +2295,24 @@ class KVPrefixCache:
                             total += int(nb)
         return total
 
-    def _evict_lru_once(self, reason: str) -> bool:
+    def _most_valuable(self) -> int | None:
+        """The prompt that memory pressure never drops. That would free memory only until the
+        next turn of this chat, which reads all of it again: 6 minutes for 346K tokens. (Only
+        for caches that share rows: for the others, each snapshot is a full copy.)"""
+        chats = [
+            leaf
+            for leaf in self._leaves.values()
+            if not leaf.low_priority and _shares_rows(leaf.leaf_layer_caches)
+        ]
+        if not chats:
+            return None
+        return max(chats, key=lambda it: (self._worth(it), it.last_used)).leaf_id
+
+    def _next_to_evict(self, keep: int | None) -> _Leaf | None:
         candidates = [
             leaf
             for leaf in self._leaves.values()
-            if not leaf.pinned and leaf.leaf_id != self._active_leaf_id
+            if not leaf.pinned and leaf.leaf_id not in (self._active_leaf_id, keep)
         ]
         if not candidates:
             # Nothing evictable. Either the cache is empty, every leaf is
@@ -2089,7 +2321,7 @@ class KVPrefixCache:
             # exact context we're serving). The caller's pressure loop breaks
             # cleanly; a genuinely over-budget single active session is handled
             # by graceful degradation, not by self-eviction.
-            return False
+            return None
         # Priority-aware eviction over three classes, reclaimed in this order:
         #   1. low_priority  (best-effort background, e.g. context compression
         #      tagged via a non-default request service_tier like `flex`)
@@ -2113,9 +2345,17 @@ class KVPrefixCache:
             if not leaf.low_priority and not leaf.high_priority
         ]
         evictable = low_priority_candidates or normal_candidates or candidates
-        lru = min(evictable, key=lambda leaf: leaf.last_used)
+        if all(_shares_rows(leaf.leaf_layer_caches) for leaf in evictable):
+            return min(evictable, key=lambda it: (self._worth(it), it.last_used))
+        return min(evictable, key=lambda leaf: leaf.last_used)
+
+    def _evict_lru_once(self, reason: str, keep: int | None = None) -> bool:
+        lru = self._next_to_evict(keep)
+        if lru is None:
+            return False
         evicted_tokens = int(lru.full_tokens.shape[0])
-        evicted_last_used = lru.last_used
+        if _shares_rows(lru.leaf_layer_caches):
+            self._clock = max(self._clock, self._worth(lru))
         self._decrement_ref_count(lru.node)
         del self._leaves[lru.leaf_id]
         logger.info(
@@ -2125,7 +2365,7 @@ class KVPrefixCache:
         self._trace(
             f"evict leaf={lru.leaf_id} tokens={evicted_tokens} "
             f"low_priority={lru.low_priority} high_priority={lru.high_priority} "
-            f"last_used={evicted_last_used} leaves_after={len(self._leaves)} "
+            f"last_used={lru.last_used} leaves_after={len(self._leaves)} "
             f"reason={reason}"
         )
         return True
@@ -2162,6 +2402,8 @@ class KVPrefixCache:
             # fits fine once the scratch releases — the re-prefill loop. Reclaim the
             # pool FIRST so get_memory_used_percentage() sees true resident pressure.
             # (Previously this clear ran only AFTER eviction, i.e. too late.)
+            before = get_memory_used_percentage()
+            held = mx.get_active_memory() + mx.get_cache_memory()
             if timing_on:
                 _t_cc = time.perf_counter()
                 mx.clear_cache()
@@ -2169,10 +2411,21 @@ class KVPrefixCache:
                 ctx.clear_cache_total_s += time.perf_counter() - _t_cc
             else:
                 mx.clear_cache()
-            while (
-                self._leaves and self.get_memory_used_percentage() > _MEMORY_THRESHOLD
-            ):
-                if not self._evict_lru_once("memory pressure"):
+
+            def is_full() -> bool:
+                if self.get_memory_used_percentage() <= _MEMORY_THRESHOLD:
+                    return False
+                # The buffers go back to the system only with these two
+                gc.collect()
+                mx.clear_cache()
+                freed = held - mx.get_active_memory() - mx.get_cache_memory()
+                self._freeing = (before, max(0, freed))
+                return self.get_memory_used_percentage() > _MEMORY_THRESHOLD
+
+            while self._leaves and is_full():
+                if not self._evict_lru_once(
+                    "memory pressure", keep=self._most_valuable()
+                ):
                     break
                 if ctx is not None:
                     ctx.evictions += 1
@@ -2206,6 +2459,7 @@ class KVPrefixCache:
                     gc.collect()
                     mx.clear_cache()
         finally:
+            self._freeing = None
             if timing_on:
                 assert ctx is not None
                 total_s = time.perf_counter() - _t_evict_start
@@ -2596,6 +2850,10 @@ def get_prefix_length(prompt: mx.array, cached_prompt: mx.array) -> int:
 def get_available_memory() -> Memory:
     mem: int = psutil.virtual_memory().available
     return Memory.from_bytes(mem)
+
+
+def _total_memory() -> int:
+    return int(psutil.virtual_memory().total)
 
 
 def get_memory_used_percentage() -> float:

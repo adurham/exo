@@ -29,6 +29,7 @@ from mlx_lm.models.qwen4_moe import (
 from exo.shared.types.common import ModelId
 from exo.shared.types.text_generation import TextGenerationTaskParams
 from exo.worker.engines.mlx.cache import (
+    _SHARED_LEAF_SNAPSHOT_RETENTION,
     KVPrefixCache,
     _copy_arrays_cache,
     _copy_aux_kv_cache,
@@ -104,18 +105,14 @@ class TestQwen4AuxCacheSurvival:
         tokens = mx.array([1, 2, 3, 4, 5], dtype=mx.int32)
 
         # Snapshot at token 4 (as captured at a prefill progress boundary).
-        snap4 = snapshot_ssm_states(
-            [_qsa_cache(4), _linear_cache(4)], token_count=4
-        )
+        snap4 = snapshot_ssm_states([_qsa_cache(4), _linear_cache(4)], token_count=4)
         full_cache = [_qsa_cache(5), _linear_cache(5)]
         leaf_id = prefix_cache.add_kv_cache(tokens, full_cache, [snap4])
 
         # Query the full 5-token prompt again: restore at snapshot 4, leaving 1
         # token to prefill — exactly the live 2nd-request path that crashed.
         model = SimpleNamespace(layers=[None, None])
-        restored, remaining, matched_leaf, _ = prefix_cache.get_kv_cache(
-            model, tokens
-        )
+        restored, remaining, matched_leaf, _ = prefix_cache.get_kv_cache(model, tokens)
 
         assert matched_leaf == leaf_id
         assert int(remaining.shape[0]) == 1
@@ -231,6 +228,46 @@ class TestQwen4SnapshotsShareMemory:
             _add_rows(cache[0], 1)
         return restored, cache
 
+    def _new_chat(self, prefix_cache: KVPrefixCache, tokens: int, seed: int) -> int:
+        """Store a chat that has nothing in common with the others."""
+        start = 10_000 * (seed + 1)
+        _, cache = self._turn(prefix_cache, list(range(start, start + tokens)))
+        del cache
+        return max(prefix_cache._leaves)
+
+    def test_a_long_chat_outlives_many_short_ones(self):
+        """It was the least recently used one after eight new chats of side agents, and to
+        read 343K tokens again takes 6 minutes."""
+        prefix_cache = KVPrefixCache(None, max_sessions=4)
+        long = self._new_chat(prefix_cache, 1000, seed=0)
+        lives = 0
+        for seed in range(1, 60):
+            self._new_chat(prefix_cache, 100, seed)
+            lives += long in prefix_cache._leaves
+        assert len(prefix_cache._leaves) == 4
+        assert 20 < lives < 50  # but not forever
+
+    def test_an_old_version_of_a_chat_goes_before_other_chats(self):
+        """What it has, the new version has too."""
+        prefix_cache = KVPrefixCache(None, max_sessions=3)
+        chat = list(range(2000))
+        self._turn(prefix_cache, chat)
+        old = max(prefix_cache._leaves)
+        other = self._new_chat(prefix_cache, 300, seed=1)
+        edited = mx.array(chat[:1900] + list(range(5000, 5400)), dtype=mx.int32)
+        model = SimpleNamespace(layers=[None] * 2, make_cache=lambda: None)
+        cache, rest, donor, _ = prefix_cache.get_kv_cache(model, edited)
+        assert donor == old and int(rest.shape[0]) == len(edited) - 1880
+        _add_rows(cache[0], len(edited) - 1880)
+        snapshot = snapshot_ssm_states(cache, len(edited))
+        new = prefix_cache.add_kv_cache(
+            edited, cache, [snapshot], started_from=old, restore_pos=1880
+        )
+        prefix_cache.release_active_leaf()
+        fourth = self._new_chat(prefix_cache, 100, seed=2)
+        assert set(prefix_cache._leaves) == {other, new, fourth}
+        assert self._histories(prefix_cache) and prefix_cache._most_valuable() == new
+
     def _histories(self, prefix_cache: KVPrefixCache) -> set[int]:
         stored: list[Any] = []
         for leaf in prefix_cache._leaves.values():
@@ -258,9 +295,12 @@ class TestQwen4SnapshotsShareMemory:
         buffers = sum(int(a.nbytes) for a in first.arrays())
         assert buffers <= prefix_cache._total_bytes() < 1.2 * buffers
         leaf = next(iter(prefix_cache._leaves.values()))
-        assert len(leaf.leaf_snapshots) == 4
+        assert len(leaf.leaf_snapshots) == _SHARED_LEAF_SNAPSHOT_RETENTION
+        # and besides it only the small states of the linear layer, one per snapshot
+        linear = [s for snap in leaf.leaf_snapshots for s in snap.states[1].cache]
         seen: set[int] = set()
-        assert sum(_snapshot_nbytes(s, seen) for s in leaf.leaf_snapshots) == buffers
+        total = sum(_snapshot_nbytes(s, seen) for s in leaf.leaf_snapshots)
+        assert total == buffers + sum(int(a.nbytes) for a in linear)
 
     def test_an_edited_chat_leaves_one_buffer_too(self):
         prefix_cache = KVPrefixCache(None)
