@@ -106,15 +106,6 @@ def model_readiness(state: State, model_id: ModelId) -> NotReady | None:
     )
 
 
-# adurham fork: a model that takes turns with others (exo.shared.turns) and isn't loaded. How
-# long the other's turn lasts isn't known: a minute is the longest wait clients heed
-TURN_OF_ANOTHER_MODEL = NotReady(
-    status="it isn't loaded, another model has the devices for now",
-    retry_after_seconds=60,
-    failed=True,
-)
-
-
 def is_launched(state: State, model_id: ModelId) -> bool:
     """Whether the model has an instance, or a deployment that will have one again."""
     return any(

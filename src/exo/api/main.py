@@ -18,7 +18,16 @@ from uuid import uuid4
 import anyio
 import httpx
 from anyio import to_thread
-from fastapi import FastAPI, File, Form, HTTPException, Query, Request, UploadFile
+from fastapi import (
+    Depends,
+    FastAPI,
+    File,
+    Form,
+    HTTPException,
+    Query,
+    Request,
+    UploadFile,
+)
 from fastapi.middleware.cors import CORSMiddleware
 from fastapi.responses import (
     FileResponse,
@@ -70,6 +79,16 @@ from exo.api.phase_marks import new_recorder
 from exo.api.phase_marks import register as register_phase_marks
 from exo.api.recent_events import RecentEvents
 from exo.api.request_logger import RequestLogger
+from exo.api.residency.cluster import ApiCluster
+from exo.api.residency.controller import ResidencyController
+from exo.api.residency.journal import Journal
+from exo.api.residency.requests import (
+    RETRY_AFTER_SECONDS,
+    Lease,
+    Refusal,
+    RefusedError,
+    conversation_of,
+)
 from exo.api.serving_client import (
     ServeStream,
     ServingClient,
@@ -181,6 +200,7 @@ from exo.metrics import (
     refresh_cluster_gauges,
     set_is_master,
     set_requests_in_flight,
+    set_residency,
 )
 from exo.metrics import (
     render_latest as _render_metrics,
@@ -203,6 +223,7 @@ from exo.shared.constants import (
     EXO_CACHE_HOME,
     EXO_EVENT_LOG_DIR,
     EXO_IMAGE_CACHE_DIR,
+    EXO_LOG_DIR,
     EXO_TRACING_CACHE_DIR,
     EXO_TRACING_ENABLED,
     dashboard_dir,
@@ -215,7 +236,6 @@ from exo.shared.election import (
 )
 from exo.shared.model_readiness import (
     MODEL_READY_WAIT_SECONDS,
-    TURN_OF_ANOTHER_MODEL,
     NotReady,
     instance_is_ready,
     is_launched,
@@ -233,6 +253,7 @@ from exo.shared.request_errors import (
     MODEL_NOT_READY,
     GenerationErrorCode,
 )
+from exo.shared.residency_config import ResidencyConfig, Role, residency_config
 from exo.shared.serving import (
     NoInstanceForModelError,
     candidate_instances,
@@ -240,7 +261,6 @@ from exo.shared.serving import (
 )
 from exo.shared.topology import Topology
 from exo.shared.tracing import TraceEvent, compute_stats, export_trace, load_trace_file
-from exo.shared.turns import takes_turns
 from exo.shared.types.chunks import (
     Chunk,
     ErrorChunk,
@@ -275,7 +295,14 @@ from exo.shared.types.common import (
 )
 from exo.shared.types.deployments import DeploymentSpec
 from exo.shared.types.events import (
+    DeploymentRemoved,
+    Event,
+    InstanceCreated,
+    InstanceDeleted,
     NodeGatheredInfo,
+    NodeLeft,
+    NodeTimedOut,
+    RunnerStatusUpdated,
     StateSnapshot,
     TraceEventData,
     TracesCollected,
@@ -441,6 +468,39 @@ class ModelNotReadyError(HTTPException):
         )
 
 
+@final
+class ModelAwayError(HTTPException):
+    """A 503 for a request the residency controller doesn't serve (adurham fork). It says
+    whether that is the rules at work or a fault, so that monitoring can tell them apart."""
+
+    def __init__(self, refusal: Refusal) -> None:
+        self.refusal = refusal
+        super().__init__(
+            status_code=HTTPStatus.SERVICE_UNAVAILABLE,
+            detail=refusal.message,
+            headers={
+                "Retry-After": str(RETRY_AFTER_SECONDS),
+                "X-Exo-Residency": "moved-by-policy"
+                if refusal.by_policy
+                else "failure",
+            },
+        )
+
+    def body(self) -> dict[str, Any]:
+        return {
+            "error": {
+                "message": self.detail,
+                "type": "model_away",
+                "param": None,
+                # A number: clients that look at it take a 503 for "try elsewhere"
+                "code": int(HTTPStatus.SERVICE_UNAVAILABLE),
+                "reason": self.refusal.reason,
+                "moved_by_policy": self.refusal.by_policy,
+                "retry_after": RETRY_AFTER_SECONDS,
+            }
+        }
+
+
 @dataclass
 class PendingClusterCommand:
     """A command that changes the cluster, waiting to be seen applied."""
@@ -482,6 +542,9 @@ class API:
     _master_session: SessionId | None = None
     # This node's side of serving requests; None without a worker
     _serving_host: ServingHost | None = None
+    # adurham fork: loads and unloads the cluster's models as requests ask for them; None
+    # without a residency file
+    _residency: ResidencyController | None = None
 
     def __init__(
         self,
@@ -504,6 +567,8 @@ class API:
         serving_host: ServingHost | None = None,
         # Which nodes serving treats as reachable; the membership's view if not given
         serving_reachability: Reachability | None = None,
+        # Which models take turns here, and by what rules; this process's file if not given
+        residency: ResidencyConfig | None = None,
     ) -> None:
         self.state = State()
         self._recent_events = RecentEvents()
@@ -537,6 +602,15 @@ class API:
         # of the request's ranks have sent theirs
         self._trace_ranks: dict[TaskId, int] = {}
         self._pending_traces: dict[TaskId, dict[int, list[TraceEventData]]] = {}
+
+        residency = residency or residency_config()
+        if residency is not None:
+            self._residency = ResidencyController(
+                residency,
+                ApiCluster(self),
+                Journal(EXO_LOG_DIR / "residency.jsonl"),
+                in_flight=self._serving.in_flight,
+            )
 
         _metrics_set_up(self.node_id)
         set_is_master(self.node_id, False)
@@ -621,6 +695,10 @@ class API:
     async def http_exception_handler(
         self, _: Request, exc: HTTPException
     ) -> JSONResponse:
+        if isinstance(exc, ModelAwayError):
+            return JSONResponse(
+                exc.body(), status_code=exc.status_code, headers=exc.headers
+            )
         err = ErrorResponse(
             error=ErrorInfo(
                 message=exc.detail,
@@ -652,15 +730,23 @@ class API:
             streaming=self._serving.streams,
             correlation_ids=self._serving.correlation_ids,
         ).add_to(self.app)
-        self.app.post("/instance")(self.create_instance)
+        # adurham fork: what is launched by hand would be in the residency controller's way
+        by_hand = [Depends(self._refuse_unless_paused)]
+        self.app.post("/instance", dependencies=by_hand)(self.create_instance)
         self.app.post("/instance/swap")(self.swap_instance)
-        self.app.post("/place_instance")(self.place_instance)
+        self.app.post("/place_instance", dependencies=by_hand)(self.place_instance)
+        self.app.get("/residency")(self.get_residency)
+        self.app.post("/residency/pause")(self.pause_residency)
+        self.app.post("/residency/resume")(self.resume_residency)
+        self.app.post("/residency/load/{role}")(self.load_by_hand)
         self.app.get("/instance/placement")(self.get_placement)
         self.app.get("/instance/previews")(self.get_placement_previews)
         self.app.get("/instance/await", response_model=None)(self.await_instance)
         self.app.get("/instance/{instance_id}")(self.get_instance)
-        self.app.delete("/instance/{instance_id}")(self.delete_instance)
-        self.app.post("/deployments/{deployment_id}/resume")(self.resume_deployment)
+        self.app.delete("/instance/{instance_id}")(self.delete_instance_by_hand)
+        self.app.post("/deployments/{deployment_id}/resume", dependencies=by_hand)(
+            self.resume_deployment
+        )
         self.app.get("/v1/instance-links")(self.list_instance_links)
         self.app.post("/v1/instance-links")(self.create_instance_link)
         self.app.put("/v1/instance-links/{link_id}")(self.update_instance_link)
@@ -670,7 +756,7 @@ class API:
             self.get_devices_on_other_versions
         )
         self.app.get("/models")(self.get_models)
-        self.app.get("/v1/models")(self.get_models)
+        self.app.get("/v1/models")(self.get_models_and_aliases)
         self.app.post("/models/add")(self.add_custom_model)
         self.app.delete("/models/custom/{model_id:path}")(self.delete_custom_model)
         self.app.get("/models/search")(self.search_models)
@@ -726,10 +812,13 @@ class API:
         self.app.get("/onboarding")(self.get_onboarding)
         self.app.post("/onboarding")(self.complete_onboarding)
 
-    def get_metrics(self) -> Response:
+    # On the event loop, not in a thread: it reads what the loop changes
+    async def get_metrics(self) -> Response:
         if self.is_master:
             refresh_cluster_gauges(self.state.instances, self.state.runners)
         set_requests_in_flight(self.node_id, len(self._serving.streams()))
+        if self._residency is not None:
+            set_residency(self._residency.numbers())
         return Response(content=_render_metrics(), media_type=_METRICS_CONTENT_TYPE)
 
     def get_membership(self) -> MembershipView:
@@ -1091,12 +1180,196 @@ class API:
             instance_id=instance_id,
         )
 
+    # --- models loaded and unloaded on demand (exo.api.residency, adurham fork) ----------------
+
+    def _managed(self) -> ResidencyController:
+        if self._residency is None:
+            raise HTTPException(
+                status_code=404,
+                detail="This cluster's models aren't loaded on demand "
+                "(EXO_RESIDENCY_CONFIG isn't set)",
+            )
+        return self._residency
+
+    async def _refuse_unless_paused(self) -> None:
+        if self._residency is not None and not self._residency.paused:
+            raise HTTPException(
+                status_code=409,
+                detail="This cluster loads and unloads its models itself. To load one now: "
+                "POST /residency/load/home or /residency/load/guest. To work on it by "
+                "hand: POST /residency/pause first, /residency/resume afterwards.",
+            )
+
+    async def delete_instance_by_hand(
+        self, instance_id: InstanceId
+    ) -> DeleteInstanceResponse:
+        """Stopping the guest brings the home model back, through the controller. The home model
+        is what is there when nothing else is: it can only be stopped while that is paused."""
+        residency = self._residency
+        if residency is None or residency.paused:
+            return await self.delete_instance(instance_id)
+        launch = self.state.instances.get(instance_id)
+        guest = residency.config.guest.model_id
+        if launch is None:
+            raise HTTPException(status_code=404, detail="Instance not found")
+        if launch.shard_assignments.model_id != guest:
+            await self._refuse_unless_paused()
+        await self._go(residency, "home")
+        return DeleteInstanceResponse(
+            message="The home model is loaded again.",
+            command_id=CommandId(),
+            instance_id=instance_id,
+        )
+
+    async def _go(self, residency: ResidencyController, role: Role) -> dict[str, Any]:
+        try:
+            moved = await residency.go(role)
+        except RefusedError as error:
+            raise ModelAwayError(error.refusal) from error
+        ok = residency.resident() == role
+        result = {
+            "ok": ok,
+            "resident": residency.resident(),
+            "outcome": "loaded already"
+            if moved is None and ok
+            else moved and moved.outcome,
+        }
+        if not ok:
+            raise HTTPException(status_code=502, detail=json.dumps(result))
+        return result
+
+    async def get_residency(self) -> dict[str, Any]:
+        """What is loaded, what is happening, and why (the last entries of the log)"""
+        return self._managed().status()
+
+    async def pause_residency(self) -> dict[str, Any]:
+        await self._managed().pause()
+        return self._managed().status()
+
+    async def resume_residency(self) -> dict[str, Any]:
+        self._managed().resume()
+        return self._managed().status()
+
+    async def load_by_hand(self, role: Role) -> dict[str, Any]:
+        """Load this model now, once the requests in flight have ended. Answers when it serves."""
+        return await self._go(self._managed(), role)
+
+    def stop_loading_models(self) -> None:
+        """This node is about to leave the cluster, which removes its instances: the residency
+        controller must not answer that by loading a model"""
+        if self._residency is not None:
+            self._residency.leave()
+
+    def _lease_for(
+        self,
+        model: str,
+        params: TextGenerationTaskParams | None = None,
+        header: str | None = None,
+        *,
+        can_wait: bool = True,
+    ) -> tuple[Lease, ModelId] | None:
+        """A request's place in the controller's books, and the model it is really for; None for
+        a model that isn't the controller's. It is given back when the HTTP exchange ends,
+        however it ends."""
+        residency = self._residency
+        if residency is None or (asked := residency.config.role_of(model)) is None:
+            return None
+        role, only_if_loaded = asked
+        lease = residency.enter(
+            role,
+            # Flex, OpenAI's word for work that may be turned away
+            primary=not only_if_loaded
+            and not (params is not None and params.low_priority),
+            conversation=header
+            or (conversation_of(params) if params is not None else None),
+            can_wait=can_wait,
+        )
+        close_with_exchange(lease)
+        return lease, residency.config.model(role).model_id
+
+    async def _text_chunks(
+        self,
+        task_params: TextGenerationTaskParams,
+        request: Request | None = None,
+    ) -> tuple[
+        CommandId,
+        AsyncGenerator[
+            TokenChunk | ErrorChunk | ToolCallChunk | PrefillProgressChunk, None
+        ],
+    ]:
+        """Start a text request, and return its id and its output.
+
+        A model the residency controller loads on demand may have to be loaded first: its
+        request's output then starts with that wait, so that a streaming client hears the
+        keep-alives meanwhile, and the wait ends when the client goes. A request that goes
+        nowhere is a 503 at once."""
+        header = (
+            request.headers.get(self._residency.config.affinity_header)
+            if self._residency is not None and request is not None
+            else None
+        )
+        found = self._lease_for(str(task_params.model), task_params, header)
+        if found is None:
+            model = await self._validate_model_has_instance(ModelId(task_params.model))
+            stream = await self._start_text(
+                task_params.model_copy(update={"model": model})
+            )
+            return stream.command_id, self._token_chunk_stream(stream)
+        lease, model = found
+        assert self._residency is not None
+        task_params = task_params.model_copy(update={"model": model})
+        command_id = CommandId()
+        try:
+            if await self._residency.ask(lease):
+                stream = await self._start_text(task_params, command_id, lease)
+                return command_id, self._token_chunk_stream(stream)
+        except RefusedError as error:
+            lease.close()
+            raise ModelAwayError(error.refusal) from error
+        except BaseException:
+            lease.close()
+            raise
+        return command_id, self._held_chunks(task_params, command_id, lease)
+
+    async def _held_chunks(
+        self,
+        task_params: TextGenerationTaskParams,
+        command_id: CommandId,
+        lease: Lease,
+    ) -> AsyncGenerator[
+        TokenChunk | ErrorChunk | ToolCallChunk | PrefillProgressChunk, None
+    ]:
+        assert self._residency is not None
+        try:
+            try:
+                await self._residency.wait(lease)
+                stream = await self._start_text(task_params, command_id, lease)
+            except (RefusedError, HTTPException) as error:
+                message = (
+                    error.refusal.message
+                    if isinstance(error, RefusedError)
+                    else str(error.detail)
+                )
+                yield ErrorChunk(model=task_params.model, error_message=message)
+                return
+            async with contextlib.aclosing(self._token_chunk_stream(stream)) as chunks:
+                async for chunk in chunks:
+                    yield chunk
+        finally:
+            lease.close()
+
     async def swap_instance(self, payload: SwapInstanceParams) -> dict[str, Any]:
         """M2: unload the resident instance (park), wait for the reclaim gate, place the next model.
 
         Synchronous: returns when the new model's runners are RunnerReady (or with the
         failure + rollback result). See ``exo.api.swap`` for the sequence.
         """
+        if self._residency is not None and not self._residency.paused:
+            asked = self._residency.config.role_of(str(payload.to_model_id))
+            if asked is None:
+                await self._refuse_unless_paused()
+            else:
+                return await self._go(self._residency, asked[0])
         return await swap_instances(self, payload)
 
     async def get_devices_on_other_versions(self) -> DevicesOnOtherVersionsResponse:
@@ -1230,6 +1503,8 @@ class API:
         task_params: TextGenerationTaskParams
         | ImageGenerationTaskParams
         | ImageEditsTaskParams,
+        command_id: CommandId | None = None,
+        lease: Lease | None = None,
     ) -> ServeStream:
         """Send a request to the best instance of its model that takes it, and return its
         stream once every rank of that instance holds it. 503 if none takes it.
@@ -1238,9 +1513,9 @@ class API:
         failed and is being started again) is waited for as a model that isn't ready is
         (MODEL_READY_WAIT_SECONDS): a refused request ran nowhere, so it is sent again."""
         deadline = anyio.current_time() + MODEL_READY_WAIT_SECONDS
-        command_id = CommandId()
+        command_id = command_id or CommandId()
         while True:
-            refusal = await self._try_instances(task_params, command_id)
+            refusal = await self._try_instances(task_params, command_id, lease)
             if isinstance(refusal, ServeStream):
                 close_with_exchange(refusal)
                 return refusal
@@ -1265,6 +1540,7 @@ class API:
         | ImageGenerationTaskParams
         | ImageEditsTaskParams,
         command_id: CommandId,
+        lease: Lease | None = None,
     ) -> ServeStream | NoInstanceForModelError:
         """The stream of the first instance that takes the request, or why none did"""
         images = not isinstance(task_params, TextGenerationTaskParams)
@@ -1277,12 +1553,19 @@ class API:
             )
         except NoInstanceForModelError as error:
             return error
+        if lease is not None and self._residency is not None:
+            candidates = self._residency.order(
+                lease, candidates, self._serving.in_flight()
+            )
         refusal = NoInstanceForModelError(DEVICE_UNREACHABLE)
         for instance_id in candidates:
             instance = self.state.instances.get(instance_id)
             if instance is None:
                 continue
             task = self._task_for(task_params, command_id, instance_id)
+            if lease is not None and self._residency is not None:
+                # Counted there before anything is awaited
+                self._residency.sent_to(lease, instance_id)
             try:
                 stream = await self._serving.open(task, instance)
             except UnroutableError:
@@ -1340,7 +1623,12 @@ class API:
                     task_params=task_params,
                 )
 
-    async def _start_text(self, task_params: TextGenerationTaskParams) -> ServeStream:
+    async def _start_text(
+        self,
+        task_params: TextGenerationTaskParams,
+        command_id: CommandId | None = None,
+        lease: Lease | None = None,
+    ) -> ServeStream:
         task_params = task_params.with_card_sampling_defaults()
         # Resolve the sampling seed at ADMISSION, exactly like _ensure_seed
         # does for image generation ("for distributed consistency"). The
@@ -1365,7 +1653,7 @@ class API:
             task_params = task_params.model_copy(
                 update={"seed": random.randint(0, 2**32 - 1)}
             )
-        return await self._start(task_params)
+        return await self._start(task_params, command_id, lease)
 
     async def _chunks(self, stream: ServeStream) -> AsyncGenerator[Chunk, None]:
         """A request's output, counted in this node's `/metrics` as it goes by. A request's
@@ -1532,22 +1820,19 @@ class API:
             # chat_request_to_text_generation call -- the message walk
             # + model_dump.
             _phase_recorder.mark("messages_serialized_ms")
-        validated_model = await self._validate_model_has_instance(task_params.model)
-        task_params = task_params.model_copy(update={"model": validated_model})
-
-        stream = await self._start_text(task_params)
+        command_id, chunks = await self._text_chunks(task_params, request)
         if _phase_recorder is not None:
             # Round-11 a3 (command_published): every rank holds the request's task (it was
             # the gossip publish while requests still went through the master).
             _phase_recorder.mark("command_published_ms")
-            register_phase_marks(stream.command_id, _phase_recorder)
+            register_phase_marks(command_id, _phase_recorder)
 
         if payload.stream:
             return StreamingResponse(
                 with_sse_keepalive(
                     generate_chat_stream(
-                        stream.command_id,
-                        self._token_chunk_stream(stream),
+                        command_id,
+                        chunks,
                     ),
                 ),
                 media_type="text/event-stream",
@@ -1560,8 +1845,8 @@ class API:
         else:
             return CollectedResponse(
                 collect_chat_response(
-                    stream.command_id,
-                    self._token_chunk_stream(stream),
+                    command_id,
+                    chunks,
                 ),
                 media_type="application/json",
             )
@@ -1633,9 +1918,21 @@ class API:
         adurham fork: if JIT is enabled (EXO_JIT_ENABLED), a model that is downloaded but not
         launched is placed here, and waited for until its runners are ready (single-flight,
         bounded by EXO_JIT_LOAD_TIMEOUT_SECONDS); 503 if that is refused or times out.
+        With a residency file, its models are asked of the controller, and nothing else is
+        placed. This is for the routes that can't hold a request until its model is loaded:
+        it is served if the model is, and a 503 otherwise.
         """
+        found = self._lease_for(str(model_id), can_wait=False)
+        if found is not None and self._residency is not None:
+            lease, model = found
+            try:
+                await self._residency.ask(lease)
+            except RefusedError as error:
+                raise ModelAwayError(error.refusal) from error
+            return model
         if (
-            jit_enabled()
+            self._residency is None
+            and jit_enabled()
             and not is_launched(self.state, model_id)
             and self._model_is_downloaded(model_id)
         ):
@@ -1690,9 +1987,6 @@ class API:
         # A model whose instance is being placed again, or waits, gets a 503 with
         # Retry-After (model_readiness), not a 404: clients retry a 503
         if not is_launched(self.state, model_id):
-            # adurham fork: a model that takes turns with others is away, not unknown
-            if takes_turns(model_id):
-                raise ModelNotReadyError(TURN_OF_ANOTHER_MODEL)
             if not self._model_is_downloaded(model_id):
                 await self._trigger_notify_user_to_download_model(model_id)
 
@@ -2405,24 +2699,21 @@ class API:
         )
 
     async def claude_messages(
-        self, payload: ClaudeMessagesRequest
+        self,
+        payload: ClaudeMessagesRequest,
+        request: Request = None,  # pyright: ignore[reportArgumentType]
     ) -> ClaudeMessagesResponse | StreamingResponse:
         """Claude Messages API - adapter."""
         task_params = await claude_request_to_text_generation(payload)
-        validated_model = await self._validate_model_has_instance(
-            ModelId(task_params.model)
-        )
-        task_params = task_params.model_copy(update={"model": validated_model})
-
-        stream = await self._start_text(task_params)
+        command_id, chunks = await self._text_chunks(task_params, request)
 
         if payload.stream:
             return StreamingResponse(
                 with_sse_keepalive(
                     generate_claude_stream(
-                        stream.command_id,
+                        command_id,
                         payload.model,
-                        self._token_chunk_stream(stream),
+                        chunks,
                     ),
                 ),
                 media_type="text/event-stream",
@@ -2435,30 +2726,29 @@ class API:
         else:
             return CollectedResponse(
                 collect_claude_response(
-                    stream.command_id,
+                    command_id,
                     payload.model,
-                    self._token_chunk_stream(stream),
+                    chunks,
                 ),
                 media_type="application/json",
             )
 
     async def openai_responses(
-        self, payload: ResponsesRequest
+        self,
+        payload: ResponsesRequest,
+        request: Request = None,  # pyright: ignore[reportArgumentType]
     ) -> ResponsesResponse | StreamingResponse:
         """OpenAI Responses API."""
         task_params = await responses_request_to_text_generation(payload)
-        validated_model = await self._validate_model_has_instance(task_params.model)
-        task_params = task_params.model_copy(update={"model": validated_model})
-
-        stream = await self._start_text(task_params)
+        command_id, chunks = await self._text_chunks(task_params, request)
 
         if payload.stream:
             return StreamingResponse(
                 with_sse_keepalive(
                     generate_responses_stream(
-                        stream.command_id,
+                        command_id,
                         payload.model,
-                        self._token_chunk_stream(stream),
+                        chunks,
                     ),
                 ),
                 media_type="text/event-stream",
@@ -2472,9 +2762,9 @@ class API:
         else:
             return CollectedResponse(
                 collect_responses_response(
-                    stream.command_id,
+                    command_id,
                     payload.model,
-                    self._token_chunk_stream(stream),
+                    chunks,
                 ),
                 media_type="application/json",
             )
@@ -2490,18 +2780,13 @@ class API:
         body = await request.body()
         payload = OllamaChatRequest.model_validate_json(body)
         task_params = ollama_request_to_text_generation(payload)
-        validated_model = await self._validate_model_has_instance(
-            ModelId(task_params.model)
-        )
-        task_params = task_params.model_copy(update={"model": validated_model})
-
-        stream = await self._start_text(task_params)
+        command_id, chunks = await self._text_chunks(task_params, request)
 
         if payload.stream:
             return StreamingResponse(
                 generate_ollama_chat_stream(
-                    stream.command_id,
-                    self._token_chunk_stream(stream),
+                    command_id,
+                    chunks,
                 ),
                 media_type="application/x-ndjson",
                 headers={
@@ -2513,8 +2798,8 @@ class API:
         else:
             return CollectedResponse(
                 collect_ollama_chat_response(
-                    stream.command_id,
-                    self._token_chunk_stream(stream),
+                    command_id,
+                    chunks,
                 ),
                 media_type="application/json",
             )
@@ -2526,18 +2811,13 @@ class API:
         body = await request.body()
         payload = OllamaGenerateRequest.model_validate_json(body)
         task_params = ollama_generate_request_to_text_generation(payload)
-        validated_model = await self._validate_model_has_instance(
-            ModelId(task_params.model)
-        )
-        task_params = task_params.model_copy(update={"model": validated_model})
-
-        stream = await self._start_text(task_params)
+        command_id, chunks = await self._text_chunks(task_params, request)
 
         if payload.stream:
             return StreamingResponse(
                 generate_ollama_generate_stream(
-                    stream.command_id,
-                    self._token_chunk_stream(stream),
+                    command_id,
+                    chunks,
                 ),
                 media_type="application/x-ndjson",
                 headers={
@@ -2549,8 +2829,8 @@ class API:
         else:
             return CollectedResponse(
                 collect_ollama_generate_response(
-                    stream.command_id,
-                    self._token_chunk_stream(stream),
+                    command_id,
+                    chunks,
                 ),
                 media_type="application/json",
             )
@@ -2684,6 +2964,21 @@ class API:
             ]
         )
 
+    async def get_models_and_aliases(
+        self, status: str | None = Query(default=None)
+    ) -> ModelList:
+        """For clients, which look up a model's context length here: the residency file's other
+        names for a model as well (adurham fork)"""
+        models = await self.get_models(status)
+        if self._residency is not None:
+            names = self._residency.config.aliases()
+            models.data += [
+                model.model_copy(update={"id": alias, "name": alias})
+                for model in models.data
+                for alias in names.get(model.id, ())
+            ]
+        return models
+
     async def add_custom_model(self, payload: AddCustomModelParams) -> ModelListModel:
         """Fetch a model from HuggingFace and save as a custom model card, then sync across the cluster."""
         try:
@@ -2776,6 +3071,8 @@ class API:
                 tg.start_soon(self._pause_on_new_election)
                 tg.start_soon(self._cleanup_expired_images)
                 tg.start_soon(self._serving.run)
+                if self._residency is not None:
+                    tg.start_soon(self._residency.run)
                 tg.start_soon(self.run_api, shutdown_ev)
                 tg.start_soon(self._print_banner_once_serving)
                 try:
@@ -2809,6 +3106,7 @@ class API:
                 self._recent_events.append(i_event.event)
                 self.state = apply(self.state, i_event)
                 self._note_applied_cluster_commands()
+                self._tell_residency(i_event.event)
                 if isinstance(i_event.event, TracesCollected):
                     self._collect_traces(i_event.event)
                 if (
@@ -2823,6 +3121,8 @@ class API:
         self.state = snapshot.state
         self._master_session = snapshot.session
         self._note_applied_cluster_commands()
+        if self._residency is not None:
+            self._residency.changed()
         # A snapshot comes from a master that is up and answering: usually a new one, which
         # never saw the commands sent to the old one. Send them again now rather than at the
         # next resend.
@@ -2834,6 +3134,25 @@ class API:
                 "master is missing from the new master's state; sending it again"
             )
             self._tg.start_soon(self._send_lost_change_again, command)
+
+    def _tell_residency(self, event: Event) -> None:
+        residency = self._residency
+        if residency is None:
+            return
+        if isinstance(event, RunnerStatusUpdated):
+            residency.heard_from(str(event.runner_id))
+        if isinstance(
+            event,
+            (
+                RunnerStatusUpdated,
+                InstanceCreated,
+                InstanceDeleted,
+                DeploymentRemoved,
+                NodeTimedOut,
+                NodeLeft,
+            ),
+        ):
+            residency.changed()
 
     def _collect_traces(self, event: TracesCollected) -> None:
         """Keep each rank's traces of an image request from this node, and save them merged

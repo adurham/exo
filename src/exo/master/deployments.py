@@ -10,8 +10,9 @@ is placed again here, and only here:
   waits for the nodes it last ran on, a model whose node quit waits for it) unless those nodes
   are back;
 - an RDMA instance comes back as a TCP ring when the RDMA-linked nodes aren't all there.
-A deployment that keeps losing its devices is paused instead (CRASH_LOOP_LIMIT). One of a guest
-model (exo.shared.turns, adurham fork) ends with its instance.
+A deployment that keeps losing its devices is paused instead (CRASH_LOOP_LIMIT). One of a model
+the residency controller loads on demand (exo.shared.residency_config, adurham fork) ends with its
+instance: whether, when and where it is placed again is for the controller alone to say.
 
 Everything here is pure: the master calls `reconcile` from its plan loop and sends the events.
 """
@@ -25,7 +26,7 @@ from datetime import datetime, timedelta, timezone
 from exo.master.placement import place_instance
 from exo.master.placement_utils import Cycle
 from exo.shared.models.model_cards import ModelCard, ModelId
-from exo.shared.turns import is_guest
+from exo.shared.residency_config import is_managed
 from exo.shared.types.commands import AnnounceDeployments
 from exo.shared.types.common import DeploymentId, NodeId
 from exo.shared.types.deployments import (
@@ -217,7 +218,7 @@ def announced(
         ):
             continue
         current = state.deployments.get(deployment_id)
-        if current is None and is_guest(record.spec.model_id):
+        if current is None and is_managed(record.spec.model_id):
             # It ran under another master, or before a restart, and has no instance here: its
             # turn is over. Said, so that the nodes that keep it forget it
             events.append(
@@ -428,7 +429,7 @@ def reconcile(
     events: list[Event] = []
     still_unfit: dict[DeploymentId, Hashable] = {}
     for deployment_id, deployment in state.deployments.items():
-        if deployment_id not in placed and is_guest(deployment.spec.model_id):
+        if deployment_id not in placed and is_managed(deployment.spec.model_id):
             events.append(
                 DeploymentRemoved(deployment_id=deployment_id, at=now.isoformat())
             )

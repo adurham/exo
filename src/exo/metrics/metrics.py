@@ -13,7 +13,8 @@ registry. To avoid double-counting when VictoriaMetrics scrapes every node:
 """
 
 from collections.abc import Mapping
-from typing import Final
+from dataclasses import dataclass
+from typing import Final, final
 
 from prometheus_client import (
     CollectorRegistry,
@@ -285,6 +286,86 @@ def set_up(node_id: NodeId) -> None:
 
 def set_is_master(node_id: NodeId, is_master: bool) -> None:
     _is_master_gauge.labels(node_id=str(node_id)).set(1.0 if is_master else 0.0)
+
+
+# adurham fork: models loaded and unloaded on demand (exo.api.residency)
+_residency_loaded: Final[Gauge] = Gauge(
+    "exo_residency_loaded",
+    "1 for the model that serves now",
+    ["role", "model_id"],
+    registry=_registry,
+)
+_residency_waiting: Final[Gauge] = Gauge(
+    "exo_residency_waiting",
+    "Requests held until their model is loaded",
+    ["role"],
+    registry=_registry,
+)
+_residency_refusals: Final[Gauge] = Gauge(
+    "exo_residency_refusals",
+    "Requests answered 503 since the start, by reason; policy=1 for the rules at work",
+    ["role", "reason", "policy"],
+    registry=_registry,
+)
+_residency_state: Final[Gauge] = Gauge(
+    "exo_residency_state",
+    "1 for what the controller is doing: starting, standby (another node's API acts), steady, "
+    "moving, paused or leaving (exo is stopping)",
+    ["state"],
+    registry=_registry,
+)
+_residency_numbers: Final[Gauge] = Gauge(
+    "exo_residency_number",
+    "alerts raised since the start, seconds swaps are still stopped for, seconds since the "
+    "controller's last round, and each model's crashes within the last half hour",
+    ["what"],
+    registry=_registry,
+)
+
+
+@final
+@dataclass(frozen=True)
+class ResidencyNumbers:
+    """What the residency controller says of itself here"""
+
+    state: str
+    # By role: the model, whether it serves now, and how many requests wait for it
+    models: Mapping[str, tuple[str, bool, int]]
+    # By role, reason, and whether that is the rules at work
+    refusals: Mapping[tuple[str, str, bool], int]
+    crashes: Mapping[str, int]
+    alerts: int
+    frozen_s: float
+    beat_age_s: float
+
+
+_RESIDENCY_STATES: Final = (
+    "starting",
+    "standby",
+    "steady",
+    "moving",
+    "paused",
+    "leaving",
+)
+
+
+def set_residency(numbers: ResidencyNumbers) -> None:
+    for role, (model_id, serves, waiting) in numbers.models.items():
+        _residency_loaded.labels(role=role, model_id=model_id).set(float(serves))
+        _residency_waiting.labels(role=role).set(waiting)
+    for state in _RESIDENCY_STATES:
+        _residency_state.labels(state=state).set(float(numbers.state == state))
+    for (role, reason, by_policy), count in numbers.refusals.items():
+        _residency_refusals.labels(
+            role=role, reason=reason, policy=str(int(by_policy))
+        ).set(count)
+    for what, value in (
+        ("alerts", numbers.alerts),
+        ("frozen_s", numbers.frozen_s),
+        ("beat_age_s", numbers.beat_age_s),
+        *((f"{role}_crashes", count) for role, count in numbers.crashes.items()),
+    ):
+        _residency_numbers.labels(what=what).set(value)
 
 
 def set_requests_in_flight(node_id: NodeId, count: int) -> None:

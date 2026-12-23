@@ -349,34 +349,6 @@ async def test_a_request_while_loading_goes_ahead_once_the_model_is_ready() -> N
             assert await api._validate_model_has_instance(MODEL) == MODEL
 
 
-@pytest.mark.parametrize("stream", [True, False])
-def test_a_model_whose_turn_it_is_not_gets_a_503(
-    stream: bool, monkeypatch: pytest.MonkeyPatch
-) -> None:
-    """adurham fork: models that don't fit beside each other are loaded by turns. One that is
-    away for now is a 503, at once: Hermes turns to another provider on it, not on a 404."""
-    monkeypatch.setenv("EXO_MODELS_BY_TURNS", f"org/other, {MODEL}")
-    api, send = make_api(State())
-
-    status, headers, body = chat(api, stream)
-
-    assert status == 503
-    assert headers["retry-after"] == "60"
-    assert body["error"]["code"] == "model_not_ready"
-    assert "another model has the devices" in body["error"]["message"]
-    send.assert_not_called()
-
-
-def test_a_model_the_cluster_does_not_have_is_still_a_404(
-    monkeypatch: pytest.MonkeyPatch,
-) -> None:
-    monkeypatch.setenv("EXO_MODELS_BY_TURNS", "org/other")
-    api, _ = make_api(State())
-    status, _, body = chat(api, stream=False)
-    assert status == 404
-    assert "No instance found" in body["error"]["message"]
-
-
 async def test_a_model_deleted_while_waiting_is_not_found() -> None:
     inst = instance()
     api, _ = make_api(state_of(inst, RunnerWarmingUp(), RunnerWarmingUp()))

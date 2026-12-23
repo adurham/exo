@@ -7,19 +7,24 @@ the request would run to its end for no one.
 """
 
 from contextvars import ContextVar
-from typing import final
+from typing import Protocol, final
 
 from starlette.types import ASGIApp, Receive, Scope, Send
 
-from exo.api.serving_client import ServeStream
+
+class Closes(Protocol):
+    """A request's stream, or its place in the residency controller's books"""
+
+    def close(self) -> None: ...
+
 
 # The streams opened while handling the current HTTP request
-_opened: ContextVar[list[ServeStream] | None] = ContextVar(
+_opened: ContextVar[list[Closes] | None] = ContextVar(
     "exo_opened_streams", default=None
 )
 
 
-def close_with_exchange(stream: ServeStream) -> None:
+def close_with_exchange(stream: Closes) -> None:
     """Close this stream when the HTTP exchange that opened it ends"""
     if (opened := _opened.get()) is not None:
         opened.append(stream)
@@ -37,7 +42,7 @@ class ClosesStreams:
         if scope["type"] != "http":
             await self.app(scope, receive, send)
             return
-        opened: list[ServeStream] = []
+        opened: list[Closes] = []
         token = _opened.set(opened)
         try:
             await self.app(scope, receive, send)

@@ -746,24 +746,25 @@ def test_announcing_what_the_master_has_changes_nothing() -> None:
     )
 
 
-# A guest model (exo.shared.turns, adurham fork): swapped in for a while
+# A model the residency controller loads on demand (exo.shared.residency_config, adurham fork)
 
 
 @pytest.fixture
-def guest(monkeypatch: pytest.MonkeyPatch) -> State:
-    """A guest, running on one node"""
+def managed(monkeypatch: pytest.MonkeyPatch) -> State:
+    """One, running on one node"""
     state = cluster(deployed(instance_on(STAYS)), STAYS)
-    monkeypatch.setenv("EXO_GUEST_MODELS", f"org/other, {only(state).spec.model_id}")
+    model_id = only(state).spec.model_id
+    monkeypatch.setattr("exo.master.deployments.is_managed", model_id.__eq__)
     return state
 
 
-def test_a_guest_runs_as_any_other_model(guest: State) -> None:
-    assert decide(guest) == []
+def test_a_managed_model_runs_as_any_other_model(managed: State) -> None:
+    assert decide(managed) == []
 
 
-def test_a_guest_ends_with_its_instance(guest: State) -> None:
+def test_a_managed_model_ends_with_its_instance(managed: State) -> None:
     """It isn't placed again, now or when its node is back: its place may be taken by then."""
-    state = lost(guest)
+    state = lost(managed)
 
     events = decide(state)
 
@@ -775,8 +776,10 @@ def test_a_guest_ends_with_its_instance(guest: State) -> None:
     assert decide(after) == []
 
 
-def test_a_guest_that_failed_to_start_is_not_kept_as_held(guest: State) -> None:
-    state = lost(guest)
+def test_a_managed_model_that_failed_to_start_is_not_kept_as_held(
+    managed: State,
+) -> None:
+    state = lost(managed)
     held = event_apply(
         DeploymentHeld(
             deployment_id=only(state).deployment_id, hold=Hold(kind="StartFailed")
@@ -786,10 +789,10 @@ def test_a_guest_that_failed_to_start_is_not_kept_as_held(guest: State) -> None:
     assert [type(event) for event in decide(held)] == [DeploymentRemoved]
 
 
-def test_a_guest_does_not_come_back_from_a_nodes_disk(guest: State) -> None:
+def test_a_managed_model_does_not_come_back_from_a_nodes_disk(managed: State) -> None:
     """After a restart of the cluster, or under a new master that hasn't an instance of it: the
     nodes that keep it are told that it ended."""
-    record = record_of(only(guest), [STAYS])
+    record = record_of(only(managed), [STAYS])
     for announcement in (
         _announce([record], restored=[record.deployment_id]),
         _announce([record], running=[record.deployment_id]),
@@ -802,6 +805,8 @@ def test_a_guest_does_not_come_back_from_a_nodes_disk(guest: State) -> None:
         assert _announced(after, announcement) == []
 
 
-def test_a_new_master_keeps_a_guest_that_runs(guest: State) -> None:
-    record = record_of(only(guest), [STAYS])
-    assert _announced(guest, _announce([record], running=[record.deployment_id])) == []
+def test_a_new_master_keeps_a_managed_model_that_runs(managed: State) -> None:
+    record = record_of(only(managed), [STAYS])
+    assert (
+        _announced(managed, _announce([record], running=[record.deployment_id])) == []
+    )
