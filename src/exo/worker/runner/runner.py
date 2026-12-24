@@ -402,11 +402,9 @@ class Runner:
     # ------------------------------------------------- §G3 park-on-shutdown
 
     def _told_to_stop(self) -> bool:
-        """Whether a Shutdown waits to be taken up, or nobody is there any more who could send
-        one (adurham fork)"""
+        """Whether a Shutdown waits to be taken up (adurham fork)"""
         with self._work_queue.mutex:
-            waiting = list(self._work_queue.queue)
-        return any(isinstance(it, (Shutdown, _TaskStreamClosed)) for it in waiting)
+            return any(isinstance(it, Shutdown) for it in self._work_queue.queue)
 
     def _shutdown_pending(self) -> bool:
         """§G3: True once a park-on-shutdown signal has been observed.

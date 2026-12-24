@@ -242,24 +242,28 @@ def test_a_runner_reports_what_it_drops_to_reconnect_a_link_as_failed() -> None:
     ]
     engine = MagicMock(spec=Engine, group=MagicMock())
     engine.idle_tick_seconds.return_value = None
-    engine.reset_after_reconnect = MagicMock(return_value=requests)
+    task_sender, task_receiver = mp_channel[Task]()
 
     def step() -> list[object]:
         if engine.submit.call_count < len(requests):
             return []
         raise RuntimeError("[jaccl] all_reduce STALLED")
 
+    def reset() -> list[TextGeneration]:
+        # Not before: a runner that is told to stop doesn't reconnect (test_runner_link_fault)
+        task_sender.send(Shutdown(instance_id=instance_id, runner_id=runner_id))
+        return requests
+
     engine.step.side_effect = step
+    engine.reset_after_reconnect = MagicMock(side_effect=reset)
     builder = MagicMock(spec=Builder)
     builder.load.return_value = []
     builder.build.return_value = engine
     events = MagicMock(spec=MpSender)
-    task_sender, task_receiver = mp_channel[Task]()
     for task in (
         LoadModel(instance_id=instance_id),
         StartWarmup(instance_id=instance_id),
         *requests,
-        Shutdown(instance_id=instance_id, runner_id=runner_id),
     ):
         task_sender.send(task)
 
