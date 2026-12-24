@@ -17,7 +17,11 @@ from exo.api.adapters.chat_completions import (
 from exo.api.adapters.claude import generate_claude_stream
 from exo.api.adapters.responses import generate_responses_stream
 from exo.api.collected_response import CollectedResponse
-from exo.shared.request_errors import generation_error_code, removal_message
+from exo.shared.request_errors import (
+    MODEL_FAILED,
+    generation_error_code,
+    removal_message,
+)
 from exo.shared.serving import why_runner_stopped
 from exo.shared.topology import Topology
 from exo.shared.types.chunks import (
@@ -46,25 +50,36 @@ async def chunks(*items: Chunk) -> AsyncGenerator[Chunk, None]:
         yield item
 
 
-def failing() -> AsyncGenerator[Chunk, None]:
+def failing(message: str = DEVICE_LEFT) -> AsyncGenerator[Chunk, None]:
     return chunks(
         TokenChunk(model=MODEL, text="Hel", token_id=1, usage=None),
-        ErrorChunk(model=MODEL, error_message=DEVICE_LEFT),
+        ErrorChunk(model=MODEL, error_message=message),
     )
 
 
 async def test_a_stream_error_carries_its_code() -> None:
+    failed = failing(MODEL_FAILED)
+
+    events = [event async for event in generate_chat_stream(CommandId("cmd"), failed)]
+
+    error = json.loads(events[-2].removeprefix("data: "))["error"]
+    assert error == {
+        "message": MODEL_FAILED,
+        "type": "InternalServerError",
+        "code": "model_failed",
+    }
+    assert events[-1] == "data: [DONE]\n\n"
+
+
+async def test_a_stream_cut_short_by_a_lost_device_is_worth_another_try() -> None:
+    """The stream itself was a 200, so its error's code is the status it would have had: Hermes,
+    for one, takes a number there for one, and tries again on a 503"""
     events = [
         event async for event in generate_chat_stream(CommandId("cmd"), failing())
     ]
 
     error = json.loads(events[-2].removeprefix("data: "))["error"]
-    assert error == {
-        "message": DEVICE_LEFT,
-        "type": "InternalServerError",
-        "code": "device_left",
-    }
-    assert events[-1] == "data: [DONE]\n\n"
+    assert error == {"message": DEVICE_LEFT, "type": "device_left", "code": 503}
 
 
 def test_a_failed_whole_response_carries_its_code() -> None:
@@ -78,7 +93,7 @@ def test_a_failed_whole_response_carries_its_code() -> None:
 
     reply = TestClient(app).get("/")
 
-    assert reply.status_code == 500
+    assert reply.status_code == 503
     error = cast(dict[str, dict[str, object]], reply.json())["error"]
     assert error["message"] == DEVICE_LEFT
     assert error["code"] == "device_left"
