@@ -2865,19 +2865,9 @@ class ExoBatchGenerator:
                                 self.model, max_kv_size=self.max_kv_tokens
                             )
                 else:
-                    if ranks_compute_together(
-                        self.model, self.group
-                    ) and not self.kv_prefix_cache.same_on_every_rank(
+                    if self._forget_all_if_ranks_differ(
                         local_hit_length, cached_in_common
                     ):
-                        # adurham fork: one rank has lost a prompt that another one still
-                        # has. From here on they have to do the same, so they start again
-                        # with none
-                        logger.warning(
-                            "The ranks don't have the same prompts cached "
-                            f"({local_hit_length} tokens of this one here): forgetting all"
-                        )
-                        self.kv_prefix_cache.clear()
                         cache, remaining_tokens, matched_index, is_exact_hit = (
                             self.kv_prefix_cache.get_kv_cache(
                                 self.model,
@@ -5880,6 +5870,24 @@ class ExoBatchGenerator:
             and hit_ratio >= _MIN_PREFIX_HIT_RATIO_TO_UPDATE,
         )
 
+    def _forget_all_if_ranks_differ(self, *plan: int) -> bool:
+        """adurham fork. Ranks that compute every token together have to have the same prompts
+        cached: what they do next depends on it. If one of them has lost a prompt, all start
+        again with none. ``plan``: what follows from them for a new prompt. Every rank has to
+        call this at the same moment, and gets the same answer."""
+        if (
+            self.kv_prefix_cache is None
+            or not ranks_compute_together(self.model, self.group)
+            or self.kv_prefix_cache.same_on_every_rank(*plan)
+        ):
+            return False
+        logger.warning(
+            "The ranks don't have the same prompts cached "
+            f"({len(self.kv_prefix_cache.prompts)} here): forgetting all"
+        )
+        self.kv_prefix_cache.clear()
+        return True
+
     def _save_prefix_cache(
         self,
         all_prompt_tokens: mx.array,
@@ -5903,6 +5911,9 @@ class ExoBatchGenerator:
                 f"prefix_hit_length={prefix_hit_length} matched_index={matched_index}"
             )
 
+        # To make room for this one they tell each other how full they are, once for each prompt
+        # that may have to go. One with fewer prompts would leave the other one waiting
+        self._forget_all_if_ranks_differ()
         try:
             if matched_index is not None and self._takes_cached_slot(
                 matched_index,

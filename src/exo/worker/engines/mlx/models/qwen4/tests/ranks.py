@@ -140,6 +140,14 @@ class Forget:
 
 
 @dataclass(frozen=True)
+class Miss:
+    """A prompt that the rank stores in this step is gone again at once"""
+
+    rank: int
+    at: int
+
+
+@dataclass(frozen=True)
 class Slip:
     """The rank writes other words than the other one in this step"""
 
@@ -152,6 +160,7 @@ class Script:
     asks: Sequence[Ask]
     cancels: Sequence[Cancel] = ()
     forgets: Sequence[Forget] = ()
+    misses: Sequence[Miss] = ()
     slips: Sequence[Slip] = ()
     # A clock that shows this many seconds more after each step, at its rank's own rate
     seconds_per_step: float | None = None
@@ -174,6 +183,10 @@ class Record:
     # Why each answer ended: "length", "stop", or None if it was cancelled
     why: dict[str, str | None] = field(default_factory=dict)
     steps: int = 0
+    # In which steps a prompt was to be stored
+    stores: list[int] = field(default_factory=list)
+    # How often the engine made the ranks forget all prompts, because they had different ones
+    forgot: int = 0
     # The rows in each step's batch: with different ones the ranks' sums can't match
     rows: list[int] = field(default_factory=list)
 
@@ -220,6 +233,16 @@ class _Lane:
         self._open: list[Cancel] = []
         self._group = group
         self.prefix_cache = KVPrefixCache(group, max_sessions=8)
+        self._lose_all, self._forgot = self.prefix_cache.clear, 0
+        self._misses: Sequence[Miss] = ()
+        self._stores: list[int] = []
+        self.prefix_cache.clear = self._forget_all
+        for name in ("add_kv_cache", "update_kv_cache"):
+            setattr(
+                self.prefix_cache,
+                name,
+                self._store(getattr(self.prefix_cache, name)),
+            )
 
         class Sink:
             def send(self, _event: object) -> None: ...
@@ -253,6 +276,23 @@ class _Lane:
             ]
 
         self.engine._gen.step = step
+
+    def _forget_all(self) -> None:
+        self._forgot += 1
+        self._lose_all()
+
+    def _store(self, store: Any) -> Any:
+        def stored(*args: Any, **kwargs: Any) -> Any:
+            self._stores.append(int(self.now))
+            result = store(*args, **kwargs)
+            if Miss(self.rank, int(self.now)) in self._misses:
+                leaves = self.prefix_cache._leaves
+                newest = max(leaves.values(), key=lambda leaf: leaf.last_used)
+                self.prefix_cache._decrement_ref_count(newest.node)
+                del leaves[newest.leaf_id]
+            return result
+
+        return stored
 
     def collect(self) -> list[str]:
         """The runner's pipe of cancellations. The engine looks as a step begins, and may again"""
@@ -302,7 +342,7 @@ class _Lane:
                 self.now = float(step)
                 for forget in script.forgets:
                     if (forget.rank, forget.at) == (self.rank, step):
-                        self.prefix_cache.clear()
+                        self._lose_all()
                 for ask in script.asks:
                     if ask.at[self.rank] == step:
                         self.engine.submit(self._task(ask))
@@ -325,7 +365,7 @@ class _Lane:
         finally:
             for module, name, value in undo:
                 setattr(module, name, value)
-        record.steps = step
+        record.steps, record.forgot, record.stores = step, self._forgot, self._stores
         return record
 
     def _prepare(self, script: Script) -> list[tuple[ModuleType, str, object]]:
@@ -333,9 +373,10 @@ class _Lane:
 
         self._names = [ask.name for ask in script.asks]
         self._open = list(script.cancels)
-        self._slips = script.slips
+        self._slips, self._misses = script.slips, script.misses
+        self._forgot, self._stores = 0, []
         if not script.keep_cache:
-            self.prefix_cache.clear()
+            self._lose_all()
         modules = {"batch_generate": batch_generate, "generate": generate}
         patches: list[tuple[ModuleType, str, object]] = []
         for path, value in script.patches.items():

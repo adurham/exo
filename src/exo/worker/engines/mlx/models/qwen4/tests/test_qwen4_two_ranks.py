@@ -15,6 +15,7 @@ from exo.worker.engines.mlx.models.qwen4.tests.ranks import (
     Ask,
     Cancel,
     Forget,
+    Miss,
     Ranks,
     Record,
     Script,
@@ -277,3 +278,52 @@ def test_a_busy_hour(pair: Ranks, alone: Ranks, seed: int) -> None:
     assert len(finished) >= 8, "most were cancelled: this tests too little"
     for name in finished:
         assert split.answers[name] == whole.answers[name], name
+
+
+@pytest.mark.slow
+@pytest.mark.parametrize("seed", range(6))
+def test_a_busy_hour_in_which_ranks_lose_prompts(
+    pair: Ranks, alone: Ranks, seed: int
+) -> None:
+    """One of them, at any moment, while answers are written too: all that it has cached, or only
+    the last one. Every answer is right all the same, each loss makes them forget at most once,
+    and later turns start from the cache again."""
+    draw = random.Random(500 + seed)
+    system = _tokens(900, 600 + seed)
+    asks: list[Ask] = []
+    for number in range(16):
+        shared = system if draw.random() < 0.6 else []
+        own = _tokens(draw.choice([40, 200, 700]), 5000 + 100 * seed + number)
+        at, tokens = draw.randrange(0, 120), draw.randrange(4, 40)
+        asks.append(Ask(f"{number:02d}", [*shared, *own], tokens, at=(at, at)))
+    calm = Script(
+        asks,
+        patches={
+            "batch_generate._MARK_EVERY": 32,
+            "batch_generate._MIN_MARKED_TOKENS": 64,
+        },
+    )
+    before = _in_step(pair.run(calm, within=200))
+    (whole,) = alone.run(calm, within=200)
+    assert before.answers == whole.answers
+    assert before.forgot == 0
+
+    forgets = [Forget(draw.randrange(2), draw.randrange(5, 130)) for _ in range(4)]
+    misses = [Miss(draw.randrange(2), step) for step in draw.sample(before.stores, 4)]
+    losses = replace(calm, forgets=forgets, misses=misses)
+    after = _in_step(pair.run(losses, within=200))
+    assert after.answers == whole.answers
+    assert 1 <= after.forgot <= len(forgets) + len(misses)
+
+    # A last loss can show in the next turn. The one after that has the cache again
+    chat, hits = [*asks[0].prompt, *whole.answers["00"]], []
+    for turn in range(2):
+        chat += _tokens(30, 9000 + turn)
+        ask = replace(calm, asks=[Ask("turn", chat)], keep_cache=True)
+        said = _in_step(pair.run(ask))
+        (right,) = alone.run(replace(ask, keep_cache=False))
+        assert said.answers == right.answers
+        chat += said.answers["turn"]
+        hits.append((said.cached["turn"], said.forgot))
+    assert hits[1][0] > len(asks[0].prompt)
+    assert hits[1][1] == 0
