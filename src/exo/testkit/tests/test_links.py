@@ -271,6 +271,19 @@ def test_the_link_moves_when_a_path_dies_and_back_when_it_works(
         it.was_never_lost()
 
 
+def test_a_path_that_works_one_way_only_is_left(pair: Linked) -> None:
+    """What this node sends over it doesn't arrive, though it hears the other one all the time"""
+    it = pair
+    home = it.instance()
+    it.machines.silence(THUNDERBOLT, ports=it.ports, at=[1])
+    assert it.runs_over("lan", 10) < 9
+    assert it.ask(QWEN, "over the next one [stub tokens=5]").ok
+    it.machines.restore()
+    it.runs_over("thunderbolt", 15)
+    assert it.instance() == home and it.alerts() == []
+    it.was_never_lost()
+
+
 @pytest.mark.parametrize("denied", [0, 1])
 def test_a_node_macos_denies_its_local_network(tmp_path: Path, denied: int) -> None:
     """About a minute after its start the connections a background process made break, and it can
@@ -332,7 +345,7 @@ def _after(seconds: float) -> Callable[[], bool]:
 # --- drops that are ridden out -------------------------------------------------------------------
 
 
-@pytest.mark.parametrize("seconds", [4, 11, 17])
+@pytest.mark.parametrize("seconds", [4, 11, 18])
 def test_a_drop_during_a_reply(pair: Linked, seconds: int) -> None:
     it = pair
     home = it.instance()
@@ -463,9 +476,16 @@ def test_a_drop_longer_than_the_grace(tmp_path: Path, during: str) -> None:
         else:
             it.machines.silence(*EVERY_LINK)
         if chat is not None:
-            _ended_worth_another_try(chat.wait(GRACE + 10))
+            time.sleep(10)
+            asked = it.ask_later(QWEN, "in the middle [stub tokens=5]")
+            _ended_worth_another_try(chat.wait(GRACE))
             took = time.monotonic() - cut
             assert GRACE - 2 < took < GRACE + 4, f"{took:.1f} s"
+            if during != "drain":
+                # It has waited for the other half only for as long as anybody did
+                refused = asked.wait(1)
+                assert refused.status == 503, refused
+                assert (refused.error or {}).get("code") == "device_unreachable"
         if guest is not None:
             refused = guest.wait(GRACE + 15)
             assert refused.error is not None and refused.error["code"] == 503, refused
@@ -474,12 +494,45 @@ def test_a_drop_longer_than_the_grace(tmp_path: Path, during: str) -> None:
         assert it.ask(QWEN, "on one [stub tokens=5]").ok
         assert it.alerts() == ["lost a device"]
         if frozen:
+            # It is forgotten by then, and wakes in a session with streams
+            time.sleep(max(0.0, cut + GRACE + 65 - time.monotonic()))
             it.cluster.resume(1)
         it.machines.restore()
         it.nothing_left_over(60)
         it.is_split(within=90)
         assert it.ask(QWEN, "on both again [stub tokens=5]").ok
         assert it.alerts() == ["lost a device"]
+        it.nothing_left_over()
+
+
+def test_two_that_dont_discover_each_other_any_more(tmp_path: Path) -> None:
+    """They were linked for minutes without a word from discovery. One is lost, that is told, and
+    they find each other where they were."""
+    with linked(tmp_path) as it:
+        it.machines.stop_discovery()
+        time.sleep(65)
+        it.machines.silence(*EVERY_LINK)
+        time.sleep(GRACE + 10)
+        assert it.alerts() == ["lost a device"]
+        it.machines.restore()
+        it.runs_over("thunderbolt", 20)
+        it.nothing_left_over(60)
+        assert it.alerts() == ["lost a device"]
+
+
+def test_a_cable_with_a_bad_contact(tmp_path: Path) -> None:
+    """Out for two seconds again and again, which cuts the replies short each time: after the third
+    the home model goes on whole"""
+    with linked(tmp_path) as it:
+        for _ in range(3):
+            it.machines.unplug(THUNDERBOLT)
+            time.sleep(2)
+            it.machines.plug(THUNDERBOLT)
+            time.sleep(2)
+        it.goes_whole(within=30)
+        assert it.ask(QWEN, "on one [stub tokens=5]").ok
+        it.was_never_lost()
+        it.is_split(within=120)
         it.nothing_left_over()
 
 

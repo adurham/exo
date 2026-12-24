@@ -187,15 +187,17 @@ class Machines:
             self.on(index, "ip", "link", "set", interface, "down")
         self._down.add(name)
 
-    def silence(self, *names: str, ports: Sequence[int] = ()) -> None:
-        """Nothing arrives over these links from now on; with `ports`, nothing to or from
-        those, and no datagram: the ranks' own connections go on, as RDMA does when exo's
-        connections fail"""
+    def silence(
+        self, *names: str, ports: Sequence[int] = (), at: Sequence[int] = (0, 1)
+    ) -> None:
+        """Nothing arrives over these links from now on (at these machines); with `ports`,
+        nothing to or from those, and no datagram: the ranks' own connections go on, as RDMA
+        does when exo's connections fail"""
         which = [""]
         if ports:
             wanted = f"{{ {', '.join(map(str, ports))} }}"
             which = [f"tcp dport {wanted}", f"tcp sport {wanted}", "meta l4proto udp"]
-        for index in range(self.SIZE):
+        for index in at:
             rules = "".join(
                 f"add rule inet silence arriving iifname {WIRES[name].interfaces[index]} "
                 f"{what} drop\n"
@@ -214,6 +216,17 @@ class Machines:
         for index in range(self.SIZE):
             with contextlib.suppress(MachinesError):
                 self.on(index, "nft", "delete", "table", "inet", "silence")
+
+    def stop_discovery(self) -> None:
+        """No datagram arrives at either machine any more, over any link"""
+        for index in range(self.SIZE):
+            self._rules(
+                index,
+                "add table inet undiscovered\n"
+                "add chain inet undiscovered arriving "
+                "{ type filter hook input priority -20; }\n"
+                "add rule inet undiscovered arriving meta l4proto udp drop\n",
+            )
 
     def slow(self, name: str, delay_ms: int, rate: str = "10gbit") -> None:
         for index, interface in enumerate(WIRES[name].interfaces):
