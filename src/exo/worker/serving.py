@@ -508,7 +508,9 @@ class ServingHost:
             except (httpx.ConnectError, httpx.ConnectTimeout):
                 continue
             except httpx.HTTPError as error:
-                return Undelivered(type(error).__name__)
+                # It may have arrived. Taking it twice is harmless, so another address may do
+                outcome = Undelivered(type(error).__name__)
+                continue
             if response.status_code == 200:
                 return None
             if DECLINED_HEADER in response.headers:

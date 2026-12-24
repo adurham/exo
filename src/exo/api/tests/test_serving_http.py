@@ -4,6 +4,7 @@ closing the connection cancels the request on every rank, and only nodes of the 
 call the routes (they hand tasks straight to runners)."""
 
 import contextlib
+import math
 import socket
 from collections.abc import AsyncGenerator, AsyncIterator, Callable
 from typing import cast
@@ -184,30 +185,39 @@ async def test_closing_the_connection_cancels_the_request_on_every_rank(
         tg.cancel_scope.cancel()
 
 
-async def _hang_up_once(
-    port: int, *, task_status: TaskStatus[None] = anyio.TASK_STATUS_IGNORED
+async def _hang_up(
+    port: int,
+    times: float,
+    *,
+    task_status: TaskStatus[None] = anyio.TASK_STATUS_IGNORED,
 ) -> None:
+    """Takes this many calls, and ends each without an answer; then nothing listens there"""
     async with (
         await anyio.create_tcp_listener(
             local_host="127.0.0.1", local_port=port
         ) as listener,
         anyio.create_task_group() as serving,
     ):
+        taken = 0
 
         async def hang_up(call: SocketStream) -> None:
-            serving.cancel_scope.cancel()
+            nonlocal taken
+            taken += 1
+            if taken >= times:
+                serving.cancel_scope.cancel()
             await call.aclose()
 
         task_status.started()
         await listener.serve(hang_up, serving)
 
 
-@pytest.mark.parametrize("link", ["works", "is gone", "hangs up"])
+@pytest.mark.parametrize("link", ["works", "is gone", "hangs up", "always hangs up"])
 async def test_a_request_goes_over_the_link_first_and_directly_without_it(
     monkeypatch: pytest.MonkeyPatch, link: str
 ) -> None:
     """The link's port takes calls for as long as the nodes are linked, a drop included. Once they
-    aren't it is closed, and a call it had taken before ends without an answer."""
+    aren't it is closed, and a call it had taken before ends without an answer. If the link has
+    a fault, and does that to every call, the node is still there."""
     async with (
         serving_cluster(2, tokens=20, token_interval=0.001) as cluster,
         http_server(app_for(cluster, cluster.rank_nodes[0])) as url,
@@ -219,8 +229,8 @@ async def test_a_request_goes_over_the_link_first_and_directly_without_it(
             through("http://127.0.0.1:1" if link == "works" else url),
         )
         port = int(url.rsplit(":", 1)[1]) if link == "works" else free_port()
-        if link == "hangs up":
-            await tg.start(_hang_up_once, port)
+        if "hangs up" in link:
+            await tg.start(_hang_up, port, 1 if link == "hangs up" else math.inf)
         linked = NodeLink(cluster.rank_nodes[0], True, "lan", 0.0, [], api_port=port)
         client = ServingClient(
             API_NODE,

@@ -67,6 +67,36 @@ async def test_a_device_whose_exo_stops_is_no_alert(monkeypatch: MonkeyPatch) ->
         assert _noted(it) == []
 
 
+async def test_one_that_was_taken_for_stopped_and_is_back_is_told(
+    monkeypatch: MonkeyPatch,
+) -> None:
+    """An exo has a new id each time it starts. The model has lost its other half for nothing"""
+    async with lab(monkeypatch) as it:
+        it.cluster.linked[S2] = _link()
+        await it.runs(2)
+        it.cluster.linked[S2] = _link(None, up=False)
+        await it.seconds(2)
+        assert _noted(it) == []
+        it.cluster.linked[S2] = _link()
+        await it.seconds(2)
+        assert _noted(it) == ["lost a device"]
+
+
+async def test_a_link_that_keeps_leaving_its_first_path_is_told_now_and_then(
+    monkeypatch: MonkeyPatch,
+) -> None:
+    """Every three minutes, for ten seconds: never long enough to be told for that"""
+    async with lab(monkeypatch) as it:
+        await it.runs(2)
+        for times in range(1, 13):
+            it.cluster.linked[S2] = _link("lan")
+            await it.seconds(10)
+            it.cluster.linked[S2] = _link()
+            await it.seconds(170)
+            assert _noted(it) == ["the link keeps leaving thunderbolt"] * (times // 6)
+        assert it.cluster.forms == [SPLIT]
+
+
 async def test_a_link_off_its_first_path_is_told_once_each_time(
     monkeypatch: MonkeyPatch,
 ) -> None:

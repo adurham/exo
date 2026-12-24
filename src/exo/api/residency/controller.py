@@ -31,6 +31,7 @@ from exo.api.residency.cluster import (
     Cluster,
     Launch,
     LaunchError,
+    LinkNow,
 )
 from exo.api.residency.journal import Journal
 from exo.api.residency.requests import (
@@ -48,6 +49,10 @@ from exo.shared.types.worker.instances import InstanceId
 
 _POLL: Final = 0.25
 _TICK: Final = 1.0
+# How often, within how many seconds, a device may go out of reach before it isn't waited for any
+# more, and a link leave its first path before that is worth an alert
+_AWAY_OFTEN: Final = (3, 600.0)
+_LINK_LEAVES_OFTEN: Final = (6, 3600.0)
 # Free memory has to stay above what a model needs for this long: a report can be a moment old
 _MEMORY_STEADY: Final = 1.0
 # A client that gives up waiting and asks again within this time goes on waiting
@@ -93,6 +98,14 @@ class LoadFailedError(Exception):
 
 class _GivenUpError(Exception):
     """Nobody wants this transition any more"""
+
+
+def _often(times: list[float], now: float, limit: tuple[int, float]) -> bool:
+    """Whether something has happened so many times within so many seconds. Forgets what was
+    before that."""
+    count, within = limit
+    times[:] = [at for at in times if now - at <= within]
+    return len(times) >= count
 
 
 @final
@@ -187,12 +200,16 @@ class ResidencyController:
         self._crowded: dict[float, dict[NodeId, float]] = {}
         self._full_from: float | None = None
         self._replica_retry_at = 0.0
-        # Since when a device of an instance can't be reached
+        # Since when a device of an instance can't be reached, and when that began before
         self._away_from: dict[DeploymentId, float] = {}
-        # The devices this one is linked to; since when each link hasn't run over its first path,
-        # and those an alert has said that of
+        self._away_before: dict[DeploymentId, list[float]] = {}
+        # The devices this one is linked to, and those it was, whose exo has stopped; since when
+        # each link hasn't run over its first path, and when that began before; and those an
+        # alert has said that of
         self._linked: set[NodeId] = set()
+        self._exo_stopped: set[NodeId] = set()
         self._off_first_from: dict[NodeId, float] = {}
+        self._off_first_before: dict[NodeId, list[float]] = {}
         self._off_first_told: set[NodeId] = set()
         # Nothing new before this: a transition just broke off for a reason nobody foresaw
         self._rest_until = 0.0
@@ -433,20 +450,27 @@ class ResidencyController:
         return [it for it in self._launches(role) if self._cluster.usable(it)]
 
     def _is_away(self, launch: Launch, now: float) -> bool | None:
-        """Whether a device of it has been out of reach for long enough to give it up; None while
-        it is out of reach but may be back in a moment"""
+        """Whether a device of it has been out of reach for long enough to give it up, or too
+        often: a cable with a bad contact ends every request, and is back each time. None while
+        it is out of reach but may be back in a moment."""
+        deployment = launch.deployment_id
         if launch.instance is None or self._cluster.reachable(launch):
-            self._away_from.pop(launch.deployment_id, None)
+            self._away_from.pop(deployment, None)
             return False
-        since = self._away_from.setdefault(launch.deployment_id, now)
-        return True if now - since >= self.config.timers.node_away_s else None
+        if deployment not in self._away_from:
+            self._away_from[deployment] = now
+            self._away_before.setdefault(deployment, []).append(now)
+        often = _often(self._away_before[deployment], now, _AWAY_OFTEN)
+        since = self._away_from[deployment]
+        return True if often or now - since >= self.config.timers.node_away_s else None
 
     def _note_away(self, now: float) -> None:
         """Of every instance, those that serve too: the time a device was out of reach is over
         once it is back, and doesn't count the next time"""
         launches = {it.deployment_id: it for it in self._cluster.launches()}
-        for deployment_id in self._away_from.keys() - launches.keys():
-            del self._away_from[deployment_id]
+        for deployment_id in self._away_before.keys() - launches.keys():
+            self._away_from.pop(deployment_id, None)
+            del self._away_before[deployment_id]
         for launch in launches.values():
             self._is_away(launch, now)
 
@@ -577,47 +601,62 @@ class ResidencyController:
                     short.setdefault(node, now)
 
     def _note_links(self, now: float) -> None:
-        """Alerts, once for each time it happens: a device that is gone and never said that its
-        exo stops (a game says so), and a link that doesn't run where it should"""
+        """Alerts, once for each time it happens: a device that is gone though its exo didn't
+        stop (for a game, say, it does), and a link that doesn't run where it should, or keeps
+        leaving it"""
         links = self._cluster.links()
         for node, link in links.items():
             if link.up:
                 self._linked.add(node)
+                if node in self._exo_stopped:
+                    # An exo that starts again is another node
+                    self._exo_stopped.discard(node)
+                    self._note_lost(link, "it was taken for stopped, and it wasn't")
             elif node in self._linked:
                 self._linked.discard(node)
                 if link.lost:
-                    self.journal.note(
-                        "lost a device",
-                        alert=True,
-                        device=link.name,
-                        why="nothing has come from it over any network",
-                    )
+                    self._note_lost(link, "nothing has come from it over any network")
                 else:
+                    self._exo_stopped.add(node)
                     self.journal.note("a device's exo has stopped", device=link.name)
-            off = link.up and link.path != link.first
-            if not off:
+            if not link.up or link.path == link.first:
                 self._off_first_from.pop(node, None)
                 if link.up and node in self._off_first_told:
                     self._off_first_told.discard(node)
                     self.journal.note("link back", to=link.name, over=link.path)
                 continue
-            since = self._off_first_from.setdefault(node, now)
-            if (
-                now - since >= self.config.timers.link_off_first_s
-                and node not in self._off_first_told
+            before = self._off_first_before.setdefault(node, [])
+            if node not in self._off_first_from:
+                self._off_first_from[node] = now
+                before.append(now)
+            lasts = now - self._off_first_from[node]
+            is_long = lasts >= self.config.timers.link_off_first_s
+            if node in self._off_first_told or not (
+                is_long or _often(before, now, _LINK_LEAVES_OFTEN)
             ):
-                self._off_first_told.add(node)
-                self.journal.note(
-                    f"the link doesn't run over {link.first}",
-                    alert=True,
-                    to=link.name,
-                    over=link.path or "nothing",
-                    why=link.why_not_first,
-                )
-        for gone in (self._linked | self._off_first_told) - links.keys():
+                continue
+            self._off_first_told.add(node)
+            before.clear()
+            self.journal.note(
+                f"the link doesn't run over {link.first}"
+                if is_long
+                else f"the link keeps leaving {link.first}",
+                alert=True,
+                to=link.name,
+                over=link.path or "nothing",
+                why=link.why_not_first,
+            )
+        for gone in (
+            self._linked | self._exo_stopped | self._off_first_before.keys()
+        ) - (links.keys()):
             self._linked.discard(gone)
+            self._exo_stopped.discard(gone)
             self._off_first_told.discard(gone)
             self._off_first_from.pop(gone, None)
+            self._off_first_before.pop(gone, None)
+
+    def _note_lost(self, link: LinkNow, why: str) -> None:
+        self.journal.note("lost a device", alert=True, device=link.name, why=why)
 
     def _note_form(self, now: float) -> None:
         """How the home model runs, for how long"""

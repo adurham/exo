@@ -381,27 +381,27 @@ class ServingClient:
     async def _send(
         self, request: ServeRequest, url: str, body: str
     ) -> httpx.Response | None:
-        """The output node's response, its body still to read; None if this address didn't
-        connect. Sent once more on a fresh connection if the node closed the one it went on
-        without answering: a node that was frozen or asleep past its server's keep-alive
-        timeout closes idle connections as it wakes. Safe: it never read the request, and a
-        node refuses a request it already has."""
+        """The output node's response, its body still to read; None if none came from this
+        address: another may do. Sent once more on a fresh connection if the node closed the
+        one it went on without answering: a node that was frozen or asleep past its server's
+        keep-alive timeout closes idle connections as it wakes. Safe: it never read the
+        request, and a node refuses a request it already has."""
         assert self._client is not None
         outgoing = self._client.build_request(
             "POST", url, content=body, headers={"content-type": "application/json"}
         )
-        try:
+        for _ in range(2):
             try:
                 return await self._client.send(outgoing, stream=True)
+            except (httpx.ConnectError, httpx.ConnectTimeout):
+                logger.info(f"Request {request.task.command_id}: {url} didn't connect")
+                return None
             except CLOSED_WITHOUT_ANSWER:
                 logger.info(
                     f"Request {request.task.command_id}: {url} closed the connection "
-                    "without answering; sending it again"
+                    "without answering"
                 )
-            return await self._client.send(outgoing, stream=True)
-        except (httpx.ConnectError, httpx.ConnectTimeout):
-            logger.info(f"Request {request.task.command_id}: {url} didn't connect")
-            return None
+        return None
 
     async def _end_silent_streams(self) -> None:
         """End a stream whose output node has said nothing for WEDGE_SECONDS: it sends a

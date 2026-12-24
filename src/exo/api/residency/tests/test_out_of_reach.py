@@ -29,7 +29,7 @@ async def test_a_device_out_of_reach_for_a_moment_is_not_nothing_loaded(
         await it.runs(2)
         await it.seconds(60)
         begun = _begun(it)
-        for _ in range(3):
+        for _ in range(2):
             it.cluster.away.add(S2)
             guest, home = it.call("guest"), it.call("home", 1)
             await it.seconds(11)
@@ -41,6 +41,27 @@ async def test_a_device_out_of_reach_for_a_moment_is_not_nothing_loaded(
         assert _begun(it) == begun
         assert it.cluster.forms == [SPLIT]
         assert it.controller.journal.alerts == 0
+
+
+async def test_one_that_is_out_of_reach_again_and_again_is_given_up(
+    monkeypatch: MonkeyPatch,
+) -> None:
+    """A cable with a bad contact: never out for long, and each time every reply is cut short"""
+    async with lab(monkeypatch) as it:
+        await it.runs(2)
+        await it.seconds(600)
+        for _ in range(2):
+            it.cluster.away.add(S2)
+            await it.seconds(4)
+            it.cluster.away.clear()
+            await it.seconds(120)
+        assert it.cluster.forms == [SPLIT]
+        it.cluster.away.add(S2)
+        await it.seconds(4)
+        it.cluster.away.clear()
+        await it.until(
+            lambda: it.cluster.forms == [SPLIT, (QWEN, 1)], 60, "whole from there on"
+        )
 
 
 @pytest.mark.parametrize("answers_again", [True, False])
