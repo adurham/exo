@@ -154,6 +154,31 @@ def test_park_restore_roundtrip_bit_exact(tmp_path: Path) -> None:
     assert dropped == conv.offset - pos and conv2.offset == pos
 
 
+def test_tail_boundary_checkpoint_survives_park_restore(tmp_path: Path) -> None:
+    """The seam checkpoint (budget-scheduled tail cut) round-trips through SSD."""
+    body = StubBody()
+    kw: dict[str, Any] = dict(chunk=16, checkpoint_spacing=10**9,
+                              checkpoint_margin=4)
+    store = s_.Dsv41Sessions(body, None, max_seq_len=256, **kw)
+    p1 = np.arange(1, 65, dtype=np.int64)
+    conv = store.get(p1, "conv")
+    conv.prefill(p1)
+    conv.finish(checkpoint=True)
+    tail = 60
+    assert tail in conv.cache.boundaries, conv.cache.boundaries
+
+    d = tmp_path / "tail"
+    assert pk.park_conversation(conv, d) is True
+    restored = pk.restore_conversation(d, body, None, **kw)
+    assert restored is not None
+    assert tail in restored.cache.boundaries, restored.cache.boundaries
+
+    p2 = p1.copy()
+    p2[-2] = 999  # LCP 62 -> rewind to the restored tail boundary
+    r = restored.prefill(p2)
+    assert r.reused_tokens == tail and r.prefill_tokens == 4, r
+
+
 # ---------------------------------------------------------------------------
 # b. growth boundary
 # ---------------------------------------------------------------------------
