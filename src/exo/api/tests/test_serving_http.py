@@ -11,7 +11,8 @@ from typing import cast
 import anyio
 import httpx
 import pytest
-from anyio.abc import TaskGroup
+from anyio.abc import SocketStream, TaskGroup, TaskStatus
+from exo_rs import NodeLink
 from fastapi import FastAPI, Request
 from fastapi.responses import Response, StreamingResponse
 from fastapi.testclient import TestClient
@@ -24,6 +25,7 @@ from exo.api.closes_streams import ClosesStreams, close_with_exchange
 from exo.api.cluster_routes import ClusterRoutes, ClusterRoutesServer
 from exo.api.listening_socket import listen_on_api_port
 from exo.api.serving_client import ServeStream, ServingClient
+from exo.routing.links import Links
 from exo.shared.models.model_cards import ModelId
 from exo.shared.request_errors import NOT_A_MEMBER
 from exo.shared.types.chunks import Chunk, ErrorChunk, TokenChunk
@@ -180,6 +182,60 @@ async def test_closing_the_connection_cancels_the_request_on_every_rank(
             what="dropped on every rank",
         )
         tg.cancel_scope.cancel()
+
+
+async def _hang_up_once(
+    port: int, *, task_status: TaskStatus[None] = anyio.TASK_STATUS_IGNORED
+) -> None:
+    async with (
+        await anyio.create_tcp_listener(
+            local_host="127.0.0.1", local_port=port
+        ) as listener,
+        anyio.create_task_group() as serving,
+    ):
+
+        async def hang_up(call: SocketStream) -> None:
+            serving.cancel_scope.cancel()
+            await call.aclose()
+
+        task_status.started()
+        await listener.serve(hang_up, serving)
+
+
+@pytest.mark.parametrize("link", ["works", "is gone", "hangs up"])
+async def test_a_request_goes_over_the_link_first_and_directly_without_it(
+    monkeypatch: pytest.MonkeyPatch, link: str
+) -> None:
+    """The link's port takes calls for as long as the nodes are linked, a drop included. Once they
+    aren't it is closed, and a call it had taken before ends without an answer."""
+    async with (
+        serving_cluster(2, tokens=20, token_interval=0.001) as cluster,
+        http_server(app_for(cluster, cluster.rank_nodes[0])) as url,
+        anyio.create_task_group() as tg,
+    ):
+        monkeypatch.setattr(
+            shared_serving,
+            "node_urls",
+            through("http://127.0.0.1:1" if link == "works" else url),
+        )
+        port = int(url.rsplit(":", 1)[1]) if link == "works" else free_port()
+        if link == "hangs up":
+            await tg.start(_hang_up_once, port)
+        linked = NodeLink(cluster.rank_nodes[0], True, "lan", 0.0, [], api_port=port)
+        client = ServingClient(
+            API_NODE,
+            api_port=52415,
+            host=None,
+            state=lambda: cluster.state,
+            reachability=cluster.reachability,
+            links=Links(API_NODE, lambda: [linked]),
+        )
+        tg.start_soon(client.run)
+        await anyio.sleep(0.05)
+        chunks = await read(await client.open(cluster.task(), cluster.instance))
+        tg.cancel_scope.cancel()
+        assert len([it for it in chunks if isinstance(it, TokenChunk)]) == 20
+        assert not any(isinstance(chunk, ErrorChunk) for chunk in chunks)
 
 
 async def test_a_device_outside_the_cluster_is_refused() -> None:

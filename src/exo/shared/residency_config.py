@@ -111,7 +111,8 @@ class Timers(_Strict):
     hold_total_s: Seconds = 840.0
     # A replica is added once the home model has been full for this long
     scale_out_after_s: Seconds = 20.0
-    # A guest that can't reach one of its nodes for this long is given up
+    # A model that can't reach one of its nodes for this long is given up. With the link layer
+    # (EXO_LINK_PATHS) a node is out of reach only once that has waited for it already
     node_away_s: Seconds = 15.0
     # At start, how long this node has to show up in the cluster's state before the home model is
     # loaded
@@ -134,6 +135,9 @@ class Timers(_Strict):
     # From split to whole, with nothing having failed yet: the link between its nodes has been
     # gone for this long, and nothing was served since. A short break costs nothing
     link_lost_s: Seconds = 120.0
+    # An alert when the link to another node has not run over its first path for this long
+    # (only with the link layer: EXO_LINK_PATHS)
+    link_off_first_s: Seconds = 60.0
     # How long freed memory has to come back
     memory_return_s: Seconds = 120.0
     # Waits after a failed load: doubled each time, up to the last

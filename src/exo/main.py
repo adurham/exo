@@ -30,6 +30,7 @@ from exo.download.file_server import run_file_server
 from exo.download.transfer import DownloadSettings
 from exo.master.main import Master
 from exo.routing.event_router import EventRouter
+from exo.routing.links import Links
 from exo.routing.membership import Membership
 from exo.routing.router import Router, get_node_zid
 from exo.routing.wire import DEFAULT_CLUSTER_NAME, WIRE_VERSION, build_id
@@ -118,6 +119,7 @@ class Node:
             namespace=args.namespace,
             listen_port=args.zenoh_port,
             discovery_service_port=args.discovery_port,
+            api_port=args.api_port if api_listening_socket is not None else None,
         )
         await router.register_topic(topics.GLOBAL_EVENTS)
         await router.register_topic(topics.LOCAL_EVENTS)
@@ -141,6 +143,7 @@ class Node:
             cluster_events=event_router.receiver(),
         )
         serving_reachability = ServingReachability(node_id, membership)
+        links = Links(node_id, router.links)
 
         logger.info(f"Starting node {node_id}")
 
@@ -168,6 +171,7 @@ class Node:
                 download_command_sender=router.sender(topics.DOWNLOAD_COMMANDS),
                 api_port=args.api_port,
                 reachability=serving_reachability,
+                links=links,
             )
         else:
             worker = None
@@ -186,6 +190,7 @@ class Node:
                 devices_on_other_versions=router.devices_on_other_versions,
                 serving_host=worker.serving if worker is not None else None,
                 serving_reachability=serving_reachability,
+                links=links,
             )
         else:
             api = None

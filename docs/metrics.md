@@ -63,6 +63,18 @@ models-disk stat):
 - `exo_runners{status}` — runner counts bucketed by `RunnerStatus` tag
   (`RunnerIdle`, `RunnerRunning`, `RunnerTerminated`, etc).
 
+### Links between nodes (every node for its own; only with `EXO_LINK_PATHS`)
+
+See [the link between two nodes](control-link.md). `peer` is the other node's name.
+
+- `exo_link_path{peer, path, what}` — for each network the link can run over, `1` or `0`:
+  `what="used"` it runs over it now, `"works"` a connection over it works, `"connected"` both
+  nodes have an address on it.
+- `exo_link_round_trip_seconds{peer, path}` — how long a word takes there and back.
+- `exo_link_number{peer, what}` — `up` (`1` while the two are linked), and since the other
+  node started, `moves` (how often it went over to another network) and `drops` (how often
+  none worked).
+
 ## VictoriaMetrics scrape config
 
 For a `vmagent` or single-node VM, add to `prometheus.yml` / `scrape.yml`:

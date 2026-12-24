@@ -19,7 +19,13 @@ import pytest
 from anyio.abc import TaskGroup
 
 import exo.api.residency.controller as controller_module
-from exo.api.residency.cluster import CannotPlaceError, Cluster, Launch, LaunchError
+from exo.api.residency.cluster import (
+    CannotPlaceError,
+    Cluster,
+    Launch,
+    LaunchError,
+    LinkNow,
+)
 from exo.api.residency.controller import ResidencyController
 from exo.api.residency.journal import Journal
 from exo.api.residency.requests import Lease, RefusedError
@@ -119,6 +125,9 @@ class FakeCluster(Cluster):
         self.now = now
         self.running: dict[DeploymentId, Running] = {}
         self.away: set[NodeId] = set()
+        # There, but not answering at the moment
+        self.mute: set[NodeId] = set()
+        self.linked: dict[NodeId, LinkNow] = {}
         # Runner processes, and when each is gone once its instance was stopped
         self.processes: dict[NodeId, dict[str, float | None]] = {S1: {}, S2: {}}
         # What each holds, while it loads (until then) and afterwards
@@ -280,7 +289,11 @@ class FakeCluster(Cluster):
             )
 
     async def processes_on(self, node: NodeId) -> AbstractSet[str] | None:
-        return None if node in self.away else set(self._alive(node))
+        silent = node in self.away or node in self.mute
+        return None if silent else set(self._alive(node))
+
+    def links(self) -> Mapping[NodeId, LinkNow]:
+        return self.linked
 
     # --- what happens to it ----------------------------------------------------------------
 

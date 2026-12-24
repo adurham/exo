@@ -24,6 +24,7 @@ import httpx
 from anyio import BrokenResourceError, ClosedResourceError, EndOfStream
 from loguru import logger
 
+from exo.routing.links import NO_LINKS, Links
 from exo.routing.membership import Reachability
 from exo.shared import serving
 from exo.shared.model_readiness import (
@@ -70,6 +71,9 @@ KEEPALIVE_EXPIRY: Final = 2.0
 CONNECTION_LIMITS: Final = httpx.Limits(
     max_connections=None, keepalive_expiry=KEEPALIVE_EXPIRY
 )
+# What httpx says of a connection that was closed without an answer. It is the second one if
+# what was sent on it had not been read, as by a link that has just ended (exo.routing.links)
+CLOSED_WITHOUT_ANSWER: Final = (httpx.RemoteProtocolError, httpx.ReadError)
 # A rank's answer to a delivery it can't take because it has no ready runner for the instance
 # (status DECLINED_STATUS, with this header). The only answer that ends the attempts to give a
 # rank a task's cancellation: any other one is tried again.
@@ -84,6 +88,9 @@ DECLINED_HEADER_VALUE: Final = "1"
 # which drops the request on every rank. The wedge bound: a rank that doesn't take a delivery
 # within it hasn't, and this one has had as long to take the cancellation.
 CANCEL_REFUSED_LIMIT: Final = WEDGE_SECONDS
+# How often to look whether the ranks of a request can still work together. One that can't at two
+# looks in a row is ended: an interface can be without its address for a moment
+CABLE_CHECK_INTERVAL: Final = 0.5
 
 
 @final
@@ -175,8 +182,10 @@ class ServingHost:
         # in-process.
         deliver_to: Callable[[NodeId, Delivery], Awaitable[DeliveryOutcome]]
         | None = None,
+        links: Links = NO_LINKS,
     ):
         self.node_id = node_id
+        self._links = links
         self._deliver_to = deliver_to or self._deliver_over_http
         self._state = state
         self._runners = runners
@@ -202,6 +211,7 @@ class ServingHost:
             self._client = client
             async with self._tg as tg:
                 tg.start_soon(self._end_requests_of_unreachable_nodes)
+                tg.start_soon(self._end_requests_without_a_cable)
                 await anyio.sleep_forever()
 
     def open_requests(self) -> list[GenerationTask]:
@@ -279,7 +289,10 @@ class ServingHost:
         ):
             raise RefusalError(DEVICE_DISCONNECTED)
         nodes = list(instance.shard_assignments.node_to_runner)
-        if not all(self._reachability.is_reachable(node) for node in nodes):
+        if (
+            not all(self._reachability.is_reachable(node) for node in nodes)
+            or self._links.cable_out(instance) is not None
+        ):
             raise RefusalError(DEVICE_UNREACHABLE)
         if self._unsettled[instance.instance_id]:
             raise RefusalError(NOT_TAKEN)
@@ -482,7 +495,12 @@ class ServingHost:
     ) -> DeliveryOutcome:
         assert self._client is not None
         body = delivery.model_dump_json()
-        urls = serving.node_urls(self._state(), self.node_id, peer, self._api_port)
+        # Over the link first: whatever becomes of one network, a rank gets its requests, and
+        # their cancellations, for as long as the two nodes are linked
+        urls = [
+            *self._links.api_urls(peer),
+            *serving.node_urls(self._state(), self.node_id, peer, self._api_port),
+        ]
         outcome: DeliveryOutcome = Undelivered("no address answered")
         for url in urls:
             try:
@@ -510,7 +528,7 @@ class ServingHost:
         headers = {"content-type": "application/json"}
         try:
             return await self._client.post(url, content=body, headers=headers)
-        except httpx.RemoteProtocolError:
+        except CLOSED_WITHOUT_ANSWER:
             return await self._client.post(url, content=body, headers=headers)
 
     def end_instance(self, instance_id: InstanceId, error_message: str) -> None:
@@ -533,6 +551,28 @@ class ServingHost:
                         and node_id in instance.shard_assignments.node_to_runner
                     ):
                         entry.end(DEVICE_UNREACHABLE)
+
+    async def _end_requests_without_a_cable(self) -> None:
+        """End the requests of an instance whose ranks can't work together any more, because the
+        cable between them is out. The ranks themselves notice only when they give up waiting
+        for each other, 20 s later on our nodes."""
+        out: set[InstanceId] = set()
+        while True:
+            await anyio.sleep(CABLE_CHECK_INTERVAL)
+            before = out
+            out = set[InstanceId]()
+            for entry in list(self._open.values()):
+                instance = self._state().instances.get(entry.task.instance_id)
+                path = None if instance is None else self._links.cable_out(instance)
+                if instance is None or path is None:
+                    continue
+                out.add(instance.instance_id)
+                if instance.instance_id in before:
+                    logger.warning(
+                        f"Ending request {entry.task.command_id}: {path}, which its "
+                        "ranks work over, has no cable"
+                    )
+                    entry.end(DEVICE_UNREACHABLE)
 
     # --- every rank ------------------------------------------------------------------------
 

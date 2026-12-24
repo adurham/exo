@@ -30,6 +30,7 @@ from pydantic import BaseModel
 
 from exo.api.chat_places import ChatPlaces
 from exo.api.cluster_routes import SERVING_PATH
+from exo.routing.links import NO_LINKS, Links
 from exo.routing.membership import STALL_THRESHOLD, Reachability
 from exo.shared import serving
 from exo.shared.models.model_cards import ModelId
@@ -57,6 +58,7 @@ from exo.shared.types.worker.instances import Instance, InstanceId
 from exo.utils.channels import Receiver, Sender, channel
 from exo.utils.task_group import TaskGroup
 from exo.worker.serving import (
+    CLOSED_WITHOUT_ANSWER,
     CONNECT_TIMEOUT,
     CONNECTION_LIMITS,
     SERVE_PATH,
@@ -144,8 +146,10 @@ class ServingClient:
             AbstractAsyncContextManager[AsyncIterator[ServeFrame | None]],
         ]
         | None = None,
+        links: Links = NO_LINKS,
     ):
         self.node_id = node_id
+        self._links = links
         self._frames_from = frames_from or self._frames_over_http
         self._api_port = api_port
         self._host = host
@@ -214,9 +218,7 @@ class ServingClient:
         if node_id == self.node_id:
             return self._host.runner_tasks() if self._host is not None else {}
         assert self._client is not None
-        for url in serving.node_urls(
-            self._state(), self.node_id, node_id, self._api_port
-        ):
+        for url in self._urls(node_id):
             try:
                 response = await self._client.get(
                     f"{url}{SERVING_PATH}", timeout=CONNECT_TIMEOUT
@@ -234,9 +236,14 @@ class ServingClient:
         target = serving.output_node(instance, images=images)
         if target == self.node_id and self._host is not None:
             return True
-        return bool(
-            serving.node_urls(self._state(), self.node_id, target, self._api_port)
-        )
+        return bool(self._urls(target))
+
+    def _urls(self, node_id: NodeId) -> list[str]:
+        """Where to try to reach a node's API: over the link to it first, then directly"""
+        return [
+            *self._links.api_urls(node_id),
+            *serving.node_urls(self._state(), self.node_id, node_id, self._api_port),
+        ]
 
     async def open(self, task: GenerationTask, instance: Instance) -> ServeStream:
         """Send the request to its instance's output node, and return its stream once every
@@ -350,9 +357,7 @@ class ServingClient:
         assert self._client is not None
         body = request.model_dump_json()
         refusal: RefusalError | None = None
-        for url in serving.node_urls(
-            self._state(), self.node_id, request.target, self._api_port
-        ):
+        for url in self._urls(request.target):
             response = await self._send(request, f"{url}{SERVE_PATH}", body)
             if response is None:
                 continue
@@ -388,7 +393,7 @@ class ServingClient:
         try:
             try:
                 return await self._client.send(outgoing, stream=True)
-            except httpx.RemoteProtocolError:
+            except CLOSED_WITHOUT_ANSWER:
                 logger.info(
                     f"Request {request.task.command_id}: {url} closed the connection "
                     "without answering; sending it again"

@@ -16,6 +16,7 @@ from collections.abc import Mapping
 from dataclasses import dataclass
 from typing import Final, final
 
+from exo_rs import NodeLink
 from prometheus_client import (
     CollectorRegistry,
     Counter,
@@ -379,6 +380,52 @@ def set_residency(numbers: ResidencyNumbers) -> None:
         ),
     ):
         _residency_numbers.labels(what=what).set(value)
+
+
+# adurham fork: the links between the nodes (exo.routing.links)
+_link_paths: Final[Gauge] = Gauge(
+    "exo_link_path",
+    "For each network the link to another node can run over: whether it is used, whether a "
+    "connection over it works, and whether both nodes have an address on it",
+    ["peer", "path", "what"],
+    registry=_registry,
+)
+_link_round_trip: Final[Gauge] = Gauge(
+    "exo_link_round_trip_seconds",
+    "How long a word takes to the other node and back",
+    ["peer", "path"],
+    registry=_registry,
+)
+_link_numbers: Final[Gauge] = Gauge(
+    "exo_link_number",
+    "up: 1 while the two are linked. Since the other node started: moves, how often the link "
+    "went over to another network; drops, how often none worked",
+    ["peer", "what"],
+    registry=_registry,
+)
+
+
+def set_links(links: Mapping[str, NodeLink]) -> None:
+    """`links`: by the name of the node each goes to"""
+    for gauge in (_link_paths, _link_round_trip, _link_numbers):
+        # A node that is gone isn't shown as it last was
+        gauge.clear()
+    for peer, link in links.items():
+        for path in link.paths:
+            for what, value in (
+                ("used", path.name == link.path),
+                ("works", path.works),
+                ("connected", path.here and path.there),
+            ):
+                _link_paths.labels(peer=peer, path=path.name, what=what).set(value)
+            if path.round_trip is not None:
+                _link_round_trip.labels(peer=peer, path=path.name).set(path.round_trip)
+        for what, value in (
+            ("up", link.up),
+            ("moves", link.moves),
+            ("drops", link.drops),
+        ):
+            _link_numbers.labels(peer=peer, what=what).set(value)
 
 
 def set_requests_in_flight(node_id: NodeId, count: int) -> None:

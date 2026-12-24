@@ -199,6 +199,7 @@ from exo.metrics import (
     record_tool_call_parse_failure,
     refresh_cluster_gauges,
     set_is_master,
+    set_links,
     set_requests_in_flight,
     set_residency,
 )
@@ -207,6 +208,7 @@ from exo.metrics import (
 )
 from exo.metrics.metrics import set_up as _metrics_set_up
 from exo.routing.event_router import NodeEventReceiver
+from exo.routing.links import NO_LINKS, Links
 from exo.routing.membership import (
     MembershipReader,
     MembershipView,
@@ -569,6 +571,8 @@ class API:
     # adurham fork: loads and unloads the cluster's models as requests ask for them; None
     # without a residency file
     _residency: ResidencyController | None = None
+    # ... and without the link layer
+    _links: Links = NO_LINKS
 
     def __init__(
         self,
@@ -593,8 +597,11 @@ class API:
         serving_reachability: Reachability | None = None,
         # Which models take turns here, and by what rules; this process's file if not given
         residency: ResidencyConfig | None = None,
+        # This node's links to the others, if they run over the link layer (adurham fork)
+        links: Links = NO_LINKS,
     ) -> None:
         self.state = State()
+        self._links = links
         self._recent_events = RecentEvents()
         self._system_id = SystemId()
         self.command_sender = command_sender
@@ -621,6 +628,7 @@ class API:
             host=serving_host,
             state=lambda: self.state,
             reachability=serving_reachability or membership,
+            links=links,
         )
         # Traces of image requests from this node (EXO_TRACING_ENABLED): each rank's, until all
         # of the request's ranks have sent theirs
@@ -631,7 +639,7 @@ class API:
         if residency is not None:
             self._residency = ResidencyController(
                 residency,
-                ApiCluster(self),
+                ApiCluster(self, links),
                 Journal(EXO_LOG_DIR / "residency.jsonl"),
                 in_flight=self._serving.in_flight,
             )
@@ -844,7 +852,17 @@ class API:
         set_requests_in_flight(self.node_id, len(self._serving.streams()))
         if self._residency is not None:
             set_residency(self._residency.numbers())
+        set_links({self._name_of(link.node): link for link in self._links.all()})
         return Response(content=_render_metrics(), media_type=_METRICS_CONTENT_TYPE)
+
+    def _name_of(self, node_id: str) -> str:
+        """What the user calls a node; its id if two go by the same name"""
+        names = {
+            str(node): identity.friendly_name
+            for node, identity in self.state.node_identities.items()
+        }
+        name = names.get(node_id, node_id)
+        return name if list(names.values()).count(name) < 2 else node_id
 
     def get_membership(self) -> MembershipView:
         """This node's own view of which nodes it can reach now (not the cluster's state: two
@@ -1668,9 +1686,17 @@ class API:
         its membership view (as _reachable_model_readiness has it, which checks the model as a
         whole), and has an address of its output node. An instance on a node it can't reach is
         never tried: that node may accept the connection and never answer."""
-        return instance_is_reachable(
-            self.membership, instance
-        ) and self._serving.routable(instance, images=images)
+        return self._reaches(instance) and self._serving.routable(
+            instance, images=images
+        )
+
+    def _reaches(self, instance: Instance) -> bool:
+        """Whether this node reaches every node of the instance, and nothing shows that they
+        can't work together (adurham fork: a cable between them that is out)"""
+        return (
+            instance_is_reachable(self.membership, instance)
+            and self._links.cable_out(instance) is None
+        )
 
     def _task_for(
         self,
@@ -2043,7 +2069,7 @@ class API:
             instance_id: instance
             for instance_id, instance in self.state.instances.items()
             if instance.shard_assignments.model_id == model_id
-            and not instance_is_reachable(self.membership, instance)
+            and not self._reaches(instance)
         }
         if not cut_off:
             return model_readiness(self.state, model_id)

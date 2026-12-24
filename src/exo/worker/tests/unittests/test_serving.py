@@ -8,8 +8,10 @@ import time
 
 import anyio
 import pytest
+from exo_rs import NodeLink, PathLink
 
 import exo.worker.serving as worker_serving
+from exo.routing.links import Links
 from exo.shared.request_errors import (
     DEVICE_DISCONNECTED,
     DEVICE_UNREACHABLE,
@@ -21,7 +23,7 @@ from exo.shared.request_errors import (
     removal_message,
 )
 from exo.shared.types.chunks import Chunk, ErrorChunk, TokenChunk
-from exo.shared.types.common import NodeId
+from exo.shared.types.common import Host, NodeId
 from exo.shared.types.serving import (
     Accepted,
     Delivery,
@@ -30,7 +32,11 @@ from exo.shared.types.serving import (
     ServeRequest,
 )
 from exo.shared.types.tasks import Shutdown
-from exo.shared.types.worker.instances import InstanceId, InstanceRemovalReason
+from exo.shared.types.worker.instances import (
+    InstanceId,
+    InstanceRemovalReason,
+    MlxRingInstance,
+)
 from exo.shared.types.worker.runners import RunnerFailed, RunnerLoading
 from exo.worker.serving import DeliveryOutcome, RefusalError
 from exo.worker.tests.serving_cluster import ServingCluster, serving_cluster
@@ -496,6 +502,48 @@ def _counting_cancellations(cluster: ServingCluster, node: NodeId) -> list[float
     return sent
 
 
+async def test_a_cable_that_is_out_ends_the_requests_that_need_it() -> None:
+    """The ranks of a request can't finish it then, and would notice only when they give up on
+    each other. One for a moment without its address is no cable that is out."""
+    async with serving_cluster(2, tokens=100_000, token_interval=0.002) as cluster:
+        output, other = cluster.rank_nodes[:2]
+        paths = [PathLink("cable", True, addresses=["10.0.1.2"])]
+        host = cluster.hosts[output]
+        host._links = Links(output, lambda: [NodeLink(other, True, "lan", 0.0, paths)])
+        assert isinstance(cluster.instance, MlxRingInstance)
+        cluster.instance.hosts_by_node[output] = [
+            Host(ip="0.0.0.0", port=1),
+            Host(ip="10.0.1.2", port=1),
+        ]
+        frames: list[ServeFrame | None] = []
+
+        async def ask() -> None:
+            async with contextlib.aclosing(host.serve(request_for(cluster))) as stream:
+                async for frame in stream:
+                    frames.append(frame)
+
+        async with anyio.create_task_group() as tg:
+            tg.start_soon(ask)
+            await anyio.sleep(0.3)
+            # Between two looks
+            paths[0] = PathLink("cable", True, here=False, addresses=["10.0.1.2"])
+            await anyio.sleep(worker_serving.CABLE_CHECK_INTERVAL * 0.9)
+            paths[0] = PathLink("cable", True, addresses=["10.0.1.2"])
+            await anyio.sleep(worker_serving.CABLE_CHECK_INTERVAL * 2)
+            assert not any(isinstance(frame, ErrorChunk) for frame in frames)
+            paths[0] = PathLink("cable", True, here=False, addresses=["10.0.1.2"])
+            with anyio.fail_after(worker_serving.CABLE_CHECK_INTERVAL * 2 + 1):
+                while not isinstance(frames[-1], ErrorChunk):
+                    await anyio.sleep(0.01)
+        ending = frames[-1]
+        assert isinstance(ending, ErrorChunk)
+        assert ending.error_message == DEVICE_UNREACHABLE
+        # And one that comes now is refused, rather than handed to ranks that can't work
+        assert await frames_of(cluster, request_for(cluster, "later")) == [
+            Refused(message=DEVICE_UNREACHABLE)
+        ]
+
+
 async def test_requests_meanwhile_are_refused_without_being_delivered(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
@@ -511,6 +559,9 @@ async def test_requests_meanwhile_are_refused_without_being_delivered(
         for request in later:
             with anyio.fail_after(1):
                 assert await frames_of(cluster, request) == [Refused(message=NOT_TAKEN)]
+        await cluster.settled(
+            lambda: bool(cluster.ranks[0].received), what="the rank read the first one"
+        )
         assert cluster.ranks[0].received == [first.task.task_id]
 
 

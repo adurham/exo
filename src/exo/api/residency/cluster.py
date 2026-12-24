@@ -13,6 +13,7 @@ from exo.api.types import CreateInstanceParams, CreateInstanceResponse
 from exo.api.types import DeleteInstanceResponse as Deleted
 from exo.master.deployments import nodes_with_files
 from exo.master.placement import place_instance
+from exo.routing.links import NO_LINKS, Links
 from exo.routing.membership import (
     Reachability,
     instance_is_reachable,
@@ -43,6 +44,24 @@ class CannotPlaceError(Exception):
 
 class LaunchError(Exception):
     """A launch or a stop the cluster didn't carry out."""
+
+
+@final
+@dataclass(frozen=True)
+class LinkNow:
+    """How the link from this node to another one is doing (exo.routing.links)"""
+
+    # What the user calls the node
+    name: str
+    # The two are linked; a short drop doesn't change that
+    up: bool
+    # The path in use, None while none works; and the one that should be
+    path: str | None
+    first: str
+    # Why the first isn't used, for the user
+    why_not_first: str
+    # The node is gone, though nothing said that its exo stopped
+    lost: bool
 
 
 @final
@@ -87,7 +106,10 @@ class Cluster(Protocol):
         """Ready to serve, on nodes this one reaches now"""
         ...
 
-    def reachable(self, launch: Launch) -> bool: ...
+    def reachable(self, launch: Launch) -> bool:
+        """This node reaches every one of its nodes, and they each other as it needs"""
+        ...
+
     def failure(self, launch: Launch) -> str | None:
         """What a runner of it that failed says"""
         ...
@@ -115,6 +137,10 @@ class Cluster(Protocol):
         """The runners whose process exists there, or None if the node doesn't answer"""
         ...
 
+    def links(self) -> Mapping[NodeId, LinkNow]:
+        """The links to the other nodes; none without the link layer"""
+        ...
+
 
 class _Api(Protocol):
     """What this uses of exo.api.main.API"""
@@ -135,8 +161,9 @@ class _Api(Protocol):
 
 @final
 class ApiCluster(Cluster):
-    def __init__(self, api: _Api) -> None:
+    def __init__(self, api: _Api, links: Links = NO_LINKS) -> None:
         self._api = api
+        self._links = links
 
     @property
     def _state(self) -> State:
@@ -166,8 +193,10 @@ class ApiCluster(Cluster):
         return list(found.values())
 
     def reachable(self, launch: Launch) -> bool:
-        return launch.instance is not None and instance_is_reachable(
-            self._api.membership, launch.instance
+        return (
+            launch.instance is not None
+            and instance_is_reachable(self._api.membership, launch.instance)
+            and self._links.cable_out(launch.instance) is None
         )
 
     def usable(self, launch: Launch) -> bool:
@@ -274,6 +303,9 @@ class ApiCluster(Cluster):
                 f"device(s), not on {model.nodes}"
             )
         _check_coordinator(instance, model.coordinator_prefix)
+        # The nodes report their connections to each other every few seconds only
+        if (path := self._links.cable_out(instance)) is not None:
+            raise CannotPlaceError(f"{path} between the devices has no cable now")
         return instance.with_settings(model.settings)
 
     async def launch(self, instance: Instance) -> DeploymentId:
@@ -297,6 +329,26 @@ class ApiCluster(Cluster):
 
     async def processes_on(self, node: NodeId) -> AbstractSet[str] | None:
         return await self._api.runners_on(node)
+
+    def links(self) -> Mapping[NodeId, LinkNow]:
+        found: dict[NodeId, LinkNow] = {}
+        for link in self._links.all():
+            node, first = NodeId(link.node), link.paths[0]
+            if not first.here:
+                why = f"{self.name_of(self.node_id)} has no address on it"
+            elif not first.there:
+                why = f"{self.name_of(node)} has no address on it"
+            else:
+                why = "nothing comes over it"
+            found[node] = LinkNow(
+                name=self.name_of(node),
+                up=link.up,
+                path=link.path,
+                first=first.name,
+                why_not_first=why,
+                lost=link.ended in ("silent", "given_up"),
+            )
+        return found
 
 
 def _check_coordinator(instance: Instance, prefix: str | None) -> None:

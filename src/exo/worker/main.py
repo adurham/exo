@@ -15,6 +15,7 @@ from exo.routing.event_router import (
     EventRouterClosedResourceError,
     NodeEventReceiver,
 )
+from exo.routing.links import NO_LINKS, Links
 from exo.routing.membership import Reachability
 from exo.shared.apply import apply
 from exo.shared.constants import EXO_MAX_INSTANCE_RETRIES
@@ -117,6 +118,7 @@ class Worker:
         api_port: int,
         # Which nodes this node can reach now (the membership)
         reachability: Reachability,
+        links: Links = NO_LINKS,
     ):
         self.node_id: NodeId = node_id
         self.event_receiver = event_receiver
@@ -138,6 +140,7 @@ class Worker:
             runners=lambda: self.runners,
             reachability=reachability,
             api_port=api_port,
+            links=links,
         )
 
         self._download_backoff: KeyedBackoff[ModelId] = KeyedBackoff(base=0.5, cap=10.0)

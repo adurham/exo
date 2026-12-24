@@ -189,6 +189,11 @@ class ResidencyController:
         self._replica_retry_at = 0.0
         # Since when a device of an instance can't be reached
         self._away_from: dict[DeploymentId, float] = {}
+        # The devices this one is linked to; since when each link hasn't run over its first path,
+        # and those an alert has said that of
+        self._linked: set[NodeId] = set()
+        self._off_first_from: dict[NodeId, float] = {}
+        self._off_first_told: set[NodeId] = set()
         # Nothing new before this: a transition just broke off for a reason nobody foresaw
         self._rest_until = 0.0
         # Why the guest can't be placed at all now, as last looked up
@@ -562,6 +567,49 @@ class ResidencyController:
                 else:
                     short.setdefault(node, now)
 
+    def _note_links(self, now: float) -> None:
+        """Alerts, once for each time it happens: a device that is gone and never said that its
+        exo stops (a game says so), and a link that doesn't run where it should"""
+        links = self._cluster.links()
+        for node, link in links.items():
+            if link.up:
+                self._linked.add(node)
+            elif node in self._linked:
+                self._linked.discard(node)
+                if link.lost:
+                    self.journal.note(
+                        "lost a device",
+                        alert=True,
+                        device=link.name,
+                        why="nothing has come from it over any network",
+                    )
+                else:
+                    self.journal.note("a device's exo has stopped", device=link.name)
+            off = link.up and link.path != link.first
+            if not off:
+                self._off_first_from.pop(node, None)
+                if link.up and node in self._off_first_told:
+                    self._off_first_told.discard(node)
+                    self.journal.note("link back", to=link.name, over=link.path)
+                continue
+            since = self._off_first_from.setdefault(node, now)
+            if (
+                now - since >= self.config.timers.link_off_first_s
+                and node not in self._off_first_told
+            ):
+                self._off_first_told.add(node)
+                self.journal.note(
+                    f"the link doesn't run over {link.first}",
+                    alert=True,
+                    to=link.name,
+                    over=link.path or "nothing",
+                    why=link.why_not_first,
+                )
+        for gone in (self._linked | self._off_first_told) - links.keys():
+            self._linked.discard(gone)
+            self._off_first_told.discard(gone)
+            self._off_first_from.pop(gone, None)
+
     def _note_form(self, now: float) -> None:
         """How the home model runs, for how long"""
         lasts = self.config.timers.split_lasts_s
@@ -905,6 +953,7 @@ class ResidencyController:
             await anyio.sleep(_TICK)
             self.beat_at = self._now()
             try:
+                self._note_links(self._now())
                 self._note_memory()
                 self._note_form(self._now())
                 moving = self.transition
@@ -1738,6 +1787,18 @@ class ResidencyController:
                 "forSeconds": round(now - moving.since, 1),
             },
             "guestProblem": self._guest_problem,
+            "links": [
+                {
+                    "to": link.name,
+                    "up": link.up,
+                    "over": link.path,
+                    "first": link.first,
+                    "whyNotFirst": None
+                    if link.path == link.first
+                    else link.why_not_first,
+                }
+                for link in self._cluster.links().values()
+            ],
             "frozenForSeconds": max(0, round(self._frozen_until - now)),
             "swapsInWindow": len(self._swaps),
             "stuckOn": [self._cluster.name_of(node) for node in self._stuck],
