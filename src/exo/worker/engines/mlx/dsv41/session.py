@@ -66,6 +66,7 @@ __all__ = [
     "TurnOutcome",
     "choose_prefill_step",
     "engine_prefill",
+    "plan_prefill_stop",
 ]
 
 #: Rows of shared prefix required before a resident conversation is reused for a
@@ -265,6 +266,50 @@ def choose_prefill_step(
     return max(1, min(rows, remaining))
 
 
+def plan_prefill_stop(
+    done: int,
+    total: int,
+    step: int,
+    *,
+    tail_margin: int,
+) -> int:
+    """Delta-relative end row of the next prefill chunk, with a seam tail cut.
+
+    Pure policy (no model, no MLX), so the schedule is unit-testable on the CPU.
+    ``done`` rows of this feed are already in the cache, ``total`` is the feed's
+    length and ``step`` the chunk the budget policy chose. Usually the chunk
+    ends at ``min(done + step, total)``. When that would put the feed's final
+    boundary at ``total`` with more than ``tail_margin`` rows since the previous
+    chunk end, the last chunk is split so an INTERMEDIATE boundary lands at or
+    just above ``total - tail_margin`` (inside the margin window, below
+    ``total``). That boundary is where the margin rung can checkpoint just
+    before a prompt's end, so the next turn's 1-3-row BPE-seam undershoot
+    rewinds there instead of to the previous base-step boundary (up to ``step``
+    rows back).
+
+    Two guards keep this free at the edges:
+
+    * a feed no longer than ``tail_margin`` is not split (its start is already a
+      checkpoint within the margin window; the prompt-end checkpoint anchors it);
+    * the penultimate piece is kept at least the prefill floor (128 rows, or
+      ``tail_margin`` when that is smaller) long: if ``total - tail_margin``
+      would be closer than that to ``done``, the cut moves up to
+      ``done + floor``, which still lies inside the margin window.
+
+    The result is deterministic from ``(done, total, step, tail_margin)`` and
+    does not read any rank-local state: every TP rank running the same feed
+    must get the same chunk sizes (shapes cross all_sum collectives).
+    """
+    stop = min(int(done) + int(step), int(total))
+    margin = max(0, int(tail_margin))
+    if margin <= 0 or stop < int(total):
+        return stop
+    remaining = int(total) - int(done)
+    if remaining <= margin:
+        return stop
+    return max(int(total) - margin, int(done) + min(128, margin))
+
+
 def _resolve_transient_budget_bytes(transient_budget_mb: int | None) -> int:
     """Transient budget in bytes: explicit MB wins, else the env, else default."""
     mb = (
@@ -280,6 +325,17 @@ def _resolve_fence_every(fence_every: int | None) -> int:
     if fence_every is None:
         return max(0, _read_int_env(PREFILL_FENCE_EVERY_ENV, DEFAULT_PREFILL_FENCE_EVERY))
     return max(0, int(fence_every))
+
+
+def _resolve_tail_margin(tail_margin: int | None) -> int:
+    """Seam tail margin: explicit from Conversation; unset disables (0).
+
+    Deliberately not env-resolved here: ``Conversation`` owns the single env
+    read (``EXO_DSV41_CHECKPOINT_MARGIN_ROWS``, same value as its margin rung)
+    and passes it explicitly, so a direct driver caller cannot silently apply a
+    second, differently-resolved margin (shapes must match across TP ranks).
+    """
+    return 0 if tail_margin is None else max(0, int(tail_margin))
 
 
 class _LayerProf:
@@ -364,6 +420,7 @@ def engine_prefill(
     long_threshold: int | None = None,
     fence_every: int | None = None,
     transient_budget_bytes: int | None = None,
+    tail_margin: int | None = None,
     last_logit_only: bool = True,
     argmax: bool = False,
     return_taps: bool = False,
@@ -402,6 +459,18 @@ def engine_prefill(
       that row fits ``transient_budget_bytes`` (else
       ``EXO_PREFILL_TRANSIENT_BUDGET_MB``, default 2048 MB) and shrinks to a
       128-row floor as the context grows.
+    * **tail seam boundary** -- on that budget path, when the final chunk would
+      leave no chunk end within ``tail_margin`` rows of the feed's end,
+      :func:`plan_prefill_stop` splits the last chunk so an intermediate chunk
+      ends at or just above ``end - tail_margin``. The margin rung then
+      checkpoints there
+      (instead of only at the prompt end, which the next turn's BPE-seam
+      undershoot sits below). ``tail_margin`` comes explicitly from
+      :class:`Conversation` (its ``checkpoint_margin``, resolved once from
+      ``EXO_DSV41_CHECKPOINT_MARGIN_ROWS``, default 512); unset/0 disables.
+      Callers that pin a fixed ``long_threshold`` (including
+      ``_prefill_planned``'s image-span plan) keep their exact chunk boundaries
+      and skip the cut.
 
     ``taps_out`` collects the per-chunk DSpark taps (the draft window's context
     feed); ``progress`` is ``fn(chunks, rows_done, elapsed_s)`` and doubles as
@@ -451,11 +520,13 @@ def engine_prefill(
     # deployed values were invisible. One line per call is noise-free and makes
     # the live config checkable from the runner log.
     _fence_eff = _resolve_fence_every(fence_every)
+    _tail_eff = _resolve_tail_margin(tail_margin)
     hook_on = bool(_fence_eff > 0 and fence_hook is not None)
     logger.info(
         f"[DSV41] prefill controls: fence_every={_fence_eff} "
         f"transient_budget_mb={budget_bytes // _MBYTES_PER_MB} "
         f"score_row_bytes={_indexer_row_bytes()} "
+        f"tail_margin={_tail_eff} "
         f"fence_hook={'on' if hook_on else 'off'} "
         f"(rows={total}, base={base})"
     )
@@ -516,7 +587,16 @@ def engine_prefill(
                     budget_bytes,
                     row_bytes=_indexer_row_bytes(),
                 )
-            stop = min(done + step, total)
+            if threshold is None and _tail_eff > 0:
+                # Seam tail cut: keep an intermediate boundary tail_margin rows
+                # before the prompt end so the margin rung can checkpoint just
+                # above the next turn's BPE-seam undershoot. Skipped when a
+                # caller pins long_threshold (the image-span / chunk_plan path
+                # in SessionCache._prefill_planned), whose piece boundaries are
+                # load-bearing and must stay exact.
+                stop = plan_prefill_stop(done, total, step, tail_margin=_tail_eff)
+            else:
+                stop = min(done + step, total)
             piece = ids_mx[:, done:stop]
             last = stop == total
             _t0, _g0 = time.perf_counter(), _gn()
@@ -735,6 +815,11 @@ class Conversation:
             engine_prefill,
             fence_every=None,  # None => the driver reads EXO_PREFILL_FENCE_EVERY
             transient_budget_bytes=_resolve_transient_budget_bytes(transient_budget_mb),
+            # Same margin the end-anchored rung uses: the driver cuts a chunk
+            # boundary that many rows before the prompt end so the rung has a
+            # boundary to checkpoint at (before the next turn's seam). Both TP
+            # ranks run the same Conversation config/env, so shapes agree.
+            tail_margin=self._margin,
             fence_hook=fence_hook,
             # Feed each chunk's taps into the draft window as that chunk
             # completes -- the precondition for a mid-prefill checkpoint being a

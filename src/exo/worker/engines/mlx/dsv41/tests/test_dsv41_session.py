@@ -282,6 +282,95 @@ def test_choose_prefill_step_boundary_is_exact():
     assert s_.choose_prefill_step(offset, 10**9, 2048, budget) == 300
 
 
+def test_plan_prefill_stop_cuts_about_margin_before_end():
+    """Production shape: 6363 rows, 4096 base, 512 margin -> boundary at 5851."""
+    done = 0
+    sizes: list[int] = []
+    while done < 6363:
+        stop = s_.plan_prefill_stop(done, 6363, 4096, tail_margin=512)
+        sizes.append(stop - done)
+        done = stop
+    assert sizes == [4096, 1755, 512], sizes
+    # The intermediate boundary is exactly margin rows before the prompt end.
+    assert sum(sizes[:-1]) == 6363 - 512
+    assert sum(sizes) == 6363
+
+
+def test_plan_prefill_stop_edges():
+    """Disabled, remaining<=margin, and tiny-penultimate feeds."""
+    assert s_.plan_prefill_stop(0, 96, 96, tail_margin=0) == 96
+    assert s_.plan_prefill_stop(0, 600, 4096, tail_margin=0) == 600
+    assert s_.plan_prefill_stop(0, 100, 4096, tail_margin=512) == 100
+    assert s_.plan_prefill_stop(0, 512, 4096, tail_margin=512) == 512
+    assert s_.plan_prefill_stop(0, 513, 4096, tail_margin=512) == 128
+    assert s_.plan_prefill_stop(0, 641, 4096, tail_margin=512) == 129
+    # 600 - 512 = 88 < 128 floor: cut moves up to 128, still inside the
+    # margin window [88, 600), avoiding a tiny penultimate shape.
+    assert s_.plan_prefill_stop(0, 600, 4096, tail_margin=512) == 128
+    # 700 - 512 = 188 >= 128: cut exactly at total - margin.
+    assert s_.plan_prefill_stop(0, 700, 4096, tail_margin=512) == 188
+    # Non-final chunks are never touched.
+    assert s_.plan_prefill_stop(0, 32, 16, tail_margin=4) == 16
+    assert s_.plan_prefill_stop(16, 32, 16, tail_margin=4) == 28
+    # Small margin: floor is min(128, margin), never zero progress.
+    assert s_.plan_prefill_stop(16, 22, 16, tail_margin=4) == 20
+    assert s_.plan_prefill_stop(16, 22, 16, tail_margin=4) < 22
+
+
+def test_engine_prefill_tail_cut_adds_one_boundary_and_keeps_base(
+    monkeypatch: pytest.MonkeyPatch,
+):
+    """Only the final chunk is split: earlier chunks stay at base, +1 chunk max."""
+    monkeypatch.delenv("EXO_PREFILL_FENCE_EVERY", raising=False)
+    cut = _FenceModel()
+    s_.engine_prefill(cut, np.arange(96), _OffsetCache(), chunk=32, tail_margin=8)
+    assert cut.rows == [32, 32, 24, 8], cut.rows
+    assert sum(cut.rows) == 96
+
+    uncut = _FenceModel()
+    s_.engine_prefill(uncut, np.arange(96), _OffsetCache(), chunk=32)
+    assert uncut.rows == [32, 32, 32], uncut.rows
+    assert cut.rows[:-2] == uncut.rows[:-1]
+    assert len(cut.rows) == len(uncut.rows) + 1
+
+
+def test_engine_prefill_tail_cut_off_when_budget_step_fits_in_margin(
+    monkeypatch: pytest.MonkeyPatch,
+):
+    """Deep contexts whose budget step <= margin already have near-end boundaries."""
+    monkeypatch.delenv("EXO_PREFILL_FENCE_EVERY", raising=False)
+    budget = 32_000_000  # at offset 2M with row_bytes=1 -> 16 -> floor 128
+    c1, c2 = _OffsetCache(), _OffsetCache()
+    c1.offset = c2.offset = 2_000_000
+    cut, uncut = _FenceModel(), _FenceModel()
+    s_.engine_prefill(cut, np.arange(1000), c1, chunk=2048,
+                      transient_budget_bytes=budget, tail_margin=512)
+    s_.engine_prefill(uncut, np.arange(1000), c2, chunk=2048,
+                      transient_budget_bytes=budget, tail_margin=0)
+    assert cut.rows == uncut.rows, cut.rows
+    assert all(r <= 128 for r in cut.rows[:-1])  # floor-pinned deep schedule
+    assert sum(cut.rows) == 1000
+
+
+def test_engine_prefill_tail_cut_schedule_is_rank_deterministic(
+    monkeypatch: pytest.MonkeyPatch,
+):
+    """Same inputs => same chunk shapes on every rank (TP all_sum agreement)."""
+    monkeypatch.delenv("EXO_PREFILL_FENCE_EVERY", raising=False)
+    runs: list[list[int]] = []
+    for _ in range(2):
+        cache = _OffsetCache()
+        cache.offset = 4000
+        model = _FenceModel()
+        s_.engine_prefill(model, np.arange(3000), cache, chunk=2048,
+                          tail_margin=512)
+        runs.append(model.rows)
+    assert runs[0] == runs[1], runs
+    assert sum(runs[0]) == 3000
+    assert runs[0][-1] == 512
+    assert sum(runs[0][:-1]) == 3000 - 512
+
+
 class _OffsetCache:
     """Minimal cache stub: ``engine_prefill`` only reads/writes ``offset``."""
 

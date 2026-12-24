@@ -491,3 +491,138 @@ def test_refeed_after_rewind_reproduces_tokens_and_offset() -> None:
     assert set(conv._anchor_at) <= live, (sorted(conv._anchor_at), sorted(live))
     conv.prefill(tail)
     assert conv.offset == len(tail)
+
+
+# ---------------------------------------------------------------------------
+# (9) tail seam boundary (budget-scheduled path: the production path)
+# ---------------------------------------------------------------------------
+
+
+def _prod_store(body: Any, head: Any | None = None, **kw: Any) -> s_.Dsv41Sessions:
+    """Store with the production scheduling branch (long_threshold=None)."""
+    return s_.Dsv41Sessions(
+        body,
+        head,
+        max_seq_len=kw.pop("max_seq_len", 1024),
+        chunk=kw.pop("chunk", 16),
+        checkpoint_spacing=kw.pop("checkpoint_spacing", 10**9),
+        checkpoint_margin=kw.pop("checkpoint_margin", 4),
+        **kw,
+    )
+
+
+def test_seam_refeed_bounded_by_margin_production_shape() -> None:
+    """The reported 6363-token chat: the seam must rewind to 5851, not 4096."""
+    store = _prod_store(
+        StubBody(), max_seq_len=7000, chunk=4096, checkpoint_spacing=1024,
+        checkpoint_margin=512
+    )
+    p1 = np.arange(1, 6364, dtype=np.int64)
+    conv = store.get(p1, "conv")
+    r1 = conv.prefill(p1)
+    assert r1.prefill_tokens == 6363
+    # The old grid gave only 4096 and the prompt end 6363 (the measured bug).
+    assert 4096 in conv.cache.boundaries, conv.cache.boundaries
+    assert 6363 - 512 in conv.cache.boundaries, conv.cache.boundaries
+
+    # The next turn's prompt matches 6347 rows (a 16-row seam undershoot).
+    p2 = p1.copy()
+    p2[6347:] = np.arange(9000, 9016, dtype=np.int64)
+    r2 = conv.prefill(p2)
+    assert r2.reused_tokens == 6363 - 512, r2
+    assert r2.prefill_tokens == 512, r2
+
+
+def test_tail_boundary_turns_base_step_undershoot_into_margin_refeed() -> None:
+    """Scaled analog: a seam below the prompt end reuses from end - margin."""
+    store = _prod_store(StubBody(), max_seq_len=128, chunk=16, checkpoint_margin=4)
+    p1 = np.arange(1, 33, dtype=np.int64)
+    conv = store.get(p1, "conv")
+    conv.prefill(p1)
+    assert 28 in conv.cache.boundaries, conv.cache.boundaries
+
+    p2 = p1.copy()
+    p2[-2] = 999  # LCP 30: two rows below the prompt end
+    r = conv.prefill(p2)
+    assert r.reused_tokens == 28 and r.prefill_tokens == 4, r
+    assert r.prefill_tokens == 4, "without the tail boundary this would refeed 16"
+
+
+def test_tail_boundary_checkpoint_keeps_draft_lockstep() -> None:
+    """The tail checkpoint is a consistent (body, draft) pair and survives rewind."""
+    body = _draft_body()
+    store = _prod_store(body, StubHead(), max_seq_len=256, chunk=16,
+                        checkpoint_margin=4)
+    p1 = np.arange(1, 65, dtype=np.int64)
+    conv = store.get(p1, "conv")
+    conv.prefill(p1)
+    tail = 60
+    assert tail in conv.cache.boundaries, conv.cache.boundaries
+    saved = conv._draft_snaps.get(tail)
+    assert saved is not None and all(n == tail for _kv, n in saved), saved
+    assert conv.draft_ctx() == conv.offset == 64
+
+    p2 = p1.copy()
+    p2[-2] = 999  # LCP 62 -> rewind to the tail boundary at 60
+    r = conv.prefill(p2)
+    assert r.reused_tokens == 60 and r.prefill_tokens == 4, r
+    assert conv.draft_ctx() == conv.offset == 64
+
+
+def test_pinned_chunk_plan_skips_tail_cut() -> None:
+    """chunk_plan (image spans / planned replays) keeps its exact boundaries."""
+    store = _prod_store(StubBody(), max_seq_len=256, chunk=32, checkpoint_margin=8)
+    p = np.arange(1, 65, dtype=np.int64)
+    conv = store.get(p, "conv")
+    conv.prefill(p, chunk_plan=[32, 32])
+    assert conv.cache.boundaries == [0, 64], conv.cache.boundaries
+
+
+def test_tail_boundary_does_not_stop_the_grid_ladder() -> None:
+    """Off-grid tail starts do not freeze the distance-based grid ladder."""
+    store = _prod_store(StubBody(), max_seq_len=256, chunk=16,
+                        checkpoint_spacing=24, checkpoint_margin=4)
+    p1 = np.arange(1, 43, dtype=np.int64)  # total 42: cut at 38, grid at 32
+    conv = store.get(p1, "conv")
+    conv.prefill(p1)
+    assert {32, 38, 42} <= set(conv.cache.boundaries), conv.cache.boundaries
+    assert 32 % 24 != 0, "grid rung 32 is not a modulo-24 boundary"
+
+    # Turn 2 grows 42 -> 101 from offset 42: distance-based grid fires at 74
+    # (also not a multiple of 24) and the tail rung lands at 97.
+    p2 = np.concatenate([p1, np.arange(500, 559, dtype=np.int64)])
+    r2 = conv.prefill(p2)
+    assert r2.prefill_tokens == 59, r2
+    assert {74, 97, 101} <= set(conv.cache.boundaries), conv.cache.boundaries
+    assert 74 % 24 != 0
+
+
+def test_tail_boundary_band_cuts_at_floor_position_end_to_end() -> None:
+    """In the margin..margin+128 band the rung is done+floor, not total-margin."""
+    store = _prod_store(StubBody(), max_seq_len=256, chunk=16, checkpoint_margin=4)
+    p1 = np.arange(1, 7, dtype=np.int64)  # total 6, margin 4 -> cut at 4, not 2
+    conv = store.get(p1, "conv")
+    conv.prefill(p1)
+    assert conv.cache.boundaries == [0, 4, 6], conv.cache.boundaries
+
+    p2 = p1.copy()
+    p2[-1] = 999  # LCP 5 -> rewinds to the actual rung at 4
+    r = conv.prefill(p2)
+    assert r.reused_tokens == 4 and r.prefill_tokens == 2, r
+
+
+def test_margin_rung_is_latched_when_margin_exceeds_chunk() -> None:
+    """margin > chunk: rung snapshots only the first chunk end past total-margin."""
+    store = _prod_store(StubBody(), max_seq_len=256, chunk=16,
+                        checkpoint_margin=40)
+    p = np.arange(1, 101, dtype=np.int64)  # chunks 16,...,100; first end>=60 is 64
+    conv = store.get(p, "conv")
+    conv.prefill(p)
+    assert conv.cache.boundaries == [0, 64, 100], conv.cache.boundaries
+
+
+def test_checkpoint_margin_reaches_engine_prefill() -> None:
+    """Conversation forwards its margin to the driver as tail_margin."""
+    store = _prod_store(StubBody(), checkpoint_margin=7)
+    conv = store.get(list(range(1, 33)), "conv")
+    assert conv.cache._prefill.keywords["tail_margin"] == 7
