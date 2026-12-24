@@ -92,7 +92,7 @@ mlx = [
 # (src/exo/shared/tests/test_submodule_lock_pin_alignment.py checks it): start_cluster.sh installs
 # the submodule, CI what uv.lock says. To move it: change the rev here, check that commit out in
 # mlx-lm/, then `uv lock --upgrade-package mlx-lm`.
-mlx-lm = { git = "https://github.com/adurham/mlx-lm.git", rev = "65d3072105b1a7b19a361396a69fc4a5ee75b31b" }
+mlx-lm = { git = "https://github.com/adurham/mlx-lm.git", rev = "b7d759e92d18654d61f5898e2c10f0e79191407d" }
 mflux = { git = "https://github.com/evanev7/mflux", branch = "exo2" }
 torch = [
   { index = "pytorch-cpu", marker = "sys_platform == 'linux' and extra == 'mlx-cpu' and extra != 'mlx-cuda13' and extra != 'mlx-cuda12'" },
