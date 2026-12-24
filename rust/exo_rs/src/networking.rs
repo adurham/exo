@@ -5,6 +5,7 @@ use std::time::{Instant, SystemTime, UNIX_EPOCH};
 use crate::ext::{ByteArrayExt as _, FutureExt, PyErrExt as _};
 use crate::ext::{ResultExt as _, TokioMpscSenderExt as _};
 use futures_lite::{Stream, StreamExt as _};
+use networking::link::{Link, NodeLink, PathLink, Why};
 use networking::membership::{
     GRACE, Member, MemberState, Quorum, Reason, SPLIT_HOLD, STALL_THRESHOLD, Snapshot,
     WEDGE_TIMEOUT,
@@ -29,6 +30,148 @@ pub struct PyNetworkingHandle {
     pub swarm: Arc<Mutex<Pin<Box<dyn Stream<Item = FromSwarm> + Send>>>>,
     members: Members,
     pub other_versions: OtherVersions,
+    link: Option<Link>,
+}
+
+/// One of the paths between this node and another: a network both may be on
+#[gen_stub_pyclass]
+#[pyclass(name = "PathLink", frozen, get_all, from_py_object)]
+#[derive(Debug, Clone)]
+pub struct PyPathLink {
+    name: String,
+    /// A connection over it works
+    works: bool,
+    /// This node has an address on it. Without a cable, or with the interface off, it has none.
+    here: bool,
+    /// ... and the other node says that it has one
+    there: bool,
+    /// This node's interface on it, the latest it had
+    interface: Option<String>,
+    /// The other node's addresses on it, the latest it had
+    addresses: Vec<String>,
+    /// How long a word takes there and back, in seconds
+    round_trip: Option<f64>,
+}
+
+#[gen_stub_pymethods]
+#[pymethods]
+impl PyPathLink {
+    #[new]
+    #[pyo3(signature = (name, works, here=true, there=true, interface=None, addresses=Vec::new(), round_trip=None))]
+    fn new(
+        name: String,
+        works: bool,
+        here: bool,
+        there: bool,
+        interface: Option<String>,
+        addresses: Vec<String>,
+        round_trip: Option<f64>,
+    ) -> Self {
+        Self {
+            name,
+            works,
+            here,
+            there,
+            interface,
+            addresses,
+            round_trip,
+        }
+    }
+}
+
+impl From<PathLink> for PyPathLink {
+    fn from(path: PathLink) -> Self {
+        Self {
+            name: path.name,
+            works: path.works,
+            here: path.here,
+            there: path.there,
+            interface: path.interface,
+            addresses: path.addresses.iter().map(ToString::to_string).collect(),
+            round_trip: path.round_trip.map(|time| time.as_secs_f64()),
+        }
+    }
+}
+
+/// How the link to a node is doing (see rust/networking/src/link)
+#[gen_stub_pyclass]
+#[pyclass(name = "NodeLink", frozen, get_all, from_py_object)]
+#[derive(Debug, Clone)]
+pub struct PyNodeLink {
+    node: String,
+    /// The two are linked: what runs between them waits out a drop
+    up: bool,
+    /// The name of the path in use; None while no connection works
+    path: Option<String>,
+    /// Since when, in seconds since the Unix epoch
+    since: f64,
+    /// Every path, the best first
+    paths: Vec<PyPathLink>,
+    /// The port of this machine's loopback at which the other node's API is reached over the link
+    api_port: Option<u16>,
+    /// How often it went over to another path
+    moves: u64,
+    /// How often no connection worked
+    drops: u64,
+    /// Why the two aren't linked any more: "silent" (nothing was heard for the grace),
+    /// "stopped" (exo there has), "replaced" (another exo is there now), or "given_up" (the
+    /// other node gave it up first). None while they are, and before they first were.
+    ended: Option<String>,
+}
+
+#[gen_stub_pymethods]
+#[pymethods]
+impl PyNodeLink {
+    #[new]
+    #[pyo3(signature = (node, up, path, since, paths, api_port=None, moves=0, drops=0, ended=None))]
+    #[allow(clippy::too_many_arguments)]
+    fn new(
+        node: String,
+        up: bool,
+        path: Option<String>,
+        since: f64,
+        paths: Vec<PyPathLink>,
+        api_port: Option<u16>,
+        moves: u64,
+        drops: u64,
+        ended: Option<String>,
+    ) -> Self {
+        Self {
+            node,
+            up,
+            path,
+            since,
+            paths,
+            api_port,
+            moves,
+            drops,
+            ended,
+        }
+    }
+}
+
+impl From<NodeLink> for PyNodeLink {
+    fn from(link: NodeLink) -> Self {
+        Self {
+            node: link.node.to_string(),
+            up: link.up,
+            path: link.path,
+            since: timestamp(link.since),
+            paths: link.paths.into_iter().map(PyPathLink::from).collect(),
+            api_port: link.api_port,
+            moves: link.moves,
+            drops: link.drops,
+            ended: link.ended.map(|why| {
+                match why {
+                    Why::Silent => "silent",
+                    Why::Stopped => "stopped",
+                    Why::Replaced => "replaced",
+                    Why::GivenUp => "given_up",
+                }
+                .to_owned()
+            }),
+        }
+    }
 }
 
 /// A node's state as this node sees it
@@ -241,12 +384,14 @@ impl PyNetworkingHandle {
     pub fn from_session(session: Session) -> Self {
         let (to_swarm, from_client) = mpsc::channel(1024);
         let other_versions = session.other_versions.clone();
+        let link = session.link.clone();
         let swarm = Swarm::new(session, from_client);
         PyNetworkingHandle {
             members: swarm.members(),
             swarm: Arc::new(Mutex::new(swarm.into_stream())),
             to_swarm,
             other_versions,
+            link,
         }
     }
 }
@@ -263,8 +408,13 @@ impl PyNetworkingHandle {
     /// Starts this node's networking. It connects only to nodes with the same `namespace`,
     /// `wire_version` and `build_id`. Exos from before wire versions are recognised under
     /// `namespace`, and under `pre_gate_namespace` if given.
+    ///
+    /// With `EXO_LINK_PATHS` set (see rust/networking/src/link) its connections run over the
+    /// link layer, and other nodes reach this one's API, at `api_port`, over it, too. A setting
+    /// that can't be used is an error.
     #[staticmethod]
-    #[pyo3(signature = (identity, namespace, wire_version, build_id, pre_gate_namespace, listen_port, discovery_service_port))]
+    #[pyo3(signature = (identity, namespace, wire_version, build_id, pre_gate_namespace, listen_port, discovery_service_port, api_port=None))]
+    #[allow(clippy::too_many_arguments)]
     pub fn new(
         py: Python<'_>,
         identity: &str,
@@ -274,6 +424,7 @@ impl PyNetworkingHandle {
         pre_gate_namespace: Option<&str>,
         listen_port: u16,
         discovery_service_port: u16,
+        api_port: Option<u16>,
     ) -> PyResult<PyNetworkingHandle> {
         let wire_version = u16::try_from(wire_version).map_err(|_| {
             PyValueError::new_err(format!(
@@ -307,17 +458,28 @@ impl PyNetworkingHandle {
                     from_client,
                     listen_port,
                     discovery_service_port,
+                    api_port,
                 ))
             })
             .pyerr()?;
 
         let other_versions = swarm.other_versions();
+        let link = swarm.link();
         Ok(PyNetworkingHandle {
             members: swarm.members(),
             swarm: Arc::new(Mutex::new(swarm.into_stream())),
             to_swarm,
             other_versions,
+            link,
         })
+    }
+
+    /// How the link to every other node is doing now; None without the link layer
+    pub fn links(&self, py: Python<'_>) -> Option<Vec<PyNodeLink>> {
+        // Read without the GIL, like `members`: the link layer's task may hold the lock
+        let link = self.link.as_ref()?;
+        let links = py.detach(|| link.links());
+        Some(links.into_iter().map(PyNodeLink::from).collect())
     }
 
     /// This node's view of the cluster right now: every node it knows of, and the quorum read
@@ -488,6 +650,8 @@ pub fn networking_submodule(m: &Bound<'_, PyModule>) -> PyResult<()> {
     m.add_class::<PyQuorum>()?;
     m.add_class::<PyMember>()?;
     m.add_class::<PyMembershipSnapshot>()?;
+    m.add_class::<PyNodeLink>()?;
+    m.add_class::<PyPathLink>()?;
 
     Ok(())
 }

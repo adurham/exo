@@ -1913,6 +1913,7 @@ dependencies = [
  "async-stream",
  "blake3",
  "bytemuck",
+ "bytes",
  "env_logger",
  "futures-lite",
  "libc",

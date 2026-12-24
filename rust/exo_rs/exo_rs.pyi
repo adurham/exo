@@ -14,6 +14,8 @@ __all__ = [
     "MemberState",
     "MembershipSnapshot",
     "NetworkingHandle",
+    "NodeLink",
+    "PathLink",
     "Pidfile",
     "PidfileError",
     "Quorum",
@@ -107,11 +109,19 @@ class MembershipSnapshot:
 @typing.final
 class NetworkingHandle:
     @staticmethod
-    def new(identity: builtins.str, namespace: builtins.str, wire_version: builtins.int, build_id: builtins.str, pre_gate_namespace: typing.Optional[builtins.str], listen_port: builtins.int, discovery_service_port: builtins.int) -> NetworkingHandle:
+    def new(identity: builtins.str, namespace: builtins.str, wire_version: builtins.int, build_id: builtins.str, pre_gate_namespace: typing.Optional[builtins.str], listen_port: builtins.int, discovery_service_port: builtins.int, api_port: typing.Optional[builtins.int] = None) -> NetworkingHandle:
         r"""
         Starts this node's networking. It connects only to nodes with the same `namespace`,
         `wire_version` and `build_id`. Exos from before wire versions are recognised under
         `namespace`, and under `pre_gate_namespace` if given.
+        
+        With `EXO_LINK_PATHS` set (see rust/networking/src/link) its connections run over the
+        link layer, and other nodes reach this one's API, at `api_port`, over it, too. A setting
+        that can't be used is an error.
+        """
+    def links(self) -> typing.Optional[builtins.list[NodeLink]]:
+        r"""
+        How the link to every other node is doing now; None without the link layer
         """
     def members(self) -> MembershipSnapshot:
         r"""
@@ -160,6 +170,96 @@ class NetworkingHandle:
         
         If no peers are found that subscribe to this topic, throws `NoPeersSubscribedToTopicError` exception.
         """
+
+@typing.final
+class NodeLink:
+    r"""
+    How the link to a node is doing (see rust/networking/src/link)
+    """
+    @property
+    def node(self) -> builtins.str: ...
+    @property
+    def up(self) -> builtins.bool:
+        r"""
+        The two are linked: what runs between them waits out a drop
+        """
+    @property
+    def path(self) -> typing.Optional[builtins.str]:
+        r"""
+        The name of the path in use; None while no connection works
+        """
+    @property
+    def since(self) -> builtins.float:
+        r"""
+        Since when, in seconds since the Unix epoch
+        """
+    @property
+    def paths(self) -> builtins.list[PathLink]:
+        r"""
+        Every path, the best first
+        """
+    @property
+    def api_port(self) -> typing.Optional[builtins.int]:
+        r"""
+        The port of this machine's loopback at which the other node's API is reached over the link
+        """
+    @property
+    def moves(self) -> builtins.int:
+        r"""
+        How often it went over to another path
+        """
+    @property
+    def drops(self) -> builtins.int:
+        r"""
+        How often no connection worked
+        """
+    @property
+    def ended(self) -> typing.Optional[builtins.str]:
+        r"""
+        Why the two aren't linked any more: "silent" (nothing was heard for the grace),
+        "stopped" (exo there has), "replaced" (another exo is there now), or "given_up" (the
+        other node gave it up first). None while they are, and before they first were.
+        """
+    def __new__(cls, node: builtins.str, up: builtins.bool, path: typing.Optional[builtins.str], since: builtins.float, paths: typing.Sequence[PathLink], api_port: typing.Optional[builtins.int] = None, moves: builtins.int = 0, drops: builtins.int = 0, ended: typing.Optional[builtins.str] = None) -> NodeLink: ...
+
+@typing.final
+class PathLink:
+    r"""
+    One of the paths between this node and another: a network both may be on
+    """
+    @property
+    def name(self) -> builtins.str: ...
+    @property
+    def works(self) -> builtins.bool:
+        r"""
+        A connection over it works
+        """
+    @property
+    def here(self) -> builtins.bool:
+        r"""
+        This node has an address on it. Without a cable, or with the interface off, it has none.
+        """
+    @property
+    def there(self) -> builtins.bool:
+        r"""
+        ... and the other node says that it has one
+        """
+    @property
+    def interface(self) -> typing.Optional[builtins.str]:
+        r"""
+        This node's interface on it, the latest it had
+        """
+    @property
+    def addresses(self) -> builtins.list[builtins.str]:
+        r"""
+        The other node's addresses on it, the latest it had
+        """
+    @property
+    def round_trip(self) -> typing.Optional[builtins.float]:
+        r"""
+        How long a word takes there and back, in seconds
+        """
+    def __new__(cls, name: builtins.str, works: builtins.bool, here: builtins.bool = True, there: builtins.bool = True, interface: typing.Optional[builtins.str] = None, addresses: typing.Sequence[builtins.str] = [], round_trip: typing.Optional[builtins.float] = None) -> PathLink: ...
 
 @typing.final
 class Pidfile:

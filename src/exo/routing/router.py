@@ -16,6 +16,7 @@ from exo_rs import (
     FromSwarm,
     MembershipSnapshot,
     NetworkingHandle,
+    NodeLink,
 )
 from loguru import logger
 
@@ -157,9 +158,11 @@ class Router:
         discovery_service_port: int,
         wire_version: int = WIRE_VERSION,
         build: str | None = None,
+        api_port: int | None = None,
     ) -> "Router":
         """Networking that connects only to nodes with the same namespace, wire version and
-        build (this node's, unless given)."""
+        build (this node's, unless given). `api_port`: this node's API, which the other nodes
+        reach over the link layer, if EXO_LINK_PATHS turns that on."""
         return cls(
             handle=NetworkingHandle.new(
                 identity,
@@ -170,6 +173,7 @@ class Router:
                 __version__ if namespace == DEFAULT_CLUSTER_NAME else None,
                 listen_port,
                 discovery_service_port,
+                api_port,
             )
         )
 
@@ -248,6 +252,10 @@ class Router:
     def members(self) -> MembershipSnapshot:
         """This node's view of the cluster's membership now, from the networking layer"""
         return self._net.members()
+
+    def links(self) -> list[NodeLink] | None:
+        """How the link to every other node is doing now; None without the link layer"""
+        return self._net.links()
 
     def heard_from(self, node: NodeId) -> None:
         """Tells the networking layer's membership that exo on `node` reported"""

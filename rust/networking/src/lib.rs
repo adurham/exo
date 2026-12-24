@@ -1,14 +1,17 @@
 use std::sync::Arc;
 
+use tokio::sync::mpsc;
 use tokio::task::JoinHandle;
 use zenoh::{Result, Session as ZSession, config::Locator};
 
 pub use zenoh::{Config, config::ZenohId};
 
 use crate::discovery::Discovery;
+use crate::link::{CallZenoh, Link, LinkConfig};
 use crate::wire::{ClusterKey, OtherVersions};
 
 pub mod discovery;
+pub mod link;
 pub mod membership;
 pub mod swarm;
 pub mod wire;
@@ -94,26 +97,66 @@ pub fn cfg(identity: &str, listen_port: u16) -> Result<zenoh::Config> {
     Ok(cfg)
 }
 
+/// What a node's connections to the others run over, instead of zenoh's own (see `link`)
+pub struct OverLink {
+    pub config: LinkConfig,
+    /// This node's API, which the others may call over it
+    pub api_port: Option<u16>,
+}
+
 /// Opens this node's session. It connects only to nodes with the same `namespace`,
 /// `wire_version` (exo's WIRE_VERSION) and `build_id`: see `wire`. Exos from before wire
 /// versions are recognised under `namespace`, and under `pre_gate_namespace` if given.
+#[allow(clippy::too_many_arguments)]
 pub async fn open(
-    cfg: zenoh::Config,
+    mut cfg: zenoh::Config,
     namespace: &str,
     wire_version: u16,
     build_id: &str,
     pre_gate_namespace: Option<&str>,
     listen_port: u16,
     discovery_service_port: u16,
+    over: Option<OverLink>,
 ) -> Result<Session> {
     assert!(listen_port != 0, "must used defined listen port");
-    let cluster = ClusterKey::new(namespace, wire_version, build_id, pre_gate_namespace);
+    let build_id = match &over {
+        Some(_) => format!("{build_id}{}", link::BUILD_SUFFIX),
+        None => build_id.to_owned(),
+    };
+    let cluster = ClusterKey::new(namespace, wire_version, &build_id, pre_gate_namespace);
+    if let Some(over) = &over {
+        link::set_up_zenoh(&mut cfg, over.config.grace)?;
+    }
     let other_versions = OtherVersions::default();
     let mut runtime = zenoh::internal::runtime::RuntimeBuilder::new(cfg)
         .build()
         .await?;
     let z = zenoh::session::init(runtime.clone().into()).await?;
     runtime.start().await?;
+    let link = match over {
+        Some(over) => {
+            let zenoh = runtime
+                .get_locators()
+                .iter()
+                .find_map(|locator| loopback_port(locator.as_str()))
+                .ok_or("zenoh doesn't listen on the loopback")?;
+            let (call_zenoh, calls) = mpsc::unbounded_channel();
+            tokio::spawn(connect_zenoh(runtime.clone(), calls));
+            Some(Link::start(
+                link::Settings {
+                    own: z.zid(),
+                    cluster: cluster.hash(),
+                    config: over.config,
+                    port: listen_port,
+                    zenoh,
+                    api: over.api_port,
+                },
+                call_zenoh,
+            )?)
+        }
+        None => None,
+    };
+    let discovered_by = link.clone();
     let mut discovery = Discovery::new(
         z.zid(),
         cluster,
@@ -129,6 +172,11 @@ pub async fn open(
             }) else {
                 continue;
             };
+
+            if let Some(link) = &discovered_by {
+                link.heard(discovered.zid, discovered.addr);
+                continue;
+            }
 
             if discovered.zid > runtime.zid() {
                 log::debug!("not connecting to peer with greater zid");
@@ -167,8 +215,29 @@ pub async fn open(
     Ok(Session {
         z,
         other_versions,
+        link,
         _jh,
     })
+}
+
+fn loopback_port(locator: &str) -> Option<u16> {
+    let address: std::net::SocketAddr = locator.strip_prefix("tcp/")?.parse().ok()?;
+    address.ip().is_loopback().then(|| address.port())
+}
+
+/// Has zenoh connect to each node the link layer names, at this machine's end of the link
+async fn connect_zenoh(
+    runtime: zenoh::internal::runtime::Runtime,
+    mut calls: mpsc::UnboundedReceiver<CallZenoh>,
+) {
+    while let Some(CallZenoh { node, port }) = calls.recv().await {
+        let Ok(locator) = Locator::new("tcp", format!("127.0.0.1:{port}"), "") else {
+            continue;
+        };
+        // zenoh ignores a call to a node it is connected or connecting to
+        let runtime = runtime.clone();
+        tokio::spawn(async move { runtime.connect_peer(&node.into(), &[locator]).await });
+    }
 }
 
 struct AbortOnDrop(JoinHandle<()>);
@@ -184,6 +253,8 @@ pub struct Session {
     /// Devices discovery hears in this namespace that can't join: another wire version or
     /// build, or an exo from before wire versions.
     pub other_versions: OtherVersions,
+    /// The link layer, if this node's connections run over it
+    pub link: Option<Link>,
     _jh: Arc<AbortOnDrop>,
 }
 
@@ -201,6 +272,28 @@ mod tests {
             membership::LEASE.as_millis(),
             "zenoh's lease, in ms"
         );
+    }
+
+    /// Over the link layer zenoh talks to its own machine only, and waits longer than the grace:
+    /// the link layer decides when a node is lost
+    #[test]
+    fn zenoh_over_the_link_layer_waits_out_a_drop() {
+        let mut cfg = cfg("1f", 52414).expect("config");
+        let grace = std::time::Duration::from_secs(20);
+        link::set_up_zenoh(&mut cfg, grace).expect("valid settings");
+        let listens = cfg.get_json("listen/endpoints").expect("a key");
+        assert_eq!(listens, "[\"tcp/127.0.0.1:0\"]");
+        let tx = cfg.transport().link().tx();
+        assert!(u128::from(*tx.lease()) > grace.as_millis());
+        let block = *tx.queue().congestion_control().block().wait_before_close();
+        assert!(u128::try_from(block).expect("a time") > grace.as_micros());
+    }
+
+    #[test]
+    fn finds_zenohs_port() {
+        assert_eq!(loopback_port("tcp/127.0.0.1:4711"), Some(4711));
+        assert_eq!(loopback_port("tcp/10.0.0.1:4711"), None);
+        assert_eq!(loopback_port("udp/127.0.0.1:4711"), None);
     }
 
     /// exo uses zenoh for pub/sub and liveliness only. A plugin marked required that fails to

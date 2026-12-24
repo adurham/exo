@@ -5,6 +5,7 @@ edition.workspace = true
 
 [dependencies]
 async-stream.workspace = true
+bytes.workspace = true
 futures-lite.workspace = true
 netwatcher = { workspace = true, features = ["tokio"] }
 parking_lot.workspace = true

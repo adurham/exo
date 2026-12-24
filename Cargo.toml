@@ -36,6 +36,7 @@ extend = "1.2"
 delegate = "0.13"
 
 # Utility dependencies
+bytes = "1.11"
 nix = "0.31"
 libc = "0.2"
 

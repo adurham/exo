@@ -143,6 +143,11 @@ impl Swarm {
         self.session.other_versions.clone()
     }
 
+    /// The link layer, if this node's connections run over it
+    pub fn link(&self) -> Option<crate::link::Link> {
+        self.session.link.clone()
+    }
+
     pub fn into_stream(self) -> Pin<Box<dyn Stream<Item = FromSwarm> + Send>> {
         let Swarm {
             session,
@@ -520,8 +525,11 @@ pub async fn create_swarm(
     from_client: mpsc::Receiver<ToSwarm>,
     listen_port: u16,
     discovery_service_port: u16,
+    api_port: Option<u16>,
 ) -> Result<Swarm> {
     let cfg = crate::cfg(identity, listen_port)?;
+    let over =
+        crate::link::LinkConfig::from_env()?.map(|config| crate::OverLink { config, api_port });
     let session = crate::open(
         cfg,
         namespace,
@@ -530,6 +538,7 @@ pub async fn create_swarm(
         pre_gate_namespace,
         listen_port,
         discovery_service_port,
+        over,
     )
     .await?;
     Ok(Swarm::new(session, from_client))
@@ -1082,6 +1091,7 @@ mod tests {
                 let session = crate::Session {
                     z,
                     other_versions: crate::wire::OtherVersions::default(),
+                    link: None,
                     _jh: Arc::new(crate::AbortOnDrop(dialer)),
                 };
                 let (_to_swarm, from_client) = tokio::sync::mpsc::channel(16);
