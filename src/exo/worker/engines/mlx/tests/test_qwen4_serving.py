@@ -302,6 +302,35 @@ def test_a_cancelled_rewrite_leaves_a_good_cache(model: Model) -> None:
     assert 1298 <= cached < len(before)
 
 
+@pytest.mark.parametrize("same_slot", [True, False])
+def test_a_prompt_takes_over_only_what_it_has_in_common(
+    model: Model, monkeypatch: pytest.MonkeyPatch, same_slot: bool
+) -> None:
+    """The next turn of a chat is read while a shorter version of the chat takes its slot. What
+    the slot holds then is not what the turn started from: the end of the shorter version lies
+    before that place, but the turn has other tokens there."""
+    lane = _Lane(model)
+    chat = _tokens(1100, seed=1)
+    for turn in range(3):
+        answer, _ = lane.ask(chat)
+        chat += answer + _tokens(200, seed=10 + turn)
+    lane.ask(chat)  # stored: 1718 tokens, with snapshots at the end of each turn
+    (slow,) = lane.submit(lane.task(chat + _tokens(STEP * 5, seed=3), 6))
+    lane.step()
+    shorter = chat[:1550] + _tokens(60, seed=4)
+    (fast,) = lane.submit(lane.task(shorter, 6))
+    lane.finish(fast)
+    assert slow not in lane.done and lane.cached[fast] == 1510
+    assert [len(prompt) for prompt in lane.prefix_cache.prompts.values()] == [1610]
+    if not same_slot:
+        monkeypatch.setattr(cache_module, "_MAX_REWRITTEN_TOKENS", 0)
+    lane.finish(slow)
+    assert len(lane.prefix_cache.prompts) == (1 if same_slot else 2)
+    # This one leaves the long turn between the end of the shorter version and its own start
+    probe = chat[:1650] + _tokens(40, seed=5)
+    assert lane.ask(probe)[0] == _cold(model, probe)
+
+
 @pytest.fixture
 def _small_scale(monkeypatch: pytest.MonkeyPatch) -> None:
     monkeypatch.setattr(batch_generate, "_MIN_MARKED_TOKENS", 256)

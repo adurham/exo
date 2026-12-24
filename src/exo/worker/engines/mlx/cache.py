@@ -1045,11 +1045,7 @@ class KVPrefixCache:
         if donor is not None and _shares_rows(donor.leaf_layer_caches):
             # The other leaf can be evicted, and then the next chat with the same start
             # finds these here.
-            inherited = [
-                snap
-                for snap in donor.leaf_snapshots or []
-                if snap.token_count <= restore_pos
-            ]
+            inherited = self._snapshots_for(donor, prompt_tokens, restore_pos)
             ssm_snapshots = _with_own_rows(
                 _retained_snapshots(inherited + (ssm_snapshots or [])), cache
             )
@@ -1168,18 +1164,16 @@ class KVPrefixCache:
         # both paths.
         leaf.low_priority = low_priority
         leaf.high_priority = high_priority
+        merged = self._snapshots_for(leaf, prompt_tokens, restore_pos)
         self._trace(
             f"update_kv_cache leaf={leaf_id} leaves={len(self._leaves)} "
             f"old_depth={leaf.node.depth} new_length={int(prompt_tokens.shape[0])} "
             f"restore_pos={restore_pos} "
-            f"merged_snaps={len([s for s in (leaf.leaf_snapshots or []) if s.token_count <= restore_pos])}"
+            f"merged_snaps={len(merged)}"
             f"+{len(snapshots) if snapshots else 0} "
             f"prompt={self._fingerprint(prompt_tokens)}"
         )
 
-        merged: list[CacheSnapshot] = []
-        if leaf.leaf_snapshots:
-            merged = [s for s in leaf.leaf_snapshots if s.token_count <= restore_pos]
         if snapshots:
             merged.extend(snapshots)
         # Bound the per-leaf snapshot set. Without this the merge above grows by
@@ -1273,6 +1267,19 @@ class KVPrefixCache:
             return True
         first = min((s.token_count for s in leaf.leaf_snapshots or []), default=0)
         return long_hit and restored > first and lost <= _MAX_REWRITTEN_TOKENS
+
+    @staticmethod
+    def _snapshots_for(
+        leaf: _Leaf, prompt_tokens: mx.array, restored: int
+    ) -> list[CacheSnapshot]:
+        """The snapshots of a leaf that also belong to a prompt which started from it, at
+        ``restored`` tokens.
+
+        While that prompt was read, another one can have taken the slot. So the tokens that
+        are there now decide. By the place alone, a snapshot of the other one was kept, and a
+        later prompt that started from it got a wrong answer."""
+        depth = min(restored, _in_common(leaf.full_tokens, prompt_tokens))
+        return [s for s in leaf.leaf_snapshots or [] if s.token_count <= depth]
 
     def let_go_of_end(self, leaf_id: int, depth: int) -> None:
         """The prompt that is read now will take the slot of this leaf, and has only the first
@@ -2496,6 +2503,11 @@ def _tokens_to_np(tokens: mx.array) -> np.ndarray:
     arrays are short and repeated traversal is CPU-only work.
     """
     return np.asarray(tokens)
+
+
+def _in_common(tokens: mx.array, other: mx.array) -> int:
+    """How many tokens two prompts have in common, from the start."""
+    return _np_prefix_length(_tokens_to_np(tokens), _tokens_to_np(other), 0)
 
 
 def _np_prefix_length(
