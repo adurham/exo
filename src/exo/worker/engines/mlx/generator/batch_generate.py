@@ -2879,6 +2879,7 @@ class ExoBatchGenerator:
                         matched_index = None
                         is_exact_hit = False
                         local_hit_length = 0
+                        cached_in_common = 0
                     prefix_hit_length = local_hit_length
                     if prefix_hit_length > 0:
                         logger.info(
