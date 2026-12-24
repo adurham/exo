@@ -44,6 +44,7 @@ from exo.shared.types.tasks import TaskStatus
 from exo.shared.types.worker.instances import Instance, InstanceId, InstanceMeta
 from exo.shared.types.worker.runners import RunnerReady, RunnerRunning
 from exo.shared.types.worker.shards import Sharding
+from exo.testkit.machines import REAL_NETWORK_ENV, Machines
 from exo.testkit.netsim import ANNOUNCE_TO_ENV, NetSim
 from exo.testkit.network_table import (
     NETWORK_TABLE_ENV,
@@ -221,6 +222,8 @@ class Node:
     discovery_port: int
     home: Path
     run_token: str
+    # Where the harness reaches it
+    host: str = "127.0.0.1"
     generation: int = 0
     process: subprocess.Popen[bytes] | None = None
     status: NodeStatus = "stopped"
@@ -240,7 +243,7 @@ class Node:
 
     @property
     def url(self) -> str:
-        return f"http://127.0.0.1:{self.api_port}"
+        return f"http://{self.host}:{self.api_port}"
 
     @property
     def log_path(self) -> Path:
@@ -452,9 +455,15 @@ class Cluster:
         environment_of: Mapping[int, Mapping[str, str]] | None = None,
         # More command line arguments for these nodes' exo
         arguments_of: Mapping[int, Sequence[str]] | None = None,
+        # Each node on a machine of its own, with a real network between them, instead of the
+        # simulated one: `cut`, `isolate` and `heal` are for that one
+        machines: Machines | None = None,
     ) -> None:
         if not 1 <= size <= 15:
             raise ValueError("a test cluster has 1 to 15 nodes")
+        if machines is not None and size != machines.SIZE:
+            raise ValueError(f"there are {machines.SIZE} machines")
+        self.machines = machines
         self.root = root
         self.models = models
         self.environment = dict(environment or {})
@@ -481,10 +490,12 @@ class Cluster:
         # Held until close(), so nothing else on the machine takes a node's ports while it
         # starts or restarts (see exo.testkit.ports)
         self._port_leases: list[PortLease] = []
+        ports = [self._lease().port for _ in range(3)]
         for index in range(size):
-            api_port, zenoh_port, discovery_port = (
-                self._lease().port for _ in range(3)
-            )
+            if index > 0 and machines is None:
+                # Machines have their own, and nodes the same ones on each
+                ports = [self._lease().port for _ in range(3)]
+            api_port, zenoh_port, discovery_port = ports
             self.nodes.append(
                 Node(
                     index=index,
@@ -494,6 +505,7 @@ class Cluster:
                     discovery_port=discovery_port,
                     home=root / f"n{index}",
                     run_token=run_token,
+                    host="127.0.0.1" if machines is None else machines.address(index),
                 )
             )
         self._stub = stub or StubConfig()
@@ -521,11 +533,13 @@ class Cluster:
         told otherwise, until every pair has the topology edge placement needs)."""
         self.root.mkdir(parents=True, exist_ok=True)
         (self.root / "dashboard").mkdir(exist_ok=True)
-        self.network.start()
+        if self.machines is None:
+            self.network.start()
         for node in self.nodes:
-            self.network.add_node(
-                node.name, node.discovery_port, node.zenoh_port, node.api_port
-            )
+            if self.machines is None:
+                self.network.add_node(
+                    node.name, node.discovery_port, node.zenoh_port, node.api_port
+                )
             self._prepare(node)
         atexit.register(self.close)
         for node in self.nodes:
@@ -575,7 +589,8 @@ class Cluster:
                     # Not the resource tracker, which ends with its last client
                     if _RESOURCE_TRACKER not in " ".join(process.cmdline()):
                         process.kill()
-        self.network.stop()
+        if self.machines is None:
+            self.network.stop()
         for lease in self._port_leases:
             lease.release()
         self._http.close()
@@ -605,22 +620,31 @@ class Cluster:
                 "HF_HOME": str(node.home / "hf"),
                 "HF_HUB_OFFLINE": "1",
                 "PYTHONUNBUFFERED": "1",
-                ANNOUNCE_TO_ENV: f"[::1]:{self.network.relay_port}",
-                RING_PROXY_ENV: str(self.network.ring_proxy_port),
                 STUB_CONFIG_ENV: str(node.stub_config_path),
-                NETWORK_TABLE_ENV: str(self.network_table_path),
-                PROBE_OWN_PORT_ENV: "1" if self.probe_own_port else "0",
                 MEMORY_DIR_ENV: str(node.home / "stub_memory"),
+                **self._network_environment(),
                 **self.environment,
                 **self._environment_of.get(node.index, {}),
             }
         )
         return environment
 
+    def _network_environment(self) -> dict[str, str]:
+        if self.machines is not None:
+            return {REAL_NETWORK_ENV: "1"}
+        return {
+            ANNOUNCE_TO_ENV: f"[::1]:{self.network.relay_port}",
+            RING_PROXY_ENV: str(self.network.ring_proxy_port),
+            NETWORK_TABLE_ENV: str(self.network_table_path),
+            PROBE_OWN_PORT_ENV: "1" if self.probe_own_port else "0",
+        }
+
     def _spawn(self, node: Node) -> None:
-        self.network.set_node_id(node.name, node.node_id)
-        self._write_network_table()
+        if self.machines is None:
+            self.network.set_node_id(node.name, node.node_id)
+            self._write_network_table()
         arguments = [
+            *(self.machines.enter(node.index) if self.machines is not None else ()),
             sys.executable,
             "-m",
             "exo.testkit.node",
@@ -1261,7 +1285,7 @@ class Cluster:
         passed (Hellos, WhatsUps, zenoh connections and bytes, and what it dropped), each
         node's ports and which processes hold its discovery and zenoh port, and the master
         each node follows. It tells a fault of exo's from one of the harness's."""
-        lines = self.network.report()
+        lines = self.network.report() if self.machines is None else []
         for node in self.nodes:
             process = node.process
             alive = process is not None and process.poll() is None

@@ -24,6 +24,7 @@ rank.
 """
 
 import errno
+import os
 import socket
 import struct
 import time
@@ -32,6 +33,7 @@ from typing import cast, final
 
 from exo.shared.types.common import NodeId
 from exo.shared.types.worker.instances import BoundInstance, MlxRingInstance
+from exo.testkit.machines import REAL_NETWORK_ENV
 
 _FRAME_HEADER = struct.Struct("!IH")
 # MLX's ring backend: the waits after each failed attempt to connect, before it gives up
@@ -89,8 +91,12 @@ class Ring:
             listener.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
             listener.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEPORT, 1)
             # The harness's proxy and every peer on this machine dial 127.0.0.1: listening on
-            # every interface would open LAN-reachable ports for nothing
-            listener.bind(("127.0.0.1", _port(instance, rank, proxy_port)))
+            # every interface would open LAN-reachable ports for nothing. On a machine of its
+            # own (exo.testkit.machines) the peer comes from another.
+            real = os.environ.get(REAL_NETWORK_ENV) == "1"
+            listener.bind(
+                ("0.0.0.0" if real else "127.0.0.1", _port(instance, rank, proxy_port))
+            )
             listener.listen(4)
             try:
                 while len(links) < len(accept_from):
