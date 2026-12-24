@@ -171,6 +171,15 @@ class Studios:
         form: str | None = status["homeForm"]["now"]
         return form if status["state"] == "steady" else None
 
+    def crashed(self, role: str, times: int) -> None:
+        """It is counted once it is certain that no device went with it, which can be after the
+        model is back"""
+        self.cluster.wait_for(
+            lambda: self.status()["models"][role]["crashes"] == times,
+            timeout=10,
+            what="the crash counted",
+        )
+
     def is_split(self, within: float = 60) -> None:
         self.cluster.wait_for(
             lambda: _quietly(self.form) == "split",
@@ -593,7 +602,7 @@ def test_a_split_home_model_that_hangs(tmp_path: Path) -> None:
         beside = it.chat(QWEN, "beside [stub tokens=200 rate=20]")
         assert not stuck.result(60).ok and not beside.result(60).ok
         assert it.ask(QWEN, "later [stub tokens=5]").ok
-        assert it.status()["models"]["home"]["crashes"] == 1
+        it.crashed("home", 1)
     finally:
         it.cluster.close()
 
@@ -768,12 +777,7 @@ def test_a_crashed_runner(studios: Studios) -> None:
         what="the home model again",
     )
     assert it.ask(QWEN).ok
-    # Counted once it is certain that no device went with it, which can be after it is back
-    it.cluster.wait_for(
-        lambda: it.status()["models"]["home"]["crashes"] == 1,
-        timeout=10,
-        what="the crash counted",
-    )
+    it.crashed("home", 1)
     assert it.ask(DEEPSEEK, "warm [stub tokens=5]").ok
     cut = it.chat(DEEPSEEK, "cut [stub tokens=900 rate=20]")
     time.sleep(1.5)
@@ -852,7 +856,10 @@ def test_many_swaps_leave_nothing_behind(studios: Studios) -> None:
     def free() -> dict[str, float]:
         return it.status()["freeGib"]
 
-    before = free()
+    # The nodes tell it every few seconds: the last part of a load shows after it serves
+    before: dict[str, float] = {}
+    while before != (before := free()):
+        time.sleep(5)
     for turn in range(10):
         for role in ("guest", "home"):
             assert it.post(f"/residency/load/{role}").json()["ok"] is True
