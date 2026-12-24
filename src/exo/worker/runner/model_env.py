@@ -4,7 +4,9 @@ Much of the MLX engines is tuned with environment variables, and a runner inheri
 Two models that take turns in one cluster can need different ones: DeepSeek V4.1 runs with about
 150 that would change how another model on the same node is served.
 
-``EXO_RUNNER_ENV_DIR`` names a directory of files, one per model, ``<org>--<model>.env``:
+``EXO_RUNNER_ENV_DIR`` names a directory of files, one per model, ``<org>--<model>.env``. A model
+that also runs split over several nodes can have another one for that, ``<org>--<model>@2.env``
+for two nodes: the links between them have settings of their own. Then only that one counts.
 
     # comment
     EXO_SPECULATIVE=1
@@ -18,8 +20,9 @@ It is a file on the node, not a field of the model card: cards travel between no
 environment can make a process run other code. For the same reason a file may not set the
 variables that decide which code runs (REFUSED).
 
-``EXO_RUNNER_ENV_REQUIRED`` lists models (ids, comma-separated) that must have a file: without it
-their runners fail to start, rather than one of an instance's nodes running on defaults.
+``EXO_RUNNER_ENV_REQUIRED`` lists models (ids, comma-separated, ``<id>@2`` for one on two nodes)
+that must have a file: without it their runners fail to start, rather than one of an instance's
+nodes running on defaults.
 """
 
 import hashlib
@@ -98,27 +101,35 @@ def parse_runner_env(path: Path, text: str) -> RunnerEnv:
 
 
 def load_runner_env(
-    model_id: ModelId, environment: Mapping[str, str] | None = None
+    model_id: ModelId,
+    nodes: int = 1,
+    environment: Mapping[str, str] | None = None,
 ) -> RunnerEnv | None:
-    """The model's file on this node, or None if it has none. Read each time a runner starts, so
-    a changed file counts from the model's next load."""
+    """The file on this node for a model's instance over this many nodes, or None if it has none.
+    Read each time a runner starts, so a changed file counts from the model's next load."""
     environment = os.environ if environment is None else environment
     directory = environment.get(RUNNER_ENV_DIR, "").strip()
     required = {
         name.strip() for name in environment.get(RUNNER_ENV_REQUIRED, "").split(",")
     }
-    path = (
-        Path(directory).expanduser() / f"{model_id.normalize()}.env"
-        if directory
-        else None
-    )
-    if path is None or not path.exists():
-        if str(model_id) in required:
+    # The file for this many nodes, then the model's
+    forms = [f"@{nodes}", ""] if nodes > 1 else [""]
+    path: Path | None = None
+    for form in forms:
+        path = (
+            Path(directory).expanduser() / f"{model_id.normalize()}{form}.env"
+            if directory
+            else None
+        )
+        if path is not None and path.exists():
+            break
+        if f"{model_id}{form}" in required:
             raise RunnerEnvError(
-                f"{model_id} must have an environment file on this node "
+                f"{model_id}{form} must have an environment file on this node "
                 f"({RUNNER_ENV_REQUIRED}), and "
                 + (f"{path} isn't there" if path else f"{RUNNER_ENV_DIR} isn't set")
             )
+    if path is None or not path.exists():
         return None
     try:
         text = path.read_text()

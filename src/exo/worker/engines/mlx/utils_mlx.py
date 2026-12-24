@@ -2199,6 +2199,12 @@ def mx_min_int(value: int, group: mx.distributed.Group | None) -> int:
     return int(reduced.item())
 
 
+def mx_all_same_int(value: int, group: mx.distributed.Group | None) -> bool:
+    """Whether ``value`` is the same on every rank of ``group``; every rank gets the same
+    answer. On the coord subgroup, as ``mx_min_int`` (adurham fork)."""
+    return mx_min_int(value, group) == -mx_min_int(-value, group)
+
+
 # Per-process cache of coordination subgroups. Built off the model TP
 # group exactly once per parent so all non-model-forward collectives
 # (agree_on_tasks, agree_on_cancellations, has_work gate, upstream uid

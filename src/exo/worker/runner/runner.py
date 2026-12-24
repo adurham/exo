@@ -401,6 +401,13 @@ class Runner:
 
     # ------------------------------------------------- §G3 park-on-shutdown
 
+    def _told_to_stop(self) -> bool:
+        """Whether a Shutdown waits to be taken up, or nobody is there any more who could send
+        one (adurham fork)"""
+        with self._work_queue.mutex:
+            waiting = list(self._work_queue.queue)
+        return any(isinstance(it, (Shutdown, _TaskStreamClosed)) for it in waiting)
+
     def _shutdown_pending(self) -> bool:
         """§G3: True once a park-on-shutdown signal has been observed.
 
@@ -925,6 +932,13 @@ class Runner:
                     )
                 )
                 if not _recoverable:
+                    raise
+                if self._told_to_stop():
+                    # adurham fork: the instance is gone, most likely because its other
+                    # node is. Nobody is there to reconnect to: the attempt would last
+                    # until this process is killed, and a killed process leaves its RDMA
+                    # connection open (see bootstrap._graceful_sigterm)
+                    logger.warning(f"jaccl transport fault as it stops: {_msg}")
                     raise
                 import os as _os_diag
 

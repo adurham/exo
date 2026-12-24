@@ -141,6 +141,43 @@ def test_a_required_file_must_be_there(
         load_runner_env(TUNED)
 
 
+def test_a_model_split_over_nodes_can_have_another_one(
+    directory: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """The links between them have settings of their own, and on one node it runs as before"""
+    split = directory / "org--tuned-model@2.env"
+    split.write_text("EXO_TEST_SETTING=for two")
+    tuned = {nodes: load_runner_env(TUNED, nodes) for nodes in (1, 2, 3)}
+    assert {nodes: env and env.path.name for nodes, env in tuned.items()} == {
+        1: "org--tuned-model.env",
+        2: "org--tuned-model@2.env",
+        3: "org--tuned-model.env",
+    }
+    assert tuned[2] is not None and tuned[2].values == {"EXO_TEST_SETTING": "for two"}
+
+    monkeypatch.setenv(RUNNER_ENV_REQUIRED, f"{TUNED}@2,{PLAIN}@2")
+    assert load_runner_env(TUNED, 2) is not None
+    assert load_runner_env(PLAIN) is None
+    with pytest.raises(RunnerEnvError, match="org/plain-model@2 must have"):
+        load_runner_env(PLAIN, 2)
+
+
+async def test_a_runner_gets_the_one_for_its_instances_nodes(
+    directory: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    (directory / "org--tuned-model@2.env").write_text("EXO_TEST_SETTING=for two")
+    split = _bound(TUNED)
+    assignments = split.instance.shard_assignments
+    assert len(assignments.node_to_runner) == 2
+    here = {split.bound_node_id: split.bound_runner_id}
+    alone = assignments.model_copy(update={"node_to_runner": here})
+    instance = split.instance.model_copy(update={"shard_assignments": alone})
+    whole = split.model_copy(update={"instance": instance})
+    for bound, setting in ((whole, "its own"), (split, "for two")):
+        said, _ = await _what_a_runner_says(TUNED, monkeypatch, bound)
+        assert f"'EXO_TEST_SETTING': '{setting}'" in said
+
+
 def _report_environment(
     bound_instance: BoundInstance,
     event_sender: MpSender[RunnerEvent | RunnerTerminationError],
@@ -162,12 +199,14 @@ def _report_environment(
 
 
 async def _what_a_runner_says(
-    model_id: ModelId, monkeypatch: pytest.MonkeyPatch
+    model_id: ModelId,
+    monkeypatch: pytest.MonkeyPatch,
+    bound: BoundInstance | None = None,
 ) -> tuple[str, RunnerSupervisor]:
     monkeypatch.setattr(supervisor_module, "entrypoint", _report_environment)
     sender, receiver = channel[Event]()
     supervisor = await RunnerSupervisor.create(
-        bound_instance=_bound(model_id), event_sender=sender
+        bound_instance=bound or _bound(model_id), event_sender=sender
     )
     said = ""
     async with anyio.create_task_group() as tg:

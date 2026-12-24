@@ -1,0 +1,454 @@
+# pyright: reportAny=false, reportUnknownVariableType=false, reportUnknownMemberType=false
+# pyright: reportUnknownArgumentType=false, reportArgumentType=false, reportPrivateUsage=false
+"""A small Qwen4, alone or split over ranks on one machine (a process each, ring backend), and
+exo's engine on them, for the tests of a split Qwen4.
+
+What comes from outside reaches the ranks of an instance at different moments: a request, and its
+cancellation. Their clocks differ too. A script says when each of these is there, rank by rank; the
+ranks must go on in step all the same, or they wait for each other for good."""
+
+import json
+import multiprocessing as mp
+import os
+import queue
+import socket
+import tempfile
+import time
+import traceback
+from collections.abc import Mapping, Sequence
+from dataclasses import dataclass, field
+from pathlib import Path
+from types import ModuleType
+from typing import Any, Self, final
+
+import mlx.core as mx
+import mlx.nn as nn
+from mlx.utils import tree_flatten
+from mlx_lm.models.qwen4_moe import Model, ModelArgs
+
+VOCAB = 96
+# Seconds. A script takes one or two
+STUCK_AFTER = float(os.environ.get("EXO_TEST_STUCK_AFTER", "60"))
+# The first ids of the vocabulary: the end of an answer, and the marks around its thoughts
+END, THINK, THOUGHT = 0, 2, 3
+
+
+def small_qwen4(*, quantized: bool = False, spread: float = 0.1) -> Model:
+    """The same random weights on every call and every rank. Quantized as the real checkpoint is:
+    8 bits, and the n-gram table in groups of 32."""
+    mx.random.seed(11)
+    model = Model(
+        ModelArgs(
+            model_type="qwen4_moe",
+            hidden_size=128,
+            num_hidden_layers=4,
+            num_attention_heads=4,
+            num_key_value_heads=2,
+            head_dim=64,
+            linear_num_value_heads=4,
+            linear_num_key_heads=2,
+            linear_key_head_dim=64,
+            linear_value_head_dim=64,
+            num_experts=8,
+            num_experts_per_tok=2,
+            shared_expert_intermediate_size=128,
+            moe_intermediate_size=128,
+            vocab_size=VOCAB,
+            hc_lowrank=64,
+            full_attention_interval=2,
+            ple_layer_ids=[1],
+            ple_embed_dim=128,
+            heads_per_ngram=2,
+            ngram_vocab_size_base=2048,
+            make_ngram_vocab_size_divisible_by=16,
+            split_ngram_parts=4,
+            indexer_n_heads=4,
+            indexer_head_dim=64,
+            indexer_budget=64,
+            indexer_compress_ratio=4,
+            eos_token_id=END,
+            rope_parameters={
+                "type": "default",
+                "mrope_section": [3, 3, 2],
+                "rope_theta": 10000,
+                "partial_rotary_factor": 0.25,
+            },
+        )
+    )
+    params: list[tuple[str, mx.array]] = tree_flatten(model.parameters())
+    model.load_weights(
+        [
+            (name, mx.random.normal(value.shape) * spread)
+            if mx.issubdtype(value.dtype, mx.floating) and value.ndim > 1
+            else (name, value)
+            for name, value in params
+        ]
+    )
+    if quantized:
+        predicate = model.quant_predicate
+
+        def how(path: str, module: nn.Module) -> bool | dict[str, Any]:
+            return hasattr(module, "to_quantized") and predicate(path, module)
+
+        nn.quantize(model, group_size=64, bits=8, class_predicate=how)
+    model.eval()
+    mx.eval(model.parameters())
+    return model
+
+
+def split(model: Model, group: mx.distributed.Group) -> tuple[Model, int]:
+    """As exo does it: its registry knows the model, and takes progress from the generator.
+    Returns the model, and for how many of its layers progress was reported."""
+    from exo.worker.engines.mlx.auto_parallel import tensor_auto_parallel
+
+    loading, layers = tensor_auto_parallel(model, group), 0
+    while True:
+        try:
+            next(loading)
+            layers += 1
+        except StopIteration as stop:
+            return stop.value, layers
+
+
+@dataclass(frozen=True)
+class Ask:
+    """A request that reaches rank r before its step at[r] (an instance alone: at[0])"""
+
+    name: str
+    prompt: Sequence[int]
+    tokens: int = 6
+    at: tuple[int, int] = (0, 0)
+    request_class: str = "interactive"
+    seed: int = 0
+    temperature: float = 0.0
+
+
+@dataclass(frozen=True)
+class Cancel:
+    """5: it is there as step 5 begins. 5.5: it comes in the middle of step 5."""
+
+    name: str
+    at: tuple[float, float]
+
+
+@dataclass(frozen=True)
+class Forget:
+    """The rank loses its cached prompts before this step (a failure of its own)"""
+
+    rank: int
+    at: int
+
+
+@dataclass(frozen=True)
+class Script:
+    asks: Sequence[Ask]
+    cancels: Sequence[Cancel] = ()
+    forgets: Sequence[Forget] = ()
+    # A clock that shows this many seconds more after each step, at its rank's own rate
+    seconds_per_step: float | None = None
+    clock_rates: tuple[float, float] = (1.0, 1.0)
+    # Set in the engine's modules while the script runs: "module.NAME"
+    patches: Mapping[str, object] = field(default_factory=dict)
+    keep_cache: bool = False
+
+
+@dataclass
+class Record:
+    """What one rank did"""
+
+    answers: dict[str, list[int]] = field(default_factory=dict)
+    ended: dict[str, str] = field(default_factory=dict)
+    # Which step gave a request's first token, and its end
+    first_step: dict[str, int] = field(default_factory=dict)
+    last_step: dict[str, int] = field(default_factory=dict)
+    cached: dict[str, int] = field(default_factory=dict)
+    # Why each answer ended: "length", "stop", or None if it was cancelled
+    why: dict[str, str | None] = field(default_factory=dict)
+    steps: int = 0
+    # The rows in each step's batch: with different ones the ranks' sums can't match
+    rows: list[int] = field(default_factory=list)
+
+
+def _tokenizer() -> Any:
+    from mlx_lm.tokenizer_utils import TokenizerWrapper
+    from tokenizers import Tokenizer, models, pre_tokenizers
+    from transformers import PreTrainedTokenizerFast
+
+    words = {f"t{i}": i for i in range(VOCAB) if i not in (THINK, THOUGHT)}
+    words |= {"<think>": THINK, "</think>": THOUGHT}
+    tokenizer = Tokenizer(models.WordLevel(words, unk_token="t1"))
+    tokenizer.pre_tokenizer = pre_tokenizers.WhitespaceSplit()
+    fast = PreTrainedTokenizerFast(tokenizer_object=tokenizer, eos_token=f"t{END}")
+    return TokenizerWrapper(fast)
+
+
+def _word(token: int) -> str:
+    return {THINK: "<think>", THOUGHT: "</think>"}.get(token, f"t{token}")
+
+
+@final
+class _Clock:
+    """In place of the engine modules' `time`"""
+
+    def __init__(self, lane: "_Lane", seconds_per_step: float, rate: float) -> None:
+        self.monotonic = lambda: 1000.0 + lane.now * seconds_per_step * rate
+
+    def __getattr__(self, name: str) -> Any:
+        return getattr(time, name)
+
+
+@final
+class _Lane:
+    """The engine as an instance's runner has it, on one rank"""
+
+    def __init__(self, model: Model, group: mx.distributed.Group | None) -> None:
+        from exo.shared.types.common import ModelId
+        from exo.worker.engines.mlx.cache import KVPrefixCache
+        from exo.worker.runner.llm_inference import batch_generator
+
+        self.rank = 0 if group is None else group.rank()
+        self.now = 0.0
+        self._open: list[Cancel] = []
+        self._group = group
+        self.prefix_cache = KVPrefixCache(group, max_sessions=8)
+
+        class Sink:
+            def send(self, _event: object) -> None: ...
+
+        def prompt_of(_tokenizer: object, params: Any, _model: object) -> str:
+            return str(params.input[0].content)
+
+        batch_generator._render_prompt = prompt_of
+        self.engine = batch_generator.BatchGenerator(
+            model=model,
+            tokenizer=_tokenizer(),
+            group=group,
+            kv_prefix_cache=self.prefix_cache,
+            tool_parser=None,
+            model_id=ModelId("test/small-qwen4"),
+            device_rank=self.rank,
+            cancel_receiver=self,
+            event_sender=Sink(),
+            prefill_step_size=256,
+        )
+
+    def collect(self) -> list[str]:
+        """The runner's pipe of cancellations. The engine looks as a step begins, and may again"""
+        due = [it for it in self._open if it.at[self.rank] <= self.now]
+        self._open = [it for it in self._open if it not in due]
+        self.now = int(self.now) + 0.5
+        return [self._id(it.name) for it in due]
+
+    def _id(self, name: str) -> str:
+        return f"{self._names.index(name):036d}"
+
+    def _task(self, ask: Ask) -> Any:
+        from exo.shared.types.common import CommandId
+        from exo.shared.types.tasks import TaskId, TextGeneration
+        from exo.shared.types.text_generation import (
+            InputMessage,
+            InputMessageContent,
+            TextGenerationTaskParams,
+        )
+        from exo.shared.types.worker.instances import InstanceId
+
+        text = " ".join(_word(token) for token in ask.prompt)
+        return TextGeneration(
+            task_id=TaskId(self._id(ask.name)),
+            command_id=CommandId(ask.name),
+            instance_id=InstanceId("instance"),
+            task_params=TextGenerationTaskParams(
+                model=self.engine.model_id,
+                input=[InputMessage(role="user", content=InputMessageContent(text))],
+                max_output_tokens=ask.tokens,
+                temperature=ask.temperature,
+                seed=ask.seed,
+                request_class=ask.request_class,
+            ),
+        )
+
+    def run(self, script: Script) -> Record:
+        from exo.shared.types.worker.runner_response import (
+            CancelledResponse,
+            FinishedResponse,
+        )
+
+        undo = self._prepare(script)
+        record, step = Record(), 0
+        try:
+            while len(record.ended) < len(script.asks):
+                self.now = float(step)
+                for forget in script.forgets:
+                    if (forget.rank, forget.at) == (self.rank, step):
+                        self.prefix_cache.clear()
+                for ask in script.asks:
+                    if ask.at[self.rank] == step:
+                        self.engine.submit(self._task(ask))
+                for task_id, result in self.engine.step():
+                    name = self._names[int(str(task_id))]
+                    if isinstance(result, (CancelledResponse, FinishedResponse)):
+                        record.ended[name] = type(result).__name__
+                        record.last_step[name] = step
+                        continue
+                    assert hasattr(result, "token_id"), f"{name}: {result}"
+                    record.answers.setdefault(name, []).append(result.token_id)
+                    record.first_step.setdefault(name, step)
+                    record.why[name] = result.finish_reason
+                    if result.usage is not None:
+                        details = result.usage.prompt_tokens_details
+                        record.cached[name] = details.cached_tokens
+                record.rows.append(len(self.engine._active_tasks))
+                step += 1
+                assert step < 3000, f"no end of {self._names}: {record}"
+        finally:
+            for module, name, value in undo:
+                setattr(module, name, value)
+        record.steps = step
+        return record
+
+    def _prepare(self, script: Script) -> list[tuple[ModuleType, str, object]]:
+        from exo.worker.engines.mlx.generator import batch_generate, generate
+
+        self._names = [ask.name for ask in script.asks]
+        self._open = list(script.cancels)
+        if not script.keep_cache:
+            self.prefix_cache.clear()
+        modules = {"batch_generate": batch_generate, "generate": generate}
+        patches: list[tuple[ModuleType, str, object]] = []
+        for path, value in script.patches.items():
+            module, name = path.split(".")
+            patches.append((modules[module], name, value))
+        if script.seconds_per_step is not None:
+            clock = _Clock(self, script.seconds_per_step, script.clock_rates[self.rank])
+            patches += [(module, "time", clock) for module in modules.values()]
+        undo = [(module, name, getattr(module, name)) for module, name, _ in patches]
+        for module, name, value in patches:
+            setattr(module, name, value)
+        return undo
+
+
+@final
+class _ControlChannel(dict[int, mx.distributed.Group]):
+    """What the ranks agree on goes over a channel of its own on the Studios (TCP, beside RDMA).
+    The ring backend has none: exo uses the group itself then, whose sums of a decode step may
+    still run in the background, and the two get mixed up. Here they wait for them."""
+
+    def get(self, key: int, default: Any = None, /) -> Any:
+        from mlx_lm.generate import generation_stream
+
+        mx.synchronize(generation_stream)
+        return super().get(key, default)
+
+
+def _rank(
+    rank: int, hostfile: str | None, environment: dict[str, str], jobs: Any, done: Any
+) -> None:
+    os.environ.update(environment)
+    if hostfile is not None:
+        os.environ |= {"MLX_HOSTFILE": hostfile, "MLX_RANK": str(rank)}
+    try:
+        from exo.worker.engines.mlx import utils_mlx
+
+        if not hasattr(mx.metal, "gpu_time_ns"):
+            mx.metal.gpu_time_ns = lambda: 0
+        group = (
+            None
+            if hostfile is None
+            else mx.distributed.init(backend="ring", strict=True)
+        )
+        if group is not None:
+            utils_mlx._COORD_GROUP_CACHE = _ControlChannel({id(group): group})
+        model = small_qwen4()
+        if group is not None:
+            model, _ = split(model, group)
+        lane = _Lane(model, group)
+        while (script := jobs.get()) is not None:
+            done.put((rank, lane.run(script), None))
+    except BaseException:
+        done.put((rank, None, traceback.format_exc()))
+        raise
+
+
+def free_ports(count: int) -> list[int]:
+    sockets = [socket.socket() for _ in range(count)]
+    for it in sockets:
+        it.bind(("127.0.0.1", 0))
+    ports = [it.getsockname()[1] for it in sockets]
+    for it in sockets:
+        it.close()
+    return ports
+
+
+def write_hostfile(folder: Path, count: int) -> str:
+    path = folder / "hosts.json"
+    path.write_text(json.dumps([f"127.0.0.1:{port}" for port in free_ports(count)]))
+    return str(path)
+
+
+@final
+class Ranks:
+    """An instance of the small model on `count` ranks. One whose ranks got stuck, or failed, is
+    started again for the next script."""
+
+    def __init__(self, count: int, environment: Mapping[str, str]) -> None:
+        self.count = count
+        self.environment = dict(environment)
+        self._processes: list[Any] = []
+        self._folder = tempfile.TemporaryDirectory()
+        self._jobs: list[Any] = []
+        self._done: Any = None
+
+    def __enter__(self) -> Self:
+        return self
+
+    def __exit__(self, *_: object) -> None:
+        self._stop()
+        self._folder.cleanup()
+
+    def _start(self) -> None:
+        context = mp.get_context("spawn")
+        hostfile = (
+            write_hostfile(Path(self._folder.name), self.count)
+            if self.count > 1
+            else None
+        )
+        self._done = context.Queue()
+        self._jobs = [context.Queue() for _ in range(self.count)]
+        self._processes = [
+            context.Process(
+                target=_rank, args=(rank, hostfile, self.environment, jobs, self._done)
+            )
+            for rank, jobs in enumerate(self._jobs)
+        ]
+        for it in self._processes:
+            it.start()
+
+    def _stop(self) -> None:
+        for it in self._processes:
+            it.kill()
+            it.join()
+        self._processes = []
+
+    def run(self, script: Script, within: float = STUCK_AFTER) -> list[Record]:
+        """What each rank did. Raises if one fails, or if they aren't done in time."""
+        if not self._processes:
+            self._start()
+            within += 60.0
+        for jobs in self._jobs:
+            jobs.put(script)
+        records: dict[int, Record] = {}
+        try:
+            for _ in range(self.count):
+                rank, record, error = self._done.get(timeout=within)
+                if error is not None:
+                    raise AssertionError(f"rank {rank} failed:\n{error}")
+                records[rank] = record
+        except queue.Empty:
+            self._stop()
+            raise AssertionError(
+                f"the ranks are stuck: {sorted(records)} of {self.count} are done"
+            ) from None
+        except AssertionError:
+            self._stop()
+            raise
+        return [records[rank] for rank in range(self.count)]

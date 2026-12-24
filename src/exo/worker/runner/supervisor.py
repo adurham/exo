@@ -871,8 +871,9 @@ class RunnerSupervisor:
         environment: dict[str, str] | None = None
         refused: str | None = None
         model_id = bound_instance.bound_shard.model_card.model_id
+        nodes = len(bound_instance.instance.shard_assignments.node_to_runner)
         try:
-            if (own := load_runner_env(model_id)) is not None:
+            if (own := load_runner_env(model_id, nodes)) is not None:
                 environment = own.applied_to(os.environ)
                 logger.info(f"Runner environment of {model_id}: {own}")
         except RunnerEnvError as error:

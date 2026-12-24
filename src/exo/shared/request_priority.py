@@ -43,6 +43,9 @@ lane behaves the same out of the box; set the fork-stock values to disable):
                                   row is decoding.
   EXO_BG_DECODE_PER_PREFILL=4     decode steps per prefill chunk while only
                                   background rows are decoding.
+  EXO_TP_INTERLEAVED_PREFILL=0    1: decode-during-prefill for a model that is
+                                  split over nodes (tensor parallel), too.
+                                  Has to be the same on every node.
   EXO_UNLABELED_CLASS=stream      what an unlabelled request is:
                                   stream (old rule) | normal | interactive |
                                   background.
@@ -117,6 +120,10 @@ def decode_per_prefill() -> int:
 
 def prefill_cap_active() -> int:
     return max(1, _env_int("EXO_PREFILL_CAP_ACTIVE", 512))
+
+
+def tp_interleaved_prefill() -> bool:
+    return _env_truthy("EXO_TP_INTERLEAVED_PREFILL", False)
 
 
 def bg_decode_per_prefill() -> int:

@@ -37,6 +37,7 @@ from exo.worker.engines.mlx.generator.batch_generate import ExoBatchGenerator
 from exo.worker.engines.mlx.generator.generate import (
     PrefillCancelled,
     mlx_generate,
+    ranks_compute_together,
     warmup_inference,
 )
 from exo.worker.engines.mlx.models.registry import model_type_of
@@ -1361,6 +1362,7 @@ class BatchGenerator(Engine):
         self._gen.set_prefill_cancel_probe(prefill_cancel_requested)
 
         tokens_since_cancel_check = self.check_for_cancel_every
+        together = ranks_compute_together(self.model, self.group)
 
         def on_generation_token() -> None:
             nonlocal tokens_since_cancel_check
@@ -1389,10 +1391,16 @@ class BatchGenerator(Engine):
             # UNCHANGED -- it remains the authority for cross-rank
             # agreement; this only shortens the latency before a rank
             # notices a cancel it has already been told about directly.
-            for _cancelled_id in self.cancel_receiver.collect():
-                self._cancelled_tasks.add(_cancelled_id)
-            if self.should_cancel(task.task_id):
-                self._cancelled_tasks.add(task.task_id)
+            #
+            # adurham fork: only for pipeline ranks, which take turns. Ranks that
+            # compute every token together would work on different requests from here
+            # on, whenever one of them hears of it a moment before the other. step()
+            # asks before every token anyway, and there they agree.
+            if not together:
+                for _cancelled_id in self.cancel_receiver.collect():
+                    self._cancelled_tasks.add(_cancelled_id)
+                if self.should_cancel(task.task_id):
+                    self._cancelled_tasks.add(task.task_id)
 
             if tokens_since_cancel_check >= self.check_for_cancel_every:
                 tokens_since_cancel_check = 0

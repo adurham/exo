@@ -1,6 +1,7 @@
 import gc
 import os
 import time
+import zlib
 from copy import deepcopy
 from typing import TYPE_CHECKING, Any, Callable
 
@@ -32,7 +33,7 @@ from exo.worker.engines.mlx.models.deepseek_v4.cache import copy_deepseek_v4_cac
 from exo.worker.engines.mlx.models.deepseek_v4.model import DeepseekV4Cache
 from exo.worker.engines.mlx.phase_marks import runner_phase_marks
 from exo.worker.engines.mlx.types import KVCacheType, Model, SnapshotCache
-from exo.worker.engines.mlx.utils_mlx import get_coord_group
+from exo.worker.engines.mlx.utils_mlx import get_coord_group, mx_all_same_int
 from exo.worker.runner.bootstrap import logger
 
 if TYPE_CHECKING:
@@ -894,6 +895,16 @@ class KVPrefixCache:
         otherwise be eligible for.
         """
         self._active_leaf_id = None
+
+    def same_on_every_rank(self, hit_length: int) -> bool:
+        """Whether every rank has the same prompts cached, and as much of a new one (its
+        ``hit_length``). One can lose a prompt by a failure of its own, such as memory that
+        isn't there when it stores it. Tensor parallel ranks would then read different parts
+        of a prompt (adurham fork). Every rank has to call this, and gets the same answer."""
+        cached = (len(leaf.full_tokens) for leaf in self._leaves.values())
+        contents = (hit_length, *cached)
+        digest = zlib.crc32(repr(contents).encode()) & 0x7FFFFFFF
+        return mx_all_same_int(digest, get_coord_group(self._group))
 
     def clear(self) -> None:
         self._leaves.clear()
