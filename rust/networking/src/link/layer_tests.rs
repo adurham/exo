@@ -249,31 +249,102 @@ async fn who_doesnt_belong_is_turned_away() {
     }
 }
 
+/// The same list on both nodes: each has its own address in it
 #[tokio::test]
 async fn addresses_given_by_hand_are_called_and_its_own_is_left_alone() {
-    let a = side("f2", 1).await;
-    let port = free_port();
-    let config = LinkConfig::parse(
-        &format!("only={LOOPBACK}"),
-        &format!("only=[::1]:{},only=[::1]:{port}", a.address.port()),
-        "",
-    )
-    .expect("valid")
-    .expect("on");
-    let (call_zenoh, _calls) = mpsc::unbounded_channel();
-    let settings = Settings {
-        own: "a1".parse().expect("an id"),
-        cluster: [1; 8],
-        config,
-        port,
-        zenoh: 1,
-        api: None,
+    let ports = [free_port(), free_port()];
+    let peers = ports.map(|port| format!("only=[::1]:{port}")).join(",");
+    let start = |id: &str, port| {
+        let config = LinkConfig::parse(&format!("only={LOOPBACK}"), &peers, "")
+            .expect("valid")
+            .expect("on");
+        let settings = Settings {
+            own: id.parse().expect("an id"),
+            cluster: [1; 8],
+            config,
+            port,
+            zenoh: 1,
+            api: None,
+        };
+        Link::start(settings, mpsc::unbounded_channel().0).expect("a link layer")
     };
-    let b = Link::start(settings, call_zenoh).expect("a link layer");
-    until("a link", Duration::from_secs(5), || {
-        b.links().iter().find(|link| link.up).map(|_| ())
+    let (a, b) = (start("f2", ports[0]), start("a1", ports[1]));
+    for link in [&a, &b] {
+        until("a link", Duration::from_secs(5), || {
+            link.links().iter().find(|link| link.up).map(|_| ())
+        })
+        .await;
+        assert_eq!(link.links().len(), 1);
+    }
+    assert_eq!(b.links()[0].node, "f2".parse().expect("an id"));
+    // Its own port hears nobody but the other node: not itself, however long it waits
+    let port = free_port();
+    let listener = TcpListener::bind((Ipv6Addr::LOCALHOST, port))
+        .await
+        .expect("a loopback");
+    let here = Here::new(
+        &LinkConfig::parse(&format!("only={LOOPBACK}"), "", "")
+            .expect("valid")
+            .expect("on")
+            .paths,
+        &netwatcher::list_interfaces().expect("interfaces"),
+    );
+    assert!(here.is_own(IpAddr::V6(Ipv6Addr::LOCALHOST)));
+    drop(listener);
+}
+
+/// More than the window, while the program at the other end takes nothing for a while: the sender
+/// waits, and all of it arrives
+#[tokio::test]
+async fn a_program_that_reads_late_gets_all_of_it() {
+    let (mut a, mut b) = (side("f2", 1).await, side("a1", 1).await);
+    let listener = TcpListener::bind((Ipv4Addr::LOCALHOST, 0))
+        .await
+        .expect("a loopback");
+    let port = listener.local_addr().expect("an address").port();
+    b.link = {
+        let id = b.id;
+        drop(b.link);
+        let config = LinkConfig::parse(&format!("only={LOOPBACK}"), "", "5")
+            .expect("valid")
+            .expect("on");
+        let settings = Settings {
+            own: id,
+            cluster: [1; 8],
+            config,
+            port: b.address.port(),
+            zenoh: 1,
+            api: Some(port),
+        };
+        tokio::time::sleep(Duration::from_millis(100)).await;
+        Link::start(settings, mpsc::unbounded_channel().0).expect("a link layer")
+    };
+    a.link.heard(b.id, b.address);
+    let api = until("a link", Duration::from_secs(5), || {
+        a.link.links().iter().find_map(|link| link.api_port)
     })
     .await;
-    assert_eq!(b.links().len(), 1);
-    assert_eq!(b.links()[0].node, a.id);
+    let mut sending = TcpStream::connect((Ipv4Addr::LOCALHOST, api))
+        .await
+        .expect("a relay");
+    let (mut taking, _) = listener.accept().await.expect("a call");
+    let size = 2 * WINDOW + 12_345;
+    let sent = tokio::spawn(async move {
+        let bytes: Vec<u8> = (0..size).map(|at| (at * 31 % 251) as u8).collect();
+        sending.write_all(&bytes).await.expect("sent");
+        sending.shutdown().await.expect("ended");
+        sending
+    });
+    tokio::time::sleep(Duration::from_secs(1)).await;
+    assert!(!sent.is_finished(), "it waits for the program");
+    let mut got = Vec::new();
+    taking.read_to_end(&mut got).await.expect("all of it");
+    assert_eq!(got.len(), size);
+    assert!(
+        got.iter()
+            .enumerate()
+            .all(|(at, &it)| it == (at * 31 % 251) as u8)
+    );
+    drop(sent.await);
+    a.calls.close();
 }

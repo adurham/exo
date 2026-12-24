@@ -13,15 +13,18 @@
 //! program has. What arrives twice is dropped. So the programs at the ends (zenoh, and the API's
 //! clients and servers) notice nothing but a pause.
 //!
-//! The session ends when nothing at all was heard for the grace, or once it is certain that the
-//! other exo is no more: every connection closed, and its machine turns calls away or another exo
-//! answers there.
+//! A connection works while both directions do: the other side is heard, and it answers. The
+//! session ends when none has worked for the grace, or once it is certain that the other exo is no
+//! more: every connection closed, and its machine turns calls away or another exo answers there.
+//! When only one side has ended it, it says so over whatever connection comes back.
 //!
 //! No clock is read here and nothing is sent: every input carries the time, and what has to be done
 //! comes out as a list ([`Do`]). So it is tested with made-up times, and connections that break,
 //! stall and come back at any moment.
 
 use std::collections::{BTreeMap, BTreeSet, VecDeque};
+use std::sync::Arc;
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{Duration, Instant};
 
 use bytes::{Buf as _, Bytes};
@@ -35,6 +38,9 @@ pub const TICK: Duration = Duration::from_millis(250);
 pub const PING_EVERY: Duration = Duration::from_secs(1);
 /// A connection on which nothing was heard for this long doesn't work: three pings missed
 pub const SILENT: Duration = Duration::from_secs(3);
+/// ... nor does one on which the other side is heard and answers nothing for this long: what this
+/// side sends doesn't arrive. On a slow path a ping waits behind what was sent before it.
+pub const UNANSWERED: Duration = Duration::from_secs(6);
 /// How long a better path has to work before the streams go back to it
 pub const BACK_AFTER: Duration = Duration::from_secs(5);
 /// ... and the longest that gets, for a path that keeps failing: it doubles each time the path
@@ -51,6 +57,8 @@ const TURNED_AWAY_FOR: Duration = Duration::from_millis(500);
 /// notice that its own connections don't work, and to call.) This is for a node that can't make
 /// calls itself, and so can't be turned away.
 const HUNG_UP_FOR: Duration = Duration::from_secs(5);
+/// A tick that comes this much too late says that this process didn't run meanwhile
+const STALLED: Duration = Duration::from_secs(1);
 /// How long no connection has to work before anybody is told: an exo that stops closes them all,
 /// and then turns calls away
 const WAITING_TOLD_AFTER: Duration = Duration::from_secs(1);
@@ -63,6 +71,26 @@ const QUEUE: usize = 256 * 1024;
 
 pub type ChannelId = u64;
 pub type StreamId = u64;
+
+/// Numbers that never come again while this process lives. The other side may still be in a session,
+/// or speak of a stream, that this one has long forgotten: an exo that was frozen for minutes wakes
+/// where it was.
+#[derive(Debug, Default)]
+pub struct Numbers {
+    sessions: AtomicU64,
+    streams: AtomicU64,
+}
+
+/// How a connection ended
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Closed {
+    /// The other side closed it
+    HungUp,
+    /// It broke, here or on the way
+    Broke,
+    /// This side closed it
+    Dropped,
+}
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Do {
@@ -97,7 +125,7 @@ pub enum Change {
 /// Why a session ended
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Why {
-    /// Nothing was heard for the grace
+    /// No connection worked for the grace
     Silent,
     /// The other machine is there, and no exo
     Stopped,
@@ -114,10 +142,24 @@ struct Channel {
     joined: bool,
     /// When anything last came over it
     heard: Instant,
+    /// When the other side last showed that something sent over it had arrived
+    answered: Instant,
     /// Data handed to it that it hasn't taken yet
     queued: usize,
     pinged: Option<(u64, Instant)>,
     round_trip: Option<Duration>,
+}
+
+impl Channel {
+    fn works(&self, now: Instant) -> bool {
+        now.saturating_duration_since(self.heard) < SILENT
+            && now.saturating_duration_since(self.answered) < UNANSWERED
+    }
+
+    /// The streams can run over it
+    fn is_usable(&self, now: Instant) -> bool {
+        self.joined && self.works(now)
+    }
 }
 
 #[derive(Debug)]
@@ -210,10 +252,12 @@ impl Stream {
         })
     }
 
-    /// The other side's program has everything before `offset`; returns how much of it is news
-    fn ack(&mut self, offset: u64) -> usize {
+    /// The other side's program has everything before `offset`; returns how much of it is news,
+    /// if any of it is (the end is, and no bytes)
+    fn ack(&mut self, offset: u64) -> Option<usize> {
         self.known = true;
-        self.end_acked |= self.end.is_some_and(|end| offset > end);
+        let ended = !self.end_acked && self.end.is_some_and(|end| offset > end);
+        self.end_acked |= ended;
         let mut news = 0;
         while self.acked < offset {
             let Some(front) = self.unacked.front_mut() else {
@@ -239,7 +283,7 @@ impl Stream {
             }
         }
         self.next = self.next.max(self.acked);
-        news
+        (news > 0 || ended).then_some(news)
     }
 
     /// Both directions have ended, and each side knows that the other one does
@@ -280,12 +324,17 @@ pub struct Session {
     began: Option<Instant>,
     /// When anything last came over any connection
     heard: Instant,
+    /// When a connection last worked, both ways
+    alive: Instant,
+    /// ... which was only taken for granted, for a new one. That counts once: what is small gets
+    /// through some paths on which nothing else does.
+    is_credit: bool,
     /// Since when the other machine turns calls away, with no connection that works
     turned_away: Option<Instant>,
-    /// When the other side closed the last connection that worked, if it closed all of them
+    /// When the other side last closed a connection that worked
     hung_up: Option<Instant>,
-    /// When a connection that worked was last lost in any other way
-    lost: Option<Instant>,
+    /// When one that worked last broke
+    broke: Option<Instant>,
     /// Another exo has answered where this one was
     replaced: bool,
     streams: BTreeMap<StreamId, Stream>,
@@ -294,7 +343,7 @@ pub struct Session {
     /// other side with a stream that never ends.
     resets: BTreeSet<StreamId>,
     resets_due: Vec<StreamId>,
-    next_stream: StreamId,
+    numbers: Arc<Numbers>,
     /// The latest stream the other side has opened
     theirs: StreamId,
     /// The API's stream whose turn it is
@@ -306,7 +355,13 @@ pub struct Session {
 }
 
 impl Session {
-    pub fn new(leads: bool, paths: usize, grace: Duration, now: Instant) -> Self {
+    pub fn new(
+        leads: bool,
+        paths: usize,
+        grace: Duration,
+        numbers: Arc<Numbers>,
+        now: Instant,
+    ) -> Self {
         Self {
             leads,
             grace,
@@ -328,15 +383,16 @@ impl Session {
             waiting: None,
             began: None,
             heard: now,
+            alive: now,
+            is_credit: false,
             turned_away: None,
             hung_up: None,
-            lost: None,
+            broke: None,
             replaced: false,
             streams: BTreeMap::new(),
             resets: BTreeSet::new(),
             resets_due: Vec::new(),
-            // The leading side's streams have odd numbers, the other's even ones
-            next_stream: if leads { 1 } else { 2 },
+            numbers,
             theirs: 0,
             turn: 0,
             ticked: None,
@@ -368,15 +424,16 @@ impl Session {
     pub fn works(&self, channel: ChannelId, now: Instant) -> bool {
         self.channels
             .get(&channel)
-            .is_some_and(|channel| !is_silent(channel.heard, now))
+            .is_some_and(|channel| channel.works(now))
     }
 
     pub fn paths(&self, now: Instant) -> Vec<PathNow> {
         (0..self.history.len())
             .map(|path| {
-                let working = self.channels.values().filter(|channel| {
-                    channel.path == path && channel.joined && !is_silent(channel.heard, now)
-                });
+                let working = self
+                    .channels
+                    .values()
+                    .filter(|channel| channel.path == path && channel.is_usable(now));
                 PathNow {
                     works: working.clone().next().is_some(),
                     round_trip: working.filter_map(|channel| channel.round_trip).min(),
@@ -395,12 +452,16 @@ impl Session {
                 path,
                 joined: false,
                 heard: now,
+                answered: now,
                 queued: 0,
                 pinged: None,
                 round_trip: None,
             },
         );
         self.heard = now;
+        if !std::mem::replace(&mut self.is_credit, true) {
+            self.alive = now;
+        }
         self.turned_away = None;
         self.hung_up = None;
         self.replaced = false;
@@ -413,20 +474,18 @@ impl Session {
         }
     }
 
-    /// A connection has broken or was ended; `hung_up`: by the other side
-    pub fn closed(&mut self, id: ChannelId, hung_up: bool, now: Instant) {
+    /// A connection has ended
+    pub fn closed(&mut self, id: ChannelId, how: Closed, now: Instant) {
         let Some(channel) = self.channels.remove(&id) else {
             return;
         };
-        if is_silent(channel.heard, now) {
-            // It says nothing about the others
-        } else if !hung_up {
-            self.lost = Some(now);
-        } else if !self.any_works(now) {
-            let all = self
-                .lost
-                .is_none_or(|at| now.saturating_duration_since(at) >= SILENT);
-            self.hung_up = all.then_some(now);
+        // One that had been silent before says nothing about the others
+        if channel.works(now) {
+            match how {
+                Closed::HungUp => self.hung_up = Some(now),
+                Closed::Broke => self.broke = Some(now),
+                Closed::Dropped => {}
+            }
         }
         if self.carrying == Some(id) {
             self.carrying = None;
@@ -459,6 +518,7 @@ impl Session {
                 {
                     channel.round_trip = Some(now.saturating_duration_since(at));
                 }
+                self.answered(id, now);
             }
             // Whoever holds the connections keeps the addresses
             Frame::Addresses(_) => {}
@@ -477,19 +537,28 @@ impl Session {
                 stream,
                 offset,
                 bytes,
-            } => self.data(id, stream, offset, &bytes, now),
-            Frame::End { stream, offset } => self.ended_there(id, stream, offset, now),
+            } => self.data(id, stream, offset, &bytes),
+            Frame::End { stream, offset } => self.ended_there(id, stream, offset),
             Frame::Ack { stream, offset } => match self.streams.get_mut(&stream) {
                 Some(it) => {
-                    let news = it.ack(offset);
-                    if news > 0 {
-                        self.todo.push(Do::Allow(stream, news));
+                    if let Some(news) = it.ack(offset) {
+                        if news > 0 {
+                            self.todo.push(Do::Allow(stream, news));
+                        }
+                        // It came over any connection, but what it is about went over this one
+                        if let Some(carrying) = self.carrying {
+                            self.answered(carrying, now);
+                        }
                     }
                     self.pump();
                 }
                 None => self.not_here(id, stream),
             },
             Frame::Reset(stream) => {
+                // What opens it may still be under way over another connection
+                if self.is_theirs(stream) {
+                    self.theirs = self.theirs.max(stream);
+                }
                 self.drop_stream(stream);
                 self.todo.push(Do::Send(id, Frame::Gone(stream)));
             }
@@ -497,6 +566,15 @@ impl Session {
                 self.resets.remove(&stream);
                 self.drop_stream(stream);
             }
+        }
+    }
+
+    /// Something sent over this connection has arrived
+    fn answered(&mut self, id: ChannelId, now: Instant) {
+        if let Some(channel) = self.channels.get_mut(&id) {
+            channel.answered = now;
+            self.alive = now;
+            self.is_credit = false;
         }
     }
 
@@ -526,9 +604,22 @@ impl Session {
     }
 
     fn any_works(&self, now: Instant) -> bool {
-        self.channels
-            .values()
-            .any(|channel| !is_silent(channel.heard, now))
+        self.channels.values().any(|channel| channel.works(now))
+    }
+
+    /// Whether the other exo has closed everything, as one that stops does: the last thing it did
+    /// was to close a connection that worked, and nothing broke around then. Those still open here
+    /// had been silent already: their network had failed before.
+    fn has_hung_up(&self, now: Instant) -> bool {
+        self.hung_up.is_some_and(|at| {
+            now.saturating_duration_since(at) >= HUNG_UP_FOR
+                && self.heard <= at
+                && self.broke.is_none_or(|broke| at >= broke + SILENT)
+                && self
+                    .channels
+                    .values()
+                    .all(|channel| at >= channel.heard + PING_EVERY)
+        })
     }
 
     /// To be called every `TICK`
@@ -538,23 +629,23 @@ impl Session {
         let late = self.ticked.replace(now).map_or(Duration::ZERO, |before| {
             now.saturating_duration_since(before).saturating_sub(TICK)
         });
-        if late >= TICK * 2 {
-            self.heard = now.min(self.heard + late);
+        if late >= STALLED {
+            let shift = |at: &mut Instant| *at = now.min(*at + late);
+            shift(&mut self.heard);
+            shift(&mut self.alive);
             for channel in self.channels.values_mut() {
-                channel.heard = now.min(channel.heard + late);
+                shift(&mut channel.heard);
+                shift(&mut channel.answered);
             }
         }
 
         self.end_if_replaced(now);
         if self.any_works(now) {
-            self.hung_up = None;
-        } else if self
-            .hung_up
-            .is_some_and(|at| now.saturating_duration_since(at) >= HUNG_UP_FOR)
-        {
+            self.turned_away = None;
+        } else if self.has_hung_up(now) {
             self.end(Why::Stopped);
         }
-        if now.saturating_duration_since(self.heard) >= self.grace {
+        if now.saturating_duration_since(self.alive) >= self.grace {
             self.end(Why::Silent);
         }
         let dead: Vec<ChannelId> = self
@@ -570,6 +661,10 @@ impl Session {
             }
             self.todo.push(Do::Close(id));
         }
+        // Over whichever are left: the other side may not know that the last one is over
+        if self.leads && !self.offered {
+            self.begin_next();
+        }
 
         if self.next_ping.is_none_or(|at| now >= at) {
             self.next_ping = Some(now + PING_EVERY);
@@ -580,9 +675,10 @@ impl Session {
             }
         }
         for (path, history) in self.history.iter_mut().enumerate() {
-            let works = self.channels.values().any(|channel| {
-                channel.path == path && channel.joined && !is_silent(channel.heard, now)
-            });
+            let works = self
+                .channels
+                .values()
+                .any(|channel| channel.path == path && channel.is_usable(now));
             history.works_since = works.then(|| history.works_since.unwrap_or(now));
         }
         self.choose(now);
@@ -596,7 +692,7 @@ impl Session {
         if self.channels.is_empty() {
             return;
         }
-        self.number += 1;
+        self.number = 1 + self.numbers.sessions.fetch_add(1, Ordering::Relaxed);
         self.offered = true;
         for (&id, channel) in &mut self.channels {
             channel.joined = false;
@@ -634,8 +730,11 @@ impl Session {
         if !self.live {
             self.live = true;
             self.began = Some(now);
+            self.alive = now;
             self.todo.push(Do::Tell(Change::Up));
         }
+        // Streams that wait go on now, not at the next tick
+        self.choose(now);
     }
 
     fn end(&mut self, why: Why) {
@@ -653,8 +752,14 @@ impl Session {
         self.turned_away = None;
         self.hung_up = None;
         self.replaced = false;
-        for channel in self.channels.values_mut() {
+        self.is_credit = false;
+        for (&id, channel) in &mut self.channels {
             channel.joined = false;
+            // One that comes back would go on carrying what nobody here takes any more. (The
+            // leading side begins the next session over it.)
+            if !self.leads {
+                self.todo.push(Do::Send(id, Frame::GivenUp(self.number)));
+            }
         }
         for stream in std::mem::take(&mut self.streams).into_keys() {
             self.todo.push(Do::Drop(stream));
@@ -670,19 +775,17 @@ impl Session {
         if !self.live {
             return;
         }
-        let best = |usable: &dyn Fn(&Channel) -> bool| {
+        let best = |wanted: &dyn Fn(&Channel) -> bool| {
             self.channels
                 .iter()
-                .filter(|(_, channel)| {
-                    channel.joined && !is_silent(channel.heard, now) && usable(channel)
-                })
+                .filter(|(_, channel)| channel.is_usable(now) && wanted(channel))
                 .min_by_key(|(id, channel)| (channel.path, **id))
                 .map(|(&id, channel)| (id, channel.path))
         };
         let carrying = self.carrying.and_then(|id| self.channels.get(&id));
         let next = match carrying {
             // It works: only a better path that has worked for a while takes over
-            Some(current) if !is_silent(current.heard, now) => best(&|channel| {
+            Some(current) if current.works(now) => best(&|channel| {
                 channel.path < current.path
                     && self.history.get(channel.path).is_some_and(|history| {
                         history.works_since.is_some_and(|since| {
@@ -693,7 +796,10 @@ impl Session {
             // It is silent and another isn't. When they all fell silent at once it is the other
             // node (or this one's network) that is stuck: the one heard a moment longer is no
             // better, and all come back together.
-            Some(current) => best(&|channel| channel.heard >= current.heard + PING_EVERY),
+            Some(current) => best(&|channel| {
+                channel.heard >= current.heard + PING_EVERY
+                    || channel.answered >= current.answered + PING_EVERY
+            }),
             None => best(&|_| true).filter(|&(_, path)| {
                 path == 0
                     || self.over.is_some()
@@ -705,10 +811,7 @@ impl Session {
         if let Some((id, path)) = next {
             self.carry_on(id, path, now);
         }
-        let works = self
-            .channels
-            .values()
-            .any(|channel| channel.joined && !is_silent(channel.heard, now));
+        let works = self.channels.values().any(|channel| channel.is_usable(now));
         self.waiting = (!works).then(|| self.waiting.unwrap_or(now));
     }
 
@@ -721,7 +824,7 @@ impl Session {
             if !self.told_waiting && now.saturating_duration_since(since) >= WAITING_TOLD_AFTER {
                 self.told = None;
                 self.told_waiting = true;
-                self.todo.push(Do::Tell(Change::Waiting(self.heard)));
+                self.todo.push(Do::Tell(Change::Waiting(self.alive)));
             }
         } else if self.carrying.is_some()
             && let Some(over) = self.over
@@ -739,14 +842,17 @@ impl Session {
             && let Some(history) = self.history.get_mut(left)
         {
             // It failed. If it had just been taken again, it has to work for longer next time.
+            // (When all had failed, that says nothing about this one.)
             let flapped = history
                 .taken_again
                 .is_some_and(|taken| now.saturating_duration_since(taken) < FLAPPING);
-            history.back_after = if flapped {
-                (history.back_after * 2).min(BACK_AFTER_AT_MOST)
-            } else {
-                BACK_AFTER
-            };
+            if self.waiting.is_none() {
+                history.back_after = if flapped {
+                    (history.back_after * 2).min(BACK_AFTER_AT_MOST)
+                } else {
+                    BACK_AFTER
+                };
+            }
             history.works_since = None;
         }
         if self.over.is_some_and(|left| left > path)
@@ -783,7 +889,7 @@ impl Session {
                 self.todo.push(Do::Send(id, Frame::Ack { stream, offset }));
             }
         }
-        // zenoh's first, then a frame of each of the others in turn
+        // All that zenoh has first, then a frame of each of the others in turn
         let mut order: Vec<StreamId> = self.streams.keys().copied().collect();
         order.sort_by_key(|stream| {
             let kind = self.streams.get(stream).map(|it| it.kind);
@@ -792,19 +898,28 @@ impl Session {
         let mut any = true;
         while any && channel.queued < QUEUE {
             any = false;
-            for stream in &order {
-                if channel.queued >= QUEUE {
-                    self.turn = *stream;
-                    break;
-                }
-                if let Some(frame) = self
-                    .streams
-                    .get_mut(stream)
-                    .and_then(|it| it.next_frame(*stream))
+            for &stream in &order {
+                let Some(it) = self.streams.get_mut(&stream) else {
+                    continue;
+                };
+                while channel.queued < QUEUE
+                    && let Some(frame) = it.next_frame(stream)
                 {
-                    channel.queued += frame.size();
+                    // Only data is reported back once it is written
+                    if matches!(frame, Frame::Data { .. }) {
+                        channel.queued += frame.size();
+                    }
                     self.todo.push(Do::Send(id, frame));
                     any = true;
+                    if it.kind != StreamKind::Zenoh {
+                        break;
+                    }
+                }
+                if channel.queued >= QUEUE {
+                    if it.kind != StreamKind::Zenoh {
+                        self.turn = stream + 1;
+                    }
+                    break;
                 }
             }
         }
@@ -833,6 +948,11 @@ impl Session {
 
     // ---- Streams: what the other side says about them --------------------------------------
 
+    /// Whether the other side opens the streams with such a number
+    const fn is_theirs(&self, stream: StreamId) -> bool {
+        (stream % 2 == 0) == self.leads
+    }
+
     fn not_here(&mut self, id: ChannelId, stream: StreamId) {
         self.todo.push(Do::Send(id, Frame::Gone(stream)));
     }
@@ -848,8 +968,7 @@ impl Session {
             // Said again, over another connection
             return;
         }
-        let is_theirs = stream % 2 != self.next_stream % 2;
-        if !is_theirs || stream <= self.theirs {
+        if !self.is_theirs(stream) || stream <= self.theirs {
             self.not_here(id, stream);
             return;
         }
@@ -858,18 +977,20 @@ impl Session {
         self.todo.push(Do::Connect(stream, kind));
     }
 
-    fn data(&mut self, id: ChannelId, stream: StreamId, offset: u64, bytes: &Bytes, now: Instant) {
+    fn data(&mut self, id: ChannelId, stream: StreamId, offset: u64, bytes: &Bytes) {
         let Some(it) = self.streams.get_mut(&stream) else {
             self.not_here(id, stream);
             return;
         };
         it.known = true;
-        let end = offset + bytes.len() as u64;
+        let end = offset.saturating_add(bytes.len() as u64);
         if end <= it.received {
             return;
         }
-        let Some(had) = it.received.checked_sub(offset) else {
-            self.out_of_order(id, now);
+        let had = it.received.checked_sub(offset);
+        let is_allowed = end - it.delivered.min(end) <= WINDOW as u64 && it.their_end.is_none();
+        let Some(had) = had.filter(|_| is_allowed) else {
+            self.makes_no_sense(stream);
             return;
         };
         it.received = end;
@@ -877,25 +998,27 @@ impl Session {
         self.todo.push(Do::Write(stream, news));
     }
 
-    fn ended_there(&mut self, id: ChannelId, stream: StreamId, offset: u64, now: Instant) {
+    fn ended_there(&mut self, id: ChannelId, stream: StreamId, offset: u64) {
         let Some(it) = self.streams.get_mut(&stream) else {
             self.not_here(id, stream);
             return;
         };
         it.known = true;
-        if offset > it.received {
-            self.out_of_order(id, now);
-        } else if it.their_end.is_none() {
+        if it.their_end.is_some() {
+            // Said again
+        } else if offset == it.received {
             it.their_end = Some(offset);
             self.todo.push(Do::Finish(stream));
+        } else {
+            self.makes_no_sense(stream);
         }
     }
 
-    /// Something is missing before what just came. Each connection keeps its order and starts at a
-    /// byte this side has, so that can't be; over another one it is sent again.
-    fn out_of_order(&mut self, id: ChannelId, now: Instant) {
-        self.todo.push(Do::Close(id));
-        self.closed(id, false, now);
+    /// Something is missing before what just came, or there is more than there may be. Each
+    /// connection keeps its order and starts at a byte this side has, so that can't be; if it is,
+    /// the stream can't go on, and the programs at its ends begin again.
+    fn makes_no_sense(&mut self, stream: StreamId) {
+        self.abandon(stream);
     }
 
     // ---- Streams: what this node's programs do ---------------------------------------------
@@ -906,8 +1029,9 @@ impl Session {
         if !self.live {
             return None;
         }
-        let stream = self.next_stream;
-        self.next_stream += 2;
+        // The leading side's streams have odd numbers, the other's even ones
+        let before = self.numbers.streams.fetch_add(1, Ordering::Relaxed);
+        let stream = 2 * before + if self.leads { 1 } else { 2 };
         self.streams.insert(stream, Stream::new(kind, true));
         self.pump();
         Some(stream)
@@ -953,10 +1077,6 @@ impl Session {
     pub fn finished(&mut self, stream: StreamId) {
         self.delivered(stream, 1);
     }
-}
-
-fn is_silent(heard: Instant, now: Instant) -> bool {
-    now.saturating_duration_since(heard) >= SILENT
 }
 
 #[cfg(test)]

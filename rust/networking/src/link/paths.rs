@@ -15,7 +15,7 @@ use std::time::Duration;
 
 use netwatcher::Interface;
 
-use crate::membership::{TICK, WEDGE_TIMEOUT};
+use crate::membership::WEDGE_TIMEOUT;
 
 pub const PATHS_ENV: &str = "EXO_LINK_PATHS";
 pub const PEERS_ENV: &str = "EXO_LINK_PEERS";
@@ -27,12 +27,12 @@ pub const DEFAULT_GRACE: Duration = Duration::from_secs(20);
 /// The longest it can be set to. Several of exo's timers run out after 30 s of silence (the
 /// membership's wedge timeout, the election's master silence, a request's stream, a cancellation
 /// no rank takes). A drop that is ridden out must not set one off: a busy node's reports are up
-/// to 6.3 s apart, and that comes on top.
-pub const MAX_GRACE: Duration = Duration::from_secs(22);
+/// to 6.3 s apart, and after a drop it takes up to 3 s until they come again.
+pub const MAX_GRACE: Duration = Duration::from_secs(20);
 /// Shorter than it takes to notice a silent path and to try the others, it would be no grace
 const MIN_GRACE: Duration = Duration::from_secs(5);
 
-const _: () = assert!(MAX_GRACE.as_secs() + 7 + TICK.as_secs() <= WEDGE_TIMEOUT.as_secs());
+const _: () = assert!(MAX_GRACE.as_secs() + 7 + 3 <= WEDGE_TIMEOUT.as_secs());
 
 /// A path's place in the list: 0 is the one that should be used
 pub type Rank = usize;
@@ -356,27 +356,50 @@ impl Here {
             return self.path_of(SocketAddr::V6(peer));
         }
         let ip = unmapped(IpAddr::V6(*peer.ip()));
-        (0..self.networks.len()).find(|&path| self.way(path, ip, 0).is_some())
+        (0..self.networks.len()).find(|&path| self.own_towards(path, ip).is_some())
     }
 
-    /// How to reach a peer's address over a path; `None` if it can't be reached that way now
+    /// Whether this node has the address, on a path
+    pub fn is_own(&self, ip: IpAddr) -> bool {
+        self.own.iter().any(|it| it.ip == ip)
+    }
+
+    /// This node's address on the path in the same network as this one
+    fn own_towards(&self, path: Rank, ip: IpAddr) -> Option<&Own> {
+        self.global(path, ip).find(|it| {
+            contains(it.ip, it.prefix, ip)
+                || self.in_network(path, ip) && self.in_network(path, it.ip)
+        })
+    }
+
+    /// This node's addresses on the path of the same kind as this one, but for link-local ones
+    fn global(&self, path: Rank, ip: IpAddr) -> impl Iterator<Item = &Own> {
+        self.own.iter().filter(move |it| {
+            it.path == path
+                && it.ip.is_ipv4() == ip.is_ipv4()
+                && !matches!(it.ip, IpAddr::V6(own) if is_link_local(own))
+        })
+    }
+
+    /// How to reach an address that a peer has on this path; `None` if it can't be reached that
+    /// way now
     pub fn way(&self, path: Rank, ip: IpAddr, port: u16) -> Option<Way> {
-        let mut mine = self.own.iter().filter(|it| it.path == path);
         if let IpAddr::V6(v6) = ip
             && is_link_local(v6)
         {
+            let mut mine = self.own.iter().filter(|it| it.path == path);
             let own = mine.find(|it| matches!(it.ip, IpAddr::V6(own) if is_link_local(own)))?;
             return Some(Way {
                 from: None,
                 to: SocketAddr::V6(SocketAddrV6::new(v6, port, 0, own.index)),
             });
         }
-        let own = mine.find(|it| {
-            it.ip.is_ipv4() == ip.is_ipv4()
-                && !matches!(it.ip, IpAddr::V6(own) if is_link_local(own))
-                && (contains(it.ip, it.prefix, ip)
-                    || self.in_network(path, ip) && self.in_network(path, it.ip))
-        })?;
+        // A VPN's interface has an address, and no network of its own: whatever is on the path is
+        // reached from there
+        let is_alone = |it: &&Own| it.prefix == if it.ip.is_ipv4() { 32 } else { 128 };
+        let own = self
+            .own_towards(path, ip)
+            .or_else(|| self.global(path, ip).find(is_alone))?;
         Some(Way {
             from: Some(own.ip),
             to: SocketAddr::new(ip, port),
@@ -487,7 +510,7 @@ mod tests {
             ("a=en0", "a=nowhere", "", "isn't an address"),
             ("", "a=10.0.0.1", "", "needs EXO_LINK_PATHS"),
             ("a=en0", "", "soon", "isn't a number of seconds"),
-            ("a=en0", "", "30", "isn't a number of seconds"),
+            ("a=en0", "", "21", "isn't a number of seconds"),
             ("a=en0", "", "1", "isn't a number of seconds"),
             ("a=en0", "", "-1", "isn't a number of seconds"),
         ] {
@@ -575,6 +598,14 @@ mod tests {
                 to: SocketAddr::V6(SocketAddrV6::new("fe80::2".parse().expect("ip"), 5, 0, 14)),
             })
         );
+        // A VPN that is given by its interface
+        let named = Here::new(&config("vpn=utun0").paths, &mac());
+        let over = named.way(0, "100.70.0.2".parse().expect("ip"), 5);
+        assert_eq!(
+            over.and_then(|way| way.from),
+            way(2, "100.70.0.2").and_then(|way| way.from)
+        );
+        assert_eq!(named.path_to(address("::ffff:100.70.0.2", 0)), None);
         // Not over a path that isn't its own, and not when the interface is gone
         assert_eq!(way(0, "10.0.86.27"), None);
         let mut unplugged = mac();

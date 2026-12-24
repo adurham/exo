@@ -28,7 +28,9 @@ use zenoh::config::ZenohId;
 
 use super::frame::{Frame, GREETING_SIZE, Greeting, MAX_DATA, StreamKind};
 use super::paths::{Here, LinkConfig, Rank, Way, is_dialable, unmapped};
-use super::session::{Change, ChannelId, Do, Session, StreamId, TICK, WINDOW, Why};
+use super::session::{
+    Change, ChannelId, Closed, Do, Numbers, Session, StreamId, TICK, WINDOW, Why,
+};
 use crate::AbortOnDrop;
 use crate::wire::NamespaceHash;
 
@@ -47,7 +49,12 @@ const URGENT_CALL_AGAIN: Duration = Duration::from_millis(250);
 /// How long a node is called that is nowhere to be found. It has a new id when it comes back.
 const FORGET_AFTER: Duration = Duration::from_secs(60);
 /// Little enough that a ping isn't held up for long behind it on a slow path
-const SEND_BUFFER: usize = 1024 * 1024;
+const SEND_BUFFER: usize = 256 * 1024;
+/// How long a failed write waits for the reader of the same connection to say what became of it: it
+/// can tell that the other side hung up, and a write can't
+const READER_FIRST: Duration = Duration::from_millis(250);
+/// The most addresses a node may tell. A machine has a handful.
+const MAX_TOLD: usize = 64;
 /// What waits for the task that owns everything; who sends more waits
 const EVENTS: usize = 256;
 /// How often to say the same about a machine again (that it was turned away, say): each calls
@@ -181,6 +188,7 @@ impl Link {
             call_zenoh,
             nodes: HashMap::new(),
             next_line: 1,
+            numbers: Arc::default(),
             links: links.clone(),
         };
         Ok(Self {
@@ -251,8 +259,6 @@ enum Event {
     Greeted(Greeted),
     /// Nobody was reached; at these addresses the machine itself said that nothing listens
     Unanswered(Caller, Vec<Address>),
-    /// An address given by hand is this node's own
-    Myself(usize),
     Frame(LineKey, Frame),
     Wrote(LineKey, usize),
     Broke(LineKey, io::Error),
@@ -426,6 +432,7 @@ struct Hub {
     /// For each path, this node's interface on it, the latest there was
     interfaces: Vec<Option<String>>,
     next_line: ChannelId,
+    numbers: Arc<Numbers>,
     links: Arc<Mutex<Vec<NodeLink>>>,
 }
 
@@ -462,11 +469,6 @@ impl Hub {
         let node = match event {
             Event::Greeted(greeted) => self.greeted(greeted, now),
             Event::Unanswered(caller, turned_away) => self.unanswered(caller, &turned_away, now),
-            Event::Myself(index) => {
-                // It stays under way: never call it again
-                log::debug!("the {index}. address given by hand is this node's own");
-                return;
-            }
             Event::Frame((node, line), frame) => {
                 self.frame(node, line, frame, now);
                 node
@@ -516,10 +518,11 @@ impl Hub {
 
     fn node(&mut self, id: ZenohId, now: Instant) -> &mut Node {
         let paths = self.shared.config.paths.len();
+        let grace = self.shared.config.grace;
         // As without the link layer: the node with the greater id connects to the other
         let leads = self.shared.own > id;
         self.nodes.entry(id).or_insert_with(|| Node {
-            session: Session::new(leads, paths, self.shared.config.grace, now),
+            session: Session::new(leads, paths, grace, self.numbers.clone(), now),
             leads,
             lines: HashMap::new(),
             calls: (0..paths).map(|_| Call::default()).collect(),
@@ -581,7 +584,7 @@ impl Hub {
                 .collect();
             for id in dead {
                 node.lines.remove(&id);
-                node.session.closed(id, false, now);
+                node.session.closed(id, Closed::Dropped, now);
             }
             for line in node.lines.values() {
                 _ = line.frames.send(self.shared.addresses(&here));
@@ -655,8 +658,10 @@ impl Hub {
             let is_somebodys = self.nodes.values().any(|node| {
                 node.known.contains(&(known.path, address)) || node.proven.contains(&address)
             });
+            // The same list serves every node, so its own addresses are in it
+            let is_own = address.1 == self.shared.port && here.is_own(known.ip);
             let call = &mut self.known_calls[index];
-            if !is_somebodys && call.is_due(now) && here.has(known.path) {
+            if !is_somebodys && !is_own && call.is_due(now) && here.has(known.path) {
                 call.under_way = true;
                 self.shared.call(
                     Caller::Known(index),
@@ -742,6 +747,9 @@ impl Hub {
         {
             node.known.push((path, address));
         }
+        // It takes the place of the one that was made before in the same direction: whoever calls
+        // again has given that up. (Or has called twice, by its id and by an address given by hand;
+        // then both sides keep the second one, too.)
         let ours = call.is_some();
         let before: Vec<ChannelId> = node
             .lines
@@ -749,10 +757,6 @@ impl Hub {
             .filter(|(_, line)| line.ours == ours && line.path == path)
             .map(|(&line, _)| line)
             .collect();
-        if ours && before.iter().any(|&line| node.session.works(line, now)) {
-            // Called twice, by its id and by an address given by hand
-            return id;
-        }
         let Ok(line) = Line::start((id, line_id), path, ours, stream, remote, events) else {
             return id;
         };
@@ -763,10 +767,9 @@ impl Hub {
         _ = line.frames.send(addresses);
         node.lines.insert(line_id, line);
         node.session.connected(line_id, path, now);
-        // Whoever calls again has given up the connection it made before
         for old in before {
             node.lines.remove(&old);
-            node.session.closed(old, false, now);
+            node.session.closed(old, Closed::Dropped, now);
         }
         id
     }
@@ -783,12 +786,12 @@ impl Hub {
             it.path,
             it.remote
         );
-        let hung_up = matches!(
-            why.kind(),
-            io::ErrorKind::UnexpectedEof | io::ErrorKind::ConnectionReset
-        );
+        let how = match why.kind() {
+            io::ErrorKind::UnexpectedEof | io::ErrorKind::ConnectionReset => Closed::HungUp,
+            _ => Closed::Broke,
+        };
         node.seen = now;
-        node.session.closed(line, hung_up, now);
+        node.session.closed(line, how, now);
         if it.ours {
             // At once, but not over and over if it doesn't last
             let urgent = node.is_urgent(now);
@@ -806,11 +809,16 @@ impl Hub {
         let Some(node) = self.nodes.get_mut(&id) else {
             return;
         };
+        if !node.lines.contains_key(&line) {
+            return;
+        }
+        node.seen = now;
         if let Frame::Addresses(told) = &frame {
             node.told = told
                 .iter()
                 .filter(|(_, ip)| is_dialable(*ip) && !ip.is_loopback())
                 .filter_map(|(name, ip)| Some((self.shared.config.rank(name)?, *ip)))
+                .take(MAX_TOLD)
                 .collect();
             for (path, latest) in node.latest.iter_mut().enumerate() {
                 let now: Vec<IpAddr> = node
@@ -1192,11 +1200,6 @@ impl Shared {
                 }
             };
             match greeted {
-                Ok((_, greeting, _)) if greeting.from == self.own => {
-                    if let Caller::Known(index) = caller {
-                        return Event::Myself(index);
-                    }
-                }
                 Ok((stream, greeting, remote)) => {
                     if let Err(e) = check_path(self, &greeting, path) {
                         if self.is_news(remote.ip()) {
@@ -1318,7 +1321,11 @@ async fn write_line(
         }
         .await;
         let event = match written {
-            Err(e) => Event::Broke(key, e),
+            Err(e) => {
+                // Without a word from the reader until then (which would end this task) it is this
+                tokio::time::sleep(READER_FIRST).await;
+                Event::Broke(key, e)
+            }
             Ok(()) if data.is_some() => Event::Wrote(key, frame.size()),
             Ok(()) => continue,
         };

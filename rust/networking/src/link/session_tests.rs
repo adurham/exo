@@ -37,8 +37,10 @@ fn byte(stream: StreamId, side: usize, offset: u64) -> u8 {
 
 struct Wire {
     path: Rank,
-    /// Nothing arrives (a pulled cable, a frozen switch), and neither side is told
-    stalled: bool,
+    /// Nothing that a side sends arrives (a pulled cable, a frozen switch), and neither side is told
+    stalled: [bool; 2],
+    /// Nor what comes after something bigger than a packet
+    only_small: bool,
     /// Whether each side still has its end
     open: [bool; 2],
     /// What each side has sent and hasn't arrived: when it can
@@ -63,6 +65,7 @@ struct Program {
 
 struct Node {
     session: Session,
+    numbers: Arc<Numbers>,
     programs: BTreeMap<StreamId, Program>,
     changes: Vec<Change>,
     /// Streams this side saw end in order, with everything there
@@ -77,18 +80,26 @@ struct Pair {
     wires: BTreeMap<ChannelId, Wire>,
     next_wire: ChannelId,
     next_tick: [Instant; 2],
+    /// For the order in which what has arrived is read, if it isn't always the same
+    order: Option<Random>,
+    /// The paths on which only small packets get through
+    only_small: Vec<Rank>,
 }
 
 impl Pair {
     /// Side 0 leads
     fn new() -> Self {
         let now = Instant::now();
-        let node = |leads| Node {
-            session: Session::new(leads, 3, GRACE, now),
-            programs: BTreeMap::new(),
-            changes: Vec::new(),
-            complete: Vec::new(),
-            frozen: false,
+        let node = |leads| {
+            let numbers = Arc::new(Numbers::default());
+            Node {
+                session: Session::new(leads, 3, GRACE, numbers.clone(), now),
+                numbers,
+                programs: BTreeMap::new(),
+                changes: Vec::new(),
+                complete: Vec::new(),
+                frozen: false,
+            }
         };
         Self {
             now,
@@ -96,6 +107,18 @@ impl Pair {
             wires: BTreeMap::new(),
             next_wire: 1,
             next_tick: [now, now + TICK / 2],
+            order: None,
+            only_small: Vec::new(),
+        }
+    }
+
+    /// The side forgets the other node, as it does a minute after it was lost
+    fn forget(&mut self, side: usize) {
+        let node = &mut self.nodes[side];
+        assert!(!node.session.is_live() && node.programs.is_empty());
+        node.session = Session::new(side == 0, 3, GRACE, node.numbers.clone(), self.now);
+        for id in self.wires.keys().copied().collect::<Vec<_>>() {
+            self.close(id, side, Closed::Dropped);
         }
     }
 
@@ -106,7 +129,8 @@ impl Pair {
             id,
             Wire {
                 path,
-                stalled: false,
+                stalled: [false; 2],
+                only_small: self.only_small.contains(&path),
                 open: [true; 2],
                 under_way: Default::default(),
                 in_socket: Default::default(),
@@ -121,20 +145,24 @@ impl Pair {
 
     /// One side's end breaks. The other side isn't told unless the connection can still say so.
     fn cut(&mut self, id: ChannelId, side: usize) {
-        self.close(id, side, false);
+        self.close(id, side, Closed::Broke);
     }
 
-    fn close(&mut self, id: ChannelId, side: usize, hung_up: bool) {
+    fn close(&mut self, id: ChannelId, side: usize, how: Closed) {
         let Some(wire) = self.wires.get_mut(&id) else {
             return;
         };
         if !std::mem::take(&mut wire.open[side]) {
             return;
         }
-        let told = !wire.stalled && wire.open[1 - side];
-        self.nodes[side].session.closed(id, hung_up, self.now);
+        let told = !wire.stalled[side] && wire.open[1 - side];
+        self.nodes[side].session.closed(id, how, self.now);
         if told {
-            self.close(id, 1 - side, hung_up);
+            let there = match how {
+                Closed::Dropped => Closed::HungUp,
+                other => other,
+            };
+            self.close(id, 1 - side, there);
         }
         if self.wires.get(&id).is_some_and(|it| it.open == [false; 2]) {
             self.wires.remove(&id);
@@ -151,8 +179,21 @@ impl Pair {
 
     fn stall(&mut self, path: Rank, stalled: bool) {
         for wire in self.wires.values_mut().filter(|wire| wire.path == path) {
-            wire.stalled = stalled;
+            wire.stalled = [stalled; 2];
         }
+    }
+
+    /// This side's exo is killed: its machine closes everything
+    fn kill(&mut self, side: usize) {
+        self.nodes[side].frozen = true;
+        for id in self.wires.keys().copied().collect::<Vec<_>>() {
+            if let Some(wire) = self.wires.get_mut(&id)
+                && !wire.stalled[side]
+            {
+                self.close(id, 1 - side, Closed::HungUp);
+            }
+        }
+        self.settle();
     }
 
     /// Does what the sessions ask for, until neither asks for anything more now
@@ -188,8 +229,8 @@ impl Pair {
             Do::Close(id) => {
                 if let Some(wire) = self.wires.get_mut(&id) {
                     wire.open[side] = false;
-                    if !wire.stalled {
-                        self.close(id, 1 - side, true);
+                    if !wire.stalled[side] {
+                        self.close(id, 1 - side, Closed::HungUp);
                     }
                 }
                 if self.wires.get(&id).is_some_and(|it| it.open == [false; 2]) {
@@ -257,10 +298,16 @@ impl Pair {
             }
         }
         self.settle();
-        for id in self.wires.keys().copied().collect::<Vec<_>>() {
-            for side in 0..2 {
-                self.carry(id, side);
-            }
+        let mut reads: Vec<(ChannelId, usize)> = self
+            .wires
+            .keys()
+            .flat_map(|&id| [(id, 0), (id, 1)])
+            .collect();
+        if let Some(random) = &mut self.order {
+            reads.sort_by_cached_key(|_| random.next());
+        }
+        for (id, side) in reads {
+            self.carry(id, side);
         }
         for side in 0..2 {
             if !self.nodes[side].frozen {
@@ -273,7 +320,12 @@ impl Pair {
     /// Takes over what `side` has sent on this connection as far as the other side reads
     fn carry(&mut self, id: ChannelId, side: usize) {
         while let Some(wire) = self.wires.get_mut(&id) {
-            let reads = !wire.stalled && wire.open[1 - side] && !self.nodes[1 - side].frozen;
+            let stuck = wire.only_small
+                && matches!(wire.under_way[side].front(), Some((_, frame)) if frame.size() > 1_400);
+            let reads = !wire.stalled[side]
+                && !stuck
+                && wire.open[1 - side]
+                && !self.nodes[1 - side].frozen;
             // A socket takes some data even when nothing arrives
             let waiting: usize = wire.in_socket[side].iter().sum();
             let kept = if reads { 0 } else { SOCKET };
@@ -386,6 +438,11 @@ impl Pair {
             }
             for stream in &node.session.resets {
                 left.push(format!("side {side} reset {stream}"));
+            }
+            for (id, channel) in &node.session.channels {
+                if channel.queued > 0 && self.wires[id].stalled == [false; 2] {
+                    left.push(format!("side {side} {} queued on {id}", channel.queued));
+                }
             }
             for stream in node.programs.keys() {
                 left.push(format!("side {side} program {stream}"));
@@ -557,6 +614,23 @@ fn a_path_that_keeps_failing_is_trusted_later_and_later() {
 }
 
 #[test]
+fn a_drop_of_every_path_isnt_held_against_the_best_one() {
+    let mut pair = Pair::new();
+    pair.connect(0);
+    pair.run(seconds(1));
+    for _ in 0..4 {
+        pair.cut_all();
+        pair.run(seconds(5));
+        pair.connect(1);
+        pair.run(millis(100));
+        assert_eq!(pair.paths(), [Some(1), Some(1)]);
+        pair.connect(0);
+        pair.run(BACK_AFTER + millis(600));
+        assert_eq!(pair.paths(), [Some(0), Some(0)]);
+    }
+}
+
+#[test]
 fn when_everything_falls_silent_at_once_the_path_stays() {
     let mut pair = Pair::new();
     for path in 0..3 {
@@ -661,7 +735,7 @@ fn a_session_only_one_side_gave_up_ends_on_the_other_too() {
         pair.run(millis(100));
         pair.cut_all();
         // The other one heard something a little later
-        pair.nodes[1 - gives_up].session.heard += millis(1_500);
+        pair.nodes[1 - gives_up].session.alive += millis(1_500);
         while pair.nodes[gives_up].session.is_live() {
             pair.step();
         }
@@ -732,7 +806,7 @@ fn a_stopped_exo_isnt_waited_for() {
     session.turned_away(now);
     session.turned_away(now + seconds(5));
     assert!(session.is_live());
-    session.closed(id, true, now + seconds(5));
+    session.closed(id, Closed::HungUp, now + seconds(5));
     session.turned_away(now + seconds(5));
     session.turned_away(now + seconds(5) + millis(100));
     assert!(session.is_live(), "several addresses at the same moment");
@@ -748,14 +822,12 @@ fn a_stopped_exo_isnt_waited_for() {
 fn only_what_has_settled_is_told() {
     // An exo that stops closes one connection after the other
     let mut pair = Pair::new();
-    let lines = [pair.connect(0), pair.connect(1), pair.connect(2)];
+    for path in 0..3 {
+        pair.connect(path);
+    }
     pair.run(seconds(1));
     assert_eq!(pair.changes(1), [Change::Up, Change::Over(0)]);
-    pair.nodes[0].frozen = true;
-    for line in lines {
-        pair.close(line, 1, true);
-    }
-    pair.settle();
+    pair.kill(0);
     let now = pair.now;
     pair.nodes[1].session.turned_away(now);
     pair.run(millis(900));
@@ -774,7 +846,7 @@ fn an_exo_that_is_back_before_it_is_missed_is_another_one() {
     let session = &mut pair.nodes[1].session;
     session.replaced(now);
     assert!(session.is_live(), "the one it is connected to is there");
-    session.closed(id, false, now);
+    session.closed(id, Closed::Broke, now);
     session.take();
     session.tick(now);
     assert_eq!(session.take(), [Do::Tell(Change::Down(Why::Replaced))]);
@@ -802,15 +874,11 @@ fn an_exo_that_hung_up_on_everything_has_stopped() {
         pair.run(seconds(1));
         let since = pair.now;
         if others_first {
-            // One fell silent, or this node lost it, just before: that is a network failing
+            // This node lost one just before: that is a network failing
             pair.cut(lines[0], 1);
             pair.run(seconds(1));
         }
-        pair.nodes[0].frozen = true;
-        for line in lines {
-            pair.close(line, 1, true);
-        }
-        pair.settle();
+        pair.kill(0);
         while pair.nodes[1].session.is_live() {
             pair.step();
         }
@@ -818,40 +886,258 @@ fn an_exo_that_hung_up_on_everything_has_stopped() {
     };
     assert_eq!(hang_up(false), HUNG_UP_FOR.as_secs());
     assert!(hang_up(true) >= GRACE.as_secs());
-    // A path that had been silent before doesn't matter: its connection is still open here
-    for turned_away in [false, true] {
-        let mut pair = Pair::new();
-        let line = pair.connect(0);
-        pair.connect(2);
-        pair.stall(2, true);
-        pair.run(SILENT + seconds(1));
-        pair.nodes[0].frozen = true;
-        pair.close(line, 1, true);
-        let since = pair.now;
-        while pair.nodes[1].session.is_live() {
-            pair.run(millis(100));
-            if turned_away {
-                let now = pair.now;
-                pair.nodes[1].session.turned_away(now);
-                pair.settle();
+    // A path that had failed before doesn't matter: its connection is still open here, and may
+    // not even count as silent yet
+    for silent_for in [millis(1_300), SILENT + seconds(1)] {
+        for turned_away in [false, true] {
+            let mut pair = Pair::new();
+            pair.connect(0);
+            pair.connect(2);
+            pair.run(seconds(1));
+            pair.stall(2, true);
+            pair.run(silent_for);
+            pair.kill(0);
+            let since = pair.now;
+            while pair.nodes[1].session.is_live() {
+                pair.run(millis(100));
+                if turned_away {
+                    let now = pair.now;
+                    pair.nodes[1].session.turned_away(now);
+                    pair.settle();
+                }
             }
+            let took = pair.now - since;
+            let most = if turned_away { seconds(3) } else { seconds(6) };
+            assert!(took < most, "{silent_for:?} {turned_away}: {took:?}");
         }
-        let took = pair.now - since;
-        assert!(
-            took < if turned_away { seconds(1) } else { seconds(6) },
-            "{took:?}"
-        );
     }
+    // Every network fails just as a connection is replaced by a new one: nobody has stopped
+    let mut pair = Pair::new();
+    let old = pair.connect(1);
+    pair.run(seconds(1));
+    pair.connect(1);
+    pair.connect(0);
+    pair.run(millis(700));
+    pair.close(old, 0, Closed::Dropped);
+    pair.stall(0, true);
+    pair.stall(1, true);
+    pair.run(seconds(15));
+    assert!(pair.nodes[1].session.is_live());
     // One that is there calls again before that
     let mut pair = Pair::new();
     let line = pair.connect(0);
     pair.run(seconds(1));
-    pair.close(line, 1, true);
+    pair.close(line, 1, Closed::HungUp);
     pair.settle();
     pair.run(HUNG_UP_FOR - millis(500));
     pair.connect(0);
     pair.run(HUNG_UP_FOR);
     assert_eq!(pair.numbers(), [1, 1]);
+}
+
+/// What this side sends doesn't arrive, and it goes on hearing the other one
+#[test]
+fn a_path_that_works_one_way_only_is_left_too() {
+    let mut pair = Pair::new();
+    let one_way = pair.connect(0);
+    pair.connect(1);
+    pair.run(seconds(2));
+    let streams = [pair.open(0, 40_000_000), pair.open(1, 1_000)];
+    pair.wires.get_mut(&one_way).expect("it").stalled = [true, false];
+    let since = pair.now;
+    while pair.paths()[1] != Some(1) {
+        pair.step();
+    }
+    assert!(pair.now - since < seconds(4), "it hears nothing");
+    while pair.paths()[0] != Some(1) {
+        pair.step();
+    }
+    let took = pair.now - since;
+    assert!(took < UNANSWERED + millis(600), "{took:?}");
+    pair.run(seconds(2));
+    for node in &mut pair.nodes {
+        node.complete.sort_unstable();
+        assert_eq!(node.complete, streams);
+        let downs = |change: &Change| matches!(change, Change::Down(_) | Change::Waiting(_));
+        assert!(!node.changes.iter().any(downs), "{:?}", node.changes);
+    }
+}
+
+/// New connections come about, and nothing bigger than a packet gets through on them (a VPN that
+/// loses what doesn't fit, say). With another path that is no harm; without one the link must not
+/// go on looking as if it worked.
+#[test]
+fn a_path_for_small_packets_only_is_none() {
+    let mut pair = Pair::new();
+    pair.only_small = vec![0];
+    pair.connect(0);
+    pair.connect(1);
+    pair.run(seconds(2));
+    let stream = pair.open(0, 10_000_000);
+    pair.run(UNANSWERED + seconds(2));
+    assert_eq!(pair.nodes[1].complete, [stream]);
+
+    let mut pair = Pair::new();
+    pair.only_small = vec![0];
+    pair.connect(0);
+    pair.run(seconds(2));
+    let stream = pair.open(0, 10_000_000);
+    let since = pair.now;
+    while pair.nodes[0].programs.contains_key(&stream) {
+        pair.step();
+        let session = &pair.nodes[0].session;
+        if !pair.wires.keys().any(|&id| session.works(id, pair.now)) {
+            pair.connect(0);
+        }
+        assert!(pair.now - since < GRACE * 2 + seconds(8), "it goes on");
+    }
+}
+
+/// One side is certain that the other has stopped, and is wrong: the connections had only been
+/// silent for a moment, and carry again
+#[test]
+fn a_session_that_one_side_ended_ends_on_the_other_over_what_is_left() {
+    for wrong in 0..2 {
+        let mut pair = Pair::new();
+        pair.connect(0);
+        pair.connect(1);
+        pair.run(seconds(2));
+        pair.open(0, 1_000);
+        pair.stall(0, true);
+        pair.stall(1, true);
+        pair.run(seconds(4));
+        let now = pair.now;
+        let session = &mut pair.nodes[wrong].session;
+        session.turned_away(now);
+        session.turned_away(now + TURNED_AWAY_FOR);
+        assert!(!session.is_live());
+        pair.settle();
+        pair.run(seconds(1));
+        assert!(pair.nodes[1 - wrong].session.is_live());
+        pair.stall(0, false);
+        pair.stall(1, false);
+        pair.run(seconds(1));
+        assert_eq!(pair.numbers(), [2, 2], "side {wrong} was wrong");
+        for side in 0..2 {
+            assert!(pair.nodes[side].session.is_live());
+            let stream = pair.open(side, 5_000);
+            pair.run(seconds(1));
+            assert_eq!(pair.nodes[1 - side].complete.last(), Some(&stream));
+        }
+        pair.nothing_left();
+    }
+}
+
+#[test]
+fn a_refusal_long_ago_doesnt_count() {
+    let mut pair = Pair::new();
+    pair.connect(0);
+    pair.run(seconds(1));
+    for _ in 0..3 {
+        pair.stall(0, true);
+        pair.run(seconds(5));
+        let now = pair.now;
+        pair.nodes[0].session.turned_away(now);
+        pair.settle();
+        pair.stall(0, false);
+        pair.run(seconds(5));
+    }
+    assert_eq!(pair.numbers(), [1, 1]);
+}
+
+/// One exo is frozen for so long that the other forgets it, and wakes where it was: in a session,
+/// with streams, whose numbers mustn't come again
+#[test]
+fn an_exo_that_wakes_long_after_it_was_forgotten_begins_anew() {
+    for frozen in 0..2 {
+        let mut pair = Pair::new();
+        pair.connect(0);
+        pair.run(seconds(2));
+        for side in 0..2 {
+            let stream = pair.open(side, 1_000);
+            pair.nodes[side]
+                .programs
+                .get_mut(&stream)
+                .expect("it")
+                .to_send = u64::MAX;
+        }
+        pair.run(millis(100));
+        pair.nodes[frozen].frozen = true;
+        pair.run(seconds(80));
+        pair.forget(1 - frozen);
+        pair.nodes[frozen].frozen = false;
+        pair.run(millis(30));
+        pair.connect(0);
+        pair.run(seconds(2));
+        assert_eq!(pair.numbers()[0], pair.numbers()[1], "side {frozen} woke");
+        for side in 0..2 {
+            assert!(pair.nodes[side].session.is_live());
+            let stream = pair.open(side, 50_000);
+            pair.run(seconds(1));
+            assert_eq!(pair.nodes[1 - side].complete.last(), Some(&stream));
+        }
+        pair.nothing_left();
+    }
+}
+
+#[test]
+fn a_stream_that_was_dropped_isnt_opened_by_what_was_under_way() {
+    let mut pair = Pair::new();
+    let slow = pair.connect(1);
+    let fast = pair.connect(0);
+    pair.run(seconds(1));
+    let session = &mut pair.nodes[1].session;
+    session.take();
+    session.received(fast, Frame::Reset(41), pair.now);
+    let kind = StreamKind::Api;
+    session.received(slow, Frame::Open { stream: 41, kind }, pair.now);
+    let gone = |id| Do::Send(id, Frame::Gone(41));
+    assert_eq!(session.take(), [gone(fast), gone(slow)]);
+}
+
+#[test]
+fn what_zenoh_has_to_say_goes_first() {
+    let mut pair = Pair::new();
+    pair.connect(0);
+    pair.run(seconds(1));
+    let session = &mut pair.nodes[0].session;
+    let big = session.open(StreamKind::Api).expect("a session");
+    let zenoh = session.open(StreamKind::Zenoh).expect("a session");
+    let piece = Bytes::from(vec![0; MAX_DATA]);
+    for _ in 0..20 {
+        session.send(big, piece.clone());
+    }
+    session.take();
+    for _ in 0..100 {
+        session.send(zenoh, Bytes::from_static(b"event"));
+    }
+    session.wrote(1, QUEUE);
+    let streams: Vec<StreamId> = session
+        .take()
+        .into_iter()
+        .filter_map(|todo| match todo {
+            Do::Send(_, Frame::Data { stream, .. }) => Some(stream),
+            _ => None,
+        })
+        .collect();
+    assert!(streams.len() > 100, "{}", streams.len());
+    assert!(streams[..100].iter().all(|&stream| stream == zenoh));
+}
+
+/// The ticks come late because the machine is busy, and nobody is there any more
+#[test]
+fn a_slow_process_counts_the_silence_all_the_same() {
+    let mut pair = Pair::new();
+    pair.connect(0);
+    pair.run(seconds(1));
+    let since = pair.now;
+    let session = &mut pair.nodes[0].session;
+    let mut now = since;
+    while session.is_live() {
+        now += millis(1_200);
+        session.tick(now);
+    }
+    assert!(now - since < GRACE + seconds(3), "{:?}", now - since);
 }
 
 #[test]
@@ -923,7 +1209,7 @@ fn a_stream_ends_on_both_sides_though_the_last_word_is_lost() {
     pair.nodes[0].programs.get_mut(&stream).expect("it").to_send = u64::MAX;
     pair.run(millis(100));
     // Side 1 has sent all it had. Now side 0 ends, too, and nothing side 1 says arrives.
-    pair.wires.get_mut(&second).expect("it").stalled = true;
+    pair.wires.get_mut(&second).expect("it").stalled = [true; 2];
     let program = pair.nodes[0].programs.get_mut(&stream).expect("it");
     program.to_send = program.sent;
     while pair.nodes[1].programs.contains_key(&stream) {
@@ -936,27 +1222,40 @@ fn a_stream_ends_on_both_sides_though_the_last_word_is_lost() {
     pair.nothing_left();
 }
 
+/// Nothing that keeps to the rules says such things. The stream is dropped on both sides, and only
+/// that.
 #[test]
-fn a_connection_with_a_gap_is_given_up() {
+fn a_stream_with_a_gap_or_too_much_is_given_up() {
     let mut pair = Pair::new();
     let id = pair.connect(0);
     pair.run(seconds(1));
-    let stream = pair.open(0, 10);
+    let last = pair.open(0, 10);
     pair.run(millis(100));
     let session = &mut pair.nodes[1].session;
     session.take();
-    let frame = Frame::Open {
-        stream: stream + 2,
-        kind: StreamKind::Api,
-    };
-    session.received(id, frame, pair.now);
-    let frame = Frame::Data {
-        stream: stream + 2,
-        offset: 5,
+    let data = |stream, offset| Frame::Data {
+        stream,
+        offset,
         bytes: Bytes::from_static(b"hello"),
     };
-    session.received(id, frame, pair.now);
-    assert!(session.take().contains(&Do::Close(id)));
+    let mut stream = last;
+    for wrong in [
+        |stream| [(stream, 5)].to_vec(),
+        |stream| [(stream, u64::MAX - 2)].to_vec(),
+        |stream| [(stream, 0), (stream, WINDOW as u64)].to_vec(),
+    ] {
+        stream += 2;
+        let kind = StreamKind::Api;
+        session.received(id, Frame::Open { stream, kind }, pair.now);
+        for (stream, offset) in wrong(stream) {
+            session.received(id, data(stream, offset), pair.now);
+        }
+        let todo = session.take();
+        assert!(todo.contains(&Do::Drop(stream)), "{todo:?}");
+        assert!(todo.contains(&Do::Send(id, Frame::Reset(stream))));
+        assert!(!todo.contains(&Do::Close(id)));
+    }
+    assert!(session.is_live() && session.streams.is_empty());
 }
 
 #[test]
@@ -1013,6 +1312,7 @@ fn whatever_happens_to_the_connections_nothing_is_lost_or_repeated() {
 fn storm(seed: u64, long: bool) {
     let mut random = Random(seed.wrapping_mul(0x9E37_79B9_7F4A_7C15) | 1);
     let mut pair = Pair::new();
+    pair.order = Some(Random(random.next() | 1));
     let mut opened = 0;
     let mut outage_ends = pair.now;
     let end = pair.now + seconds(120);
@@ -1028,16 +1328,41 @@ fn storm(seed: u64, long: bool) {
             let ids: Vec<_> = pair.wires.keys().copied().collect();
             if !ids.is_empty() {
                 let id = ids[random.below(ids.len() as u64) as usize];
-                match random.below(3) {
-                    0 => pair.cut(id, random.below(2) as usize),
-                    1 => pair.wires.get_mut(&id).expect("it").stalled = true,
+                let side = random.below(2) as usize;
+                let wire = pair.wires.get_mut(&id).expect("it");
+                match random.below(4) {
+                    0 => pair.cut(id, side),
+                    1 => wire.stalled = [true; 2],
+                    2 => wire.stalled[side] = true,
                     _ => {
                         if !outage {
-                            pair.wires.get_mut(&id).expect("it").stalled = false;
+                            wire.stalled = [false; 2];
                         }
                     }
                 }
                 pair.settle();
+            }
+        }
+        if long {
+            // One side alone is certain that the other has stopped, and is wrong
+            if random.one_in(300) {
+                let now = pair.now;
+                let session = &mut pair.nodes[random.below(2) as usize].session;
+                session.turned_away(now);
+                session.turned_away(now + TURNED_AWAY_FOR);
+                pair.settle();
+            }
+            // One is frozen for 10 s or so
+            let side = random.below(2) as usize;
+            if random.one_in(if pair.nodes[side].frozen { 500 } else { 4_000 }) {
+                pair.nodes[side].frozen = !pair.nodes[side].frozen;
+            }
+            for side in 0..2 {
+                let node = &pair.nodes[side];
+                if !node.session.is_live() && !node.frozen && random.one_in(2_000) {
+                    pair.forget(side);
+                    pair.settle();
+                }
             }
         }
         // An outage, and never two so close that they are one longer than the grace
@@ -1047,7 +1372,7 @@ fn storm(seed: u64, long: bool) {
             quiet_from = outage_ends + seconds(6);
             if random.one_in(2) {
                 for wire in pair.wires.values_mut() {
-                    wire.stalled = true;
+                    wire.stalled = [true; 2];
                 }
             } else {
                 pair.cut_all();
@@ -1055,11 +1380,11 @@ fn storm(seed: u64, long: bool) {
         }
         if !outage && pair.now < quiet_from {
             // After one there is a connection again
-            if !pair.wires.values().any(|wire| !wire.stalled) {
+            if !pair.wires.values().any(|wire| wire.stalled == [false; 2]) {
                 pair.connect(random.below(3) as usize);
             }
         }
-        if !long && !outage && !pair.wires.values().any(|wire| !wire.stalled) {
+        if !long && !outage && !pair.wires.values().any(|wire| wire.stalled == [false; 2]) {
             pair.connect(random.below(3) as usize);
         }
         let side = random.below(2) as usize;
@@ -1075,13 +1400,17 @@ fn storm(seed: u64, long: bool) {
             pair.settle();
         }
     }
-    assert!(opened > 50, "seed {seed}: {opened}");
+    // (Nobody opens one while the two aren't linked)
+    assert!(long || opened > 50, "seed {seed}: {opened}");
     // Calm again: everything under way comes to its end
     for id in pair.wires.keys().copied().collect::<Vec<_>>() {
-        if pair.wires[&id].stalled {
+        if pair.wires[&id].stalled != [false; 2] {
             pair.cut(id, 0);
             pair.cut(id, 1);
         }
+    }
+    for node in &mut pair.nodes {
+        node.frozen = false;
     }
     pair.settle();
     pair.connect(0);
