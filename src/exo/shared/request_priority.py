@@ -46,6 +46,9 @@ lane behaves the same out of the box; set the fork-stock values to disable):
   EXO_TP_INTERLEAVED_PREFILL=0    1: decode-during-prefill for a model that is
                                   split over nodes (tensor parallel), too.
                                   Has to be the same on every node.
+  EXO_TP_COMPARE_TOKENS=1         such a model stops if its nodes ever write
+                                  different tokens (0: they don't compare). The
+                                  same on every node, too.
   EXO_UNLABELED_CLASS=stream      what an unlabelled request is:
                                   stream (old rule) | normal | interactive |
                                   background.
@@ -124,6 +127,10 @@ def prefill_cap_active() -> int:
 
 def tp_interleaved_prefill() -> bool:
     return _env_truthy("EXO_TP_INTERLEAVED_PREFILL", False)
+
+
+def tp_compare_tokens() -> bool:
+    return _env_truthy("EXO_TP_COMPARE_TOKENS", True)
 
 
 def bg_decode_per_prefill() -> int:

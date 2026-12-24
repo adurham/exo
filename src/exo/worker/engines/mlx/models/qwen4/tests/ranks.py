@@ -140,10 +140,19 @@ class Forget:
 
 
 @dataclass(frozen=True)
+class Slip:
+    """The rank writes other words than the other one in this step"""
+
+    rank: int
+    at: int
+
+
+@dataclass(frozen=True)
 class Script:
     asks: Sequence[Ask]
     cancels: Sequence[Cancel] = ()
     forgets: Sequence[Forget] = ()
+    slips: Sequence[Slip] = ()
     # A clock that shows this many seconds more after each step, at its rank's own rate
     seconds_per_step: float | None = None
     clock_rates: tuple[float, float] = (1.0, 1.0)
@@ -231,6 +240,19 @@ class _Lane:
             event_sender=Sink(),
             prefill_step_size=256,
         )
+        self._slips: Sequence[Slip] = ()
+        decode = self.engine._gen.step
+
+        def step() -> list[tuple[int, Any]]:
+            results = decode()
+            if Slip(self.rank, int(self.now)) not in self._slips:
+                return results
+            return [
+                (uid, it.model_copy(update={"token": (it.token + 1) % VOCAB}))
+                for uid, it in results
+            ]
+
+        self.engine._gen.step = step
 
     def collect(self) -> list[str]:
         """The runner's pipe of cancellations. The engine looks as a step begins, and may again"""
@@ -311,6 +333,7 @@ class _Lane:
 
         self._names = [ask.name for ask in script.asks]
         self._open = list(script.cancels)
+        self._slips = script.slips
         if not script.keep_cache:
             self.prefix_cache.clear()
         modules = {"batch_generate": batch_generate, "generate": generate}

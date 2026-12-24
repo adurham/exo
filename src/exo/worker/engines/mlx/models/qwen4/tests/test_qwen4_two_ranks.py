@@ -17,6 +17,7 @@ from exo.worker.engines.mlx.models.qwen4.tests.ranks import (
     Ranks,
     Record,
     Script,
+    Slip,
 )
 
 ENVIRONMENT = {
@@ -183,6 +184,21 @@ def test_a_prompt_only_one_rank_has_cached_is_read_again(
     (whole,) = alone.run(Script([turn]))
     assert after.cached["chat"] == 0
     assert after.answers == whole.answers
+
+
+def test_ranks_that_write_different_words_stop() -> None:
+    """Nobody would notice: the client gets the first one's, and from there on they mean nothing.
+    A sampled word too, whose random numbers each rank draws for itself"""
+    chat = Ask("chat", _tokens(30, 1), 40, temperature=0.8, seed=3)
+    beside = Ask("beside", _tokens(50, 2), 40)
+    with Ranks(2, ENVIRONMENT) as ranks:
+        _in_step(ranks.run(Script([chat, beside])))
+        with pytest.raises(AssertionError, match="have written different tokens"):
+            ranks.run(Script([chat, beside], slips=[Slip(1, 12)]))
+        # They can be told not to compare
+    with Ranks(2, {**ENVIRONMENT, "EXO_TP_COMPARE_TOKENS": "0"}) as ranks:
+        first, second = ranks.run(Script([chat, beside], slips=[Slip(1, 12)]))
+        assert first.answers != second.answers
 
 
 @pytest.mark.slow
