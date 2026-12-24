@@ -1,9 +1,13 @@
 """Every rule of loading and unloading on demand, and every failure it has an answer to, on two
 simulated Studios with the timers of production (see lab.py, which also checks after each test
-that no request was cut off and that no two models ever shared a node)."""
+that no request was cut off and that no two models ever shared a node).
+
+Each test runs with the home model whole on one Studio and split over both: what is loaded when
+doesn't depend on that. When it takes which form is in test_home_form.py."""
 
 import pytest
 
+import exo.api.residency.tests.lab as lab_module
 from exo.api.residency import controller
 from exo.api.residency.requests import RefusedError
 from exo.api.residency.tests.lab import (
@@ -24,6 +28,18 @@ from exo.shared.types.worker.instances import InstanceSettings
 MonkeyPatch = pytest.MonkeyPatch
 
 
+@pytest.fixture(autouse=True, params=["whole", "split"])
+def form(request: pytest.FixtureRequest, monkeypatch: MonkeyPatch) -> str:
+    name = str(request.param)  # pyright: ignore[reportAny]
+    monkeypatch.setattr(lab_module, "SPLIT", name == "split")
+    return name
+
+
+# For the tests of what is only there without the split form
+whole = pytest.mark.parametrize("form", ["whole"], indirect=True)
+
+
+@whole
 async def test_the_home_model_is_loaded_on_the_apis_node(
     monkeypatch: MonkeyPatch,
 ) -> None:
@@ -336,6 +352,7 @@ async def test_the_way_home_is_open_whatever_the_count(
         assert it.controller.journal.alerts == 1
 
 
+@whole
 async def test_a_full_home_model_gets_a_second_one_on_the_other_node(
     monkeypatch: MonkeyPatch,
 ) -> None:
@@ -353,6 +370,7 @@ async def test_a_full_home_model_gets_a_second_one_on_the_other_node(
         assert it.loaded() == {QWEN: 2}
 
 
+@whole
 async def test_a_second_one_that_is_called_off_as_it_gets_ready_cuts_nothing_off(
     monkeypatch: MonkeyPatch,
 ) -> None:
@@ -384,6 +402,7 @@ async def test_helpers_never_bring_up_a_second_one(monkeypatch: MonkeyPatch) -> 
         assert it.controller.transition is None
 
 
+@whole
 async def test_a_guest_request_calls_the_second_one_off(
     monkeypatch: MonkeyPatch,
 ) -> None:
@@ -397,6 +416,7 @@ async def test_a_guest_request_calls_the_second_one_off(
         assert all(c.outcome == "served" for c in calls)
 
 
+@whole
 async def test_both_go_for_the_guest(monkeypatch: MonkeyPatch) -> None:
     async with lab(monkeypatch) as it:
         await it.home()
@@ -408,6 +428,7 @@ async def test_both_go_for_the_guest(monkeypatch: MonkeyPatch) -> None:
         assert it.loaded() == {DEEPSEEK: 1}
 
 
+@whole
 async def test_a_conversation_stays_on_its_instance_until_that_is_full(
     monkeypatch: MonkeyPatch,
 ) -> None:
@@ -524,6 +545,7 @@ async def test_a_game_during_a_guests_load(
         await it.home()
 
 
+@whole
 async def test_a_game_takes_the_second_home_model_only(
     monkeypatch: MonkeyPatch,
 ) -> None:
@@ -575,11 +597,13 @@ async def test_memory_that_does_not_come_back(monkeypatch: MonkeyPatch) -> None:
         assert it.cluster.launched == [QWEN, QWEN]
 
 
+@whole
 async def test_memory_that_something_else_has_costs_the_home_model_nothing(
     monkeypatch: MonkeyPatch,
 ) -> None:
     """What a game left behind, say, and known before the guest is asked for"""
     async with lab(monkeypatch) as it:
+        # (Only with nothing of ours on its device can it be known)
         await it.home()
         it.cluster.memory_lost[S2] = 40.0
         await it.seconds(130)
@@ -613,6 +637,7 @@ async def test_a_runner_that_can_not_be_stopped(monkeypatch: MonkeyPatch) -> Non
         assert it.controller.status()["stuckOn"] == []
 
 
+@whole
 async def test_the_home_model_is_tried_again_and_on_the_other_node(
     monkeypatch: MonkeyPatch,
 ) -> None:
@@ -633,6 +658,7 @@ async def test_the_home_model_is_tried_again_and_on_the_other_node(
         assert it.cluster.stopped == [QWEN, QWEN]
 
 
+@whole
 async def test_a_game_that_starts_while_the_guest_waits_costs_nothing(
     monkeypatch: MonkeyPatch,
 ) -> None:
@@ -937,6 +963,7 @@ async def test_a_start_with_the_guest_left_over_from_before(
         await it.home()
 
 
+@whole
 async def test_a_home_model_left_on_the_other_node_only(
     monkeypatch: MonkeyPatch,
 ) -> None:
@@ -956,7 +983,7 @@ async def test_a_home_model_left_on_the_other_node_only(
 
 
 async def test_an_instance_without_our_settings_is_replaced(
-    monkeypatch: MonkeyPatch,
+    monkeypatch: MonkeyPatch, form: str
 ) -> None:
     async with lab(monkeypatch) as it:
         await it.home()
@@ -969,7 +996,7 @@ async def test_an_instance_without_our_settings_is_replaced(
         await it.seconds(5)
         await it.home()
         (launch,) = it.cluster.launches()
-        assert launch.settings.max_prefix_sessions == 8
+        assert launch.settings.max_prefix_sessions == (8 if form == "whole" else 9)
 
 
 async def test_by_hand_goes_through_the_controller_and_counts_no_swap(

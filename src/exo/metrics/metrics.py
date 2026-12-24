@@ -334,6 +334,12 @@ class ResidencyNumbers:
     # By role, reason, and whether that is the rules at work
     refusals: Mapping[tuple[str, str, bool], int]
     crashes: Mapping[str, int]
+    # Whether the home model runs split over several nodes; None: it isn't meant to
+    home_split: bool | None
+    # How long it has run whole though the nodes for that are there
+    home_whole_s: float
+    # Requests that started again after their instance went away
+    started_again: int
     alerts: int
     frozen_s: float
     beat_age_s: float
@@ -363,7 +369,14 @@ def set_residency(numbers: ResidencyNumbers) -> None:
         ("alerts", numbers.alerts),
         ("frozen_s", numbers.frozen_s),
         ("beat_age_s", numbers.beat_age_s),
+        ("home_whole_s", numbers.home_whole_s),
+        ("started_again", numbers.started_again),
         *((f"{role}_crashes", count) for role, count in numbers.crashes.items()),
+        *(
+            [("home_split", int(numbers.home_split))]
+            if numbers.home_split is not None
+            else []
+        ),
     ):
         _residency_numbers.labels(what=what).set(value)
 

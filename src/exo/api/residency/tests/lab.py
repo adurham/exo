@@ -43,14 +43,33 @@ QWEN = ModelId("test/qwen4")
 DEEPSEEK = ModelId("test/deepseek")
 S1, S2 = NodeId("studio-1"), NodeId("studio-2")
 TOTAL_GIB = 122.0
+# On each node: Qwen4 whole, and split over both. It is read whole and then cut in either case
 FOOTPRINT = {QWEN: 58.0, DEEPSEEK: 107.0}
+SPLIT_FOOTPRINT = {QWEN: 42.0, DEEPSEEK: 107.0}
 LOAD_SECONDS = {QWEN: 30.0, DEEPSEEK: 120.0}
 
 
-def config(**changes: object) -> ResidencyConfig:
-    """As on the Studios"""
+# Whether Qwen4 has its split form, where a test doesn't say (see test_controller.py)
+SPLIT = True
+
+
+def config(*, split: bool | None = None, **changes: object) -> ResidencyConfig:
+    """As on the Studios. Without `split`, Qwen4 always runs whole, on one or on both."""
+    if split is None:
+        split = SPLIT
+    home_split = ManagedModel(
+        model_id=QWEN,
+        sharding=Sharding.Tensor,
+        instance_meta=InstanceMeta.MlxJaccl,
+        nodes=2,
+        settings=InstanceSettings(max_prefix_sessions=9),
+        min_free_gib=62,
+        no_progress_s=90,
+        load_max_s=180,
+    )
     return ResidencyConfig.model_validate(
         {
+            "home_split": home_split if split else None,
             "home": ManagedModel(
                 model_id=QWEN,
                 if_loaded_aliases=("qwen4-if-loaded",),
@@ -90,6 +109,8 @@ class Running:
     # What becomes of its load
     fails_at: float | None = None
     hangs: bool = False
+    # Set once it is gone without having been told to stop, with the requests it had
+    lost: anyio.Event = field(default_factory=anyio.Event)
 
 
 @final
@@ -100,7 +121,8 @@ class FakeCluster(Cluster):
         self.away: set[NodeId] = set()
         # Runner processes, and when each is gone once its instance was stopped
         self.processes: dict[NodeId, dict[str, float | None]] = {S1: {}, S2: {}}
-        self.memory: dict[str, tuple[NodeId, float]] = {}
+        # What each holds, while it loads (until then) and afterwards
+        self.memory: dict[str, tuple[NodeId, float, float, float]] = {}
         self.exit_seconds = {QWEN: 1.0, DEEPSEEK: 5.0}
         self.memory_lag = 2.0
         self.never_exits: set[NodeId] = set()
@@ -111,6 +133,8 @@ class FakeCluster(Cluster):
         self.in_flight: dict[InstanceId, int] = {}
         self.violations: list[str] = []
         self.launched: list[ModelId] = []
+        # The same, with the number of nodes
+        self.forms: list[tuple[ModelId, int]] = []
         self.stopped: list[ModelId] = []
 
     @property
@@ -157,7 +181,11 @@ class FakeCluster(Cluster):
         for runner, gone_at in list(self.processes[node].items()):
             if gone_at is not None and self.now() >= gone_at + self.memory_lag:
                 self.memory.pop(runner, None)
-        used = sum(gib for at, gib in self.memory.values() if at == node)
+        used = sum(
+            loading if self.now() < until else loaded
+            for at, loading, loaded, until in self.memory.values()
+            if at == node
+        )
         return TOTAL_GIB - used - self.memory_lost.get(node, 0.0)
 
     def name_of(self, node: NodeId) -> str:
@@ -201,6 +229,7 @@ class FakeCluster(Cluster):
                 self.violations.append(f"{model} launched beside a model on {node}")
             if (self.free_gib(node) or 0) < FOOTPRINT[model]:
                 self.violations.append(f"{model} doesn't fit on {node}")
+        split = len(launch.nodes) > 1
         how = (
             "ok"
             if ready or not self.next_loads[model]
@@ -214,10 +243,13 @@ class FakeCluster(Cluster):
             fails_at=now + 10 if how == "fail" else None,
             hangs=how == "hang",
         )
+        held = SPLIT_FOOTPRINT[model] if split else FOOTPRINT[model]
+        until = self.running[deployment_id].ready_at
         for node, runner in launch.runners.items():
             self.processes[node][runner] = None
-            self.memory[runner] = (node, FOOTPRINT[model])
+            self.memory[runner] = (node, FOOTPRINT[model], held, until)
         self.launched.append(model)
+        self.forms.append((model, len(launch.nodes)))
         return deployment_id
 
     def _alive(self, node: NodeId) -> list[str]:
@@ -255,10 +287,24 @@ class FakeCluster(Cluster):
     def lose(self, node: NodeId) -> None:
         """A game: exo and its runners are gone from the node within seconds"""
         self.away.add(node)
-        self.in_flight.clear()
+        for it in self.running.values():
+            if node in it.launch.nodes:
+                self._end_requests(it)
         for runner in self.processes[node]:
             self.processes[node][runner] = self.now()
             self.memory.pop(runner, None)
+
+    def _end_requests(self, it: Running) -> None:
+        """Of an instance that is lost: they can't be finished, and nobody cut them off"""
+        assert it.launch.instance is not None
+        self.in_flight.pop(it.launch.instance.instance_id, None)
+        it.lost.set()
+
+    def take(self, node: NodeId) -> None:
+        """A game, as the cluster sees it a moment later: the node has said goodbye, and what
+        ran on it is out of the state"""
+        self.lose(node)
+        self.drop_lost()
 
     def crash(self, model: ModelId, *, dropped: bool) -> None:
         """The runners of one instance die. The cluster shows them as failed, or has dropped the
@@ -267,8 +313,7 @@ class FakeCluster(Cluster):
         for node, runner in it.launch.runners.items():
             self.processes[node][runner] = self.now()
             self.memory.pop(runner, None)
-        assert it.launch.instance is not None
-        self.in_flight.pop(it.launch.instance.instance_id, None)
+        self._end_requests(it)
         it.fails_at = self.now()
         if dropped:
             del self.running[it.launch.deployment_id]
@@ -292,7 +337,7 @@ class FakeCluster(Cluster):
         """What the master does with instances that lost a node, managed ones for good"""
         for it in list(self.running.values()):
             if it.launch.nodes & self.away:
-                self.in_flight.clear()
+                self._end_requests(it)
                 self.remove(it.launch)
 
 
@@ -303,7 +348,11 @@ class Call:
 
     role: Role
     started: float
+    # How long its prompt is read, with nothing for its client yet
+    reads: float = 0.0
     outcome: str = "open"
+    # The number of nodes of the instance that serves it
+    nodes: int = 0
     admitted: float | None = None
     ended: float | None = None
     instance: InstanceId | None = None
@@ -363,6 +412,23 @@ class Lab:
             "home",
         )
 
+    def form(self) -> int | None:
+        """On how many nodes the home model runs, None if it doesn't"""
+        found = [
+            len(it.nodes)
+            for it in self.cluster.launches()
+            if it.model_id == QWEN and self.cluster.usable(it)
+        ]
+        return max(found, default=None)
+
+    async def runs(self, nodes: int, within: float = 400) -> None:
+        """Until the home model runs on this many nodes, and nothing is under way"""
+        await self.until(
+            lambda: self.form() == nodes and self.controller.transition is None,
+            within,
+            f"the home model on {nodes}",
+        )
+
     async def guest(self) -> None:
         await self.until(
             lambda: self.loaded() == {DEEPSEEK: 1}
@@ -379,8 +445,9 @@ class Lab:
         primary: bool = True,
         conversation: str | None = None,
         can_wait: bool = True,
+        reads: float = 0.0,
     ) -> Call:
-        call = Call(role, self.now())
+        call = Call(role, self.now(), reads)
         lease = self.controller.enter(
             role, primary=primary, conversation=conversation, can_wait=can_wait
         )
@@ -398,13 +465,22 @@ class Lab:
             lease.close()
 
     async def _be_served(self, call: Call, lease: Lease, seconds: float) -> None:
-        controller, in_flight = self.controller, self.cluster.in_flight
+        """As the API does it (exo.api.main: _managed_chunks)"""
+        controller = self.controller
         try:
             if not await controller.ask(lease):
                 await controller.wait(lease)
+            if not await self._serve(call, lease, seconds):
+                await controller.again(lease)
+                await controller.wait(lease)
+                if not await self._serve(call, lease, seconds):
+                    call.outcome = "cut"
         except RefusedError as error:
             call.outcome = error.refusal.reason
-            return
+
+    async def _serve(self, call: Call, lease: Lease, seconds: float) -> bool:
+        """False: its instance went away before its client had anything"""
+        controller, in_flight = self.controller, self.cluster.in_flight
         model = controller.config.model(call.role).model_id
         candidates = sorted(
             (
@@ -416,16 +492,29 @@ class Lab:
         )
         if not candidates:
             self.cluster.violations.append(f"{model}: admitted with nothing to run on")
-            return
+            return True
         call.instance = controller.order(lease, candidates, in_flight)[0]
         controller.sent_to(lease, call.instance)
         call.admitted = self.now()
         in_flight[call.instance] = in_flight.get(call.instance, 0) + 1
+        running = next(
+            it
+            for it in self.cluster.running.values()
+            if it.launch.instance and it.launch.instance.instance_id == call.instance
+        )
+        call.nodes = len(running.launch.nodes)
         try:
-            await self.seconds(seconds)
-            call.outcome = "served"
+            with anyio.move_on_after((call.reads + seconds) / SPEED) as done:
+                await running.lost.wait()
         finally:
             in_flight[call.instance] = max(0, in_flight.get(call.instance, 0) - 1)
+        if done.cancelled_caught:
+            call.outcome = "served"
+        elif self.now() - call.admitted < call.reads and call.nodes > 1:
+            return False
+        else:
+            call.outcome = "cut"
+        return True
 
     async def pulse(self) -> None:
         """What the API passes on: runners reporting progress, and changes of the state"""
@@ -446,6 +535,7 @@ async def lab(
     monkeypatch: pytest.MonkeyPatch,
     residency: ResidencyConfig | None = None,
     before: Callable[[Lab], None] | None = None,
+    within: float = 60,
 ) -> AsyncIterator[Lab]:
     monkeypatch.setattr(controller_module, "_POLL", 0.002)
     monkeypatch.setattr(controller_module, "_TICK", 0.004)
@@ -455,7 +545,7 @@ async def lab(
             before(it)
         tg.start_soon(it.controller.run)
         tg.start_soon(it.pulse)
-        with anyio.fail_after(60):
+        with anyio.fail_after(within):
             yield it
         # What GET /residency sends
         json.dumps(it.controller.status())

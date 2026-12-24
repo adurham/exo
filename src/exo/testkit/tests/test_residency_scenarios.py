@@ -43,6 +43,17 @@ CONFIG: dict[str, Any] = {
         "load_max_s": 30,
         "unload_max_s": 60,
     },
+    "home_split": {
+        "model_id": QWEN,
+        "sharding": "Tensor",
+        "instance_meta": "MlxRing",
+        "nodes": 2,
+        "settings": {"maxPrefixSessions": 9},
+        "min_free_gib": 62,
+        "no_progress_s": 8,
+        "load_max_s": 30,
+        "unload_max_s": 60,
+    },
     "guest": {
         "model_id": DEEPSEEK,
         "sharding": "Tensor",
@@ -68,6 +79,14 @@ CONFIG: dict[str, Any] = {
         "memory_return_s": 20,
         "guest_backoff_s": 8,
         "home_backoff_s": 2,
+        "split_settle_wanted_s": 4,
+        "split_settle_s": 15,
+        "split_steady_s": 3,
+        "split_quiet_s": 8,
+        "split_patience_s": 40,
+        "split_force_s": 80,
+        "split_lasts_s": 15,
+        "link_lost_s": 4,
     },
     "max_swaps": 6,
 }
@@ -95,7 +114,9 @@ class Reply:
 
 
 class Studios:
-    def __init__(self, root: Path, **changes: Any) -> None:
+    def __init__(
+        self, root: Path, environment: dict[str, str] | None = None, **changes: Any
+    ) -> None:
         root.mkdir(parents=True, exist_ok=True)
         file = root / "residency.json"
         config = {**CONFIG, **changes}
@@ -113,6 +134,7 @@ class Studios:
                 "EXO_RESIDENCY_CONFIG": str(file),
                 MEMORY_ENV: str(MACHINE_GIB),
                 "EXO_JIT_ENABLED": "0",
+                **(environment or {}),
             },
             # Studio 1 is the master whenever it is there; Studio 2 has no API
             arguments_of={0: ("--force-master",)},
@@ -142,6 +164,19 @@ class Studios:
             return None, 0
         ready = [it for it in status["models"][role]["instances"] if it["ready"]]
         return role, len(ready)
+
+    def form(self) -> str | None:
+        """How the home model runs, once nothing is under way"""
+        status = self.status()
+        form: str | None = status["homeForm"]["now"]
+        return form if status["state"] == "steady" else None
+
+    def is_split(self, within: float = 60) -> None:
+        self.cluster.wait_for(
+            lambda: _quietly(self.form) == "split",
+            timeout=within,
+            what="the home model split",
+        )
 
     def wait(self, role: str, instances: int = 1, within: float = 60) -> None:
         try:
@@ -207,7 +242,9 @@ class Studios:
                         reply.first_text_after = time.monotonic() - reply.started
                 reply.finish = choice.get("finish_reason") or reply.finish
 
-    def ask_later(self, model: str, prompt: str = "x", **options: Any) -> "Later":
+    def ask_later(
+        self, model: str, prompt: str = "x", **options: Any
+    ) -> "Later[Reply]":
         return Later(lambda: self.ask(model, prompt, **options))
 
     def runners(self, index: int) -> list[int]:
@@ -235,19 +272,19 @@ class Studios:
         return self.cluster.chat_in_background(prompt, model=model, via=0)
 
 
-class Later:
-    def __init__(self, run: Callable[[], Reply]) -> None:
-        self.reply: Reply | None = None
+class Later[T]:
+    def __init__(self, run: Callable[[], T]) -> None:
+        self.reply: T | None = None
         self._thread = threading.Thread(target=self._run, args=(run,), daemon=True)
         self._thread.start()
 
-    def _run(self, run: Callable[[], Reply]) -> None:
+    def _run(self, run: Callable[[], T]) -> None:
         self.reply = run()
 
     def done(self) -> bool:
         return not self._thread.is_alive()
 
-    def wait(self, timeout: float = 90) -> Reply:
+    def wait(self, timeout: float = 90) -> T:
         self._thread.join(timeout)
         assert self.reply is not None, "no answer in time"
         return self.reply
@@ -255,7 +292,16 @@ class Later:
 
 @pytest.fixture
 def studios(tmp_path: Path) -> Iterator[Studios]:
-    it = Studios(tmp_path)
+    yield from _studios(Studios(tmp_path))
+
+
+@pytest.fixture
+def apart(tmp_path: Path) -> Iterator[Studios]:
+    """Without the split form: the home model runs whole, on one node or on each"""
+    yield from _studios(Studios(tmp_path, home_split=None))
+
+
+def _studios(it: Studios) -> Iterator[Studios]:
     try:
         it.start()
         it.wait("home")
@@ -280,13 +326,13 @@ def test_a_day(studios: Studios) -> None:
     helpers go elsewhere at once; the home model comes back when it may."""
     it = studios
     (home,) = it.status()["models"]["home"]["instances"]
-    assert home["maxPrefixSessions"] == 8
-    assert (
-        it.cluster.nodes[0].node_id
-        in next(
+    assert home["maxPrefixSessions"] == 9
+    assert it.form() == "split"
+    assert set(
+        next(
             iter(it.cluster.state(0).instances.values())  # pyright: ignore[reportOptionalMemberAccess]
         ).shard_assignments.node_to_runner
-    )
+    ) == {node.node_id for node in it.cluster.nodes}
     assert it.ask(HELPER).ok
     assert it.ask(QWEN, service_tier="flex").ok
     assert it.ask("gpt-4o").status == 404
@@ -320,6 +366,7 @@ def test_a_day(studios: Studios) -> None:
 
     metrics = httpx.get(f"{it.url}/metrics").text
     assert f'exo_residency_loaded{{model_id="{QWEN}",role="home"}} 1.0' in metrics
+    assert 'exo_residency_number{what="home_split"} 1.0' in metrics
     assert 'reason="other_model_in_use",role="home"} 1.0' in metrics
     log = it.cluster.nodes[0].home / "exo_log" / "residency.jsonl"
     events = [json.loads(line) for line in log.read_text().splitlines()]
@@ -344,8 +391,12 @@ def test_steady_home_use_gives_way_and_no_answer_is_cut_short(studios: Studios) 
     assert all(r.status_code == 503 for r in results if not r.ok)
 
 
-def test_four_long_streams_bring_up_a_second_home_model(studios: Studios) -> None:
-    it = studios
+def test_four_long_streams_bring_up_a_second_home_model(apart: Studios) -> None:
+    it = apart
+    (home,) = it.status()["models"]["home"]["instances"]
+    assert home["maxPrefixSessions"] == 8 and it.status()["homeForm"] is None
+    assert len(it.runners(0)) == 1 and it.runners(1) == []
+    assert it.post("/residency/form/split").status_code == 409
     streams = [it.chat(QWEN, f"long {n} [stub tokens=400 rate=20]") for n in range(4)]
     it.wait("home", 2, within=30)
     more = [
@@ -388,7 +439,7 @@ def test_a_load_that_fails(studios: Studios) -> None:
     it.wait("home")
     again = it.ask(DEEPSEEK)
     assert again.status == 503 and again.headers["x-exo-residency"] == "failure"
-    assert len(it.runners(0)) == 1 and it.runners(1) == []
+    assert len(it.runners(0)) == len(it.runners(1)) == 1
     it.cluster.configure_stub(STUB)
     time.sleep(9)
     assert it.ask(DEEPSEEK, "three [stub tokens=5]").ok
@@ -444,6 +495,109 @@ def test_a_game_takes_the_other_node(studios: Studios) -> None:
     it.wait("home", within=60)
 
 
+def test_a_game_takes_half_of_the_home_model(studios: Studios) -> None:
+    """Split over both nodes, when exo is killed on one. Who has nothing of the answer yet gets all
+    of it, from what is loaded then; who has a part is told that there is no more. Afterwards it is
+    split again, as soon as nobody uses it, and until then it serves."""
+    it = studios
+    reading = it.chat(QWEN, "reading [stub tokens=20 prefill=6]")
+    in_one_piece = it.ask_later(QWEN, "x [stub tokens=60 rate=15]", stream=False)
+    writing = it.chat(QWEN, "writing [stub tokens=400 rate=20]")
+    time.sleep(2)
+    it.cluster.kill(1)
+    cut = writing.result(30)
+    assert not cut.ok and cut.content and cut.problems() == [], cut.summary()
+    read = reading.result(60)
+    assert read.ok and read.problems() == [], read.summary()
+    piece = in_one_piece.wait()
+    assert piece.ok and len(piece.text.split()) == 60, piece
+    assert it.form() == "whole" and it.serves() == ("home", 1)
+    assert it.status()["startedAgain"] == 2
+    assert it.ask(DEEPSEEK).status == 503
+
+    it.cluster.restart(1)
+    chats = 0
+    until = time.monotonic() + 12
+    while time.monotonic() < until:
+        assert it.ask(QWEN, f"chat {chats} [stub tokens=3]").ok
+        assert it.form() == "whole"
+        chats += 1
+        time.sleep(1)
+    it.cluster.wait_for(
+        lambda: it.status()["transition"] is not None, timeout=60, what="the change"
+    )
+    # In the middle of it: held, not refused
+    assert it.ask(QWEN, "held [stub tokens=5]").ok
+    it.is_split()
+    assert [len(it.runners(n)) for n in (0, 1)] == [1, 1]
+    assert it.status()["alerts"] == 0
+    assert it.status()["swapsInWindow"] == 0
+
+
+def test_a_split_load_that_fails_goes_on_whole(studios: Studios) -> None:
+    """In the same go, because somebody may be waiting for it; and is tried again later"""
+    it = studios
+    assert it.post("/residency/form/whole").json()["outcome"] == "ready, whole"
+    # There is a second rank only when it is split
+    it.cluster.configure_stub(
+        STUB.model_copy(
+            update={
+                "fault_phase": "load",
+                "fault": "crash",
+                "fault_model": str(QWEN),
+                "fault_rank": 1,
+                "fault_limit": 1,
+            }
+        )
+    )
+    changing = Later(lambda: it.post("/residency/form/split"))
+    it.cluster.wait_for(
+        lambda: it.status()["transition"] is not None, timeout=20, what="the change"
+    )
+    assert it.ask(QWEN, "waits [stub tokens=5]").ok
+    changed = changing.wait().json()
+    assert changed["outcome"] == "ready, whole"
+    assert changed["homeForm"]["splitFailures"] == 1
+    assert it.status()["alerts"] == 1
+    it.is_split()
+    assert it.ask(QWEN, "and on [stub tokens=5]").ok
+
+
+def test_the_form_by_hand(studios: Studios) -> None:
+    """To measure one against the other. It waits for the answers in flight."""
+    it = studios
+    long = it.chat(QWEN, "long [stub tokens=100 rate=20]")
+    time.sleep(1)
+    moved = it.post("/residency/form/whole")
+    assert moved.status_code == 200 and moved.json()["outcome"] == "ready, whole"
+    assert long.result(1).ok and it.runners(1) == []
+    metrics = httpx.get(f"{it.url}/metrics").text
+    assert 'exo_residency_number{what="home_split"} 0.0' in metrics
+    time.sleep(12)
+    assert it.form() == "whole" and it.status()["homeForm"]["byHand"] == "whole"
+    back = it.post("/residency/form/split").json()
+    assert back["homeForm"]["now"] == "split"
+    assert it.post("/residency/form/sideways").status_code == 422
+    assert it.post("/residency/form/auto").json()["homeForm"]["byHand"] is None
+    assert it.form() == "split" and it.status()["swapsInWindow"] == 0
+
+
+def test_a_split_home_model_that_hangs(tmp_path: Path) -> None:
+    """One rank stops in the middle of an answer, and the other one waits for it: as when the link
+    between them dies without a word. Both are stopped, and it is loaded again."""
+    it = Studios(tmp_path, environment={"EXO_RUNNER_HANG_TIMEOUT_SECONDS": "6"})
+    try:
+        it.start()
+        it.is_split()
+        stuck = it.chat(QWEN, "stuck [stub tokens=90 rate=20 fault=hang at=30 rank=1]")
+        beside = it.chat(QWEN, "beside [stub tokens=200 rate=20]")
+        assert not stuck.result(60).ok and not beside.result(60).ok
+        assert it.ask(QWEN, "later [stub tokens=5]").ok
+        assert it.status()["models"]["home"]["crashes"] == 1
+    finally:
+        it.cluster.close()
+
+
 def test_the_deciding_node_dies_in_the_middle_of_a_swap(studios: Studios) -> None:
     it = studios
     it.cluster.expect_fallbacks = True
@@ -457,13 +611,18 @@ def test_the_deciding_node_dies_in_the_middle_of_a_swap(studios: Studios) -> Non
         what="the load",
     )
     time.sleep(1)
+    half = it.runners(1)
     it.cluster.kill(0)
     it.cluster.restart(0)
     it.cluster.wait_for(
         lambda: _quietly(it.serves) == ("home", 1), timeout=150, what="home again"
     )
     assert it.ask(QWEN).ok
-    it.cluster.wait_for(lambda: it.runners(1) == [], timeout=60, what="no half left")
+    it.cluster.wait_for(
+        lambda: not any(psutil.pid_exists(pid) for pid in half),
+        timeout=60,
+        what="no half left",
+    )
     it.cluster.wait_for(
         lambda: it.ask(DEEPSEEK, "and on [stub tokens=5]").ok, timeout=150, what="guest"
     )
@@ -494,11 +653,11 @@ def test_a_cut_cable(studios: Studios) -> None:
     assert len(it.runners(0)) == len(it.runners(1)) == 1
 
 
-def test_the_other_node_comes_back_and_this_one_goes_on(studios: Studios) -> None:
+def test_the_other_node_comes_back_and_this_one_goes_on(apart: Studios) -> None:
     """After a game: exo starts again there, and is alone and its own master until it has found
     this node. It has this node's model on its disk, and sees no instance of it: no reason for this
     node, which it tells about that later, to stop its own."""
-    it = studios
+    it = apart
     assert it.ask(QWEN).ok
     before = it.runners(0)
     it.cluster.kill(1)
@@ -515,10 +674,10 @@ def test_the_other_node_comes_back_and_this_one_goes_on(studios: Studios) -> Non
     assert it.ask(DEEPSEEK, "both of them [stub tokens=5]").ok
 
 
-def test_a_restart_beside_a_second_home_model(studios: Studios) -> None:
+def test_a_restart_beside_a_second_home_model(apart: Studios) -> None:
     """exo restarts on the API's node while the other one has a home model too: that one goes (the
     new master doesn't know it), the first comes back, and both nodes can be used again"""
-    it = studios
+    it = apart
     it.cluster.expect_fallbacks = True
     streams = [it.chat(QWEN, f"long {n} [stub tokens=300 rate=20]") for n in range(4)]
     it.wait("home", 2, within=30)
@@ -609,7 +768,12 @@ def test_a_crashed_runner(studios: Studios) -> None:
         what="the home model again",
     )
     assert it.ask(QWEN).ok
-    assert it.status()["models"]["home"]["crashes"] == 1
+    # Counted once it is certain that no device went with it, which can be after it is back
+    it.cluster.wait_for(
+        lambda: it.status()["models"]["home"]["crashes"] == 1,
+        timeout=10,
+        what="the crash counted",
+    )
     assert it.ask(DEEPSEEK, "warm [stub tokens=5]").ok
     cut = it.chat(DEEPSEEK, "cut [stub tokens=900 rate=20]")
     time.sleep(1.5)
@@ -696,7 +860,7 @@ def test_many_swaps_leave_nothing_behind(studios: Studios) -> None:
         assert it.ask(model, f"{turn} [stub tokens=5]").ok
         it.post("/residency/load/home")
     it.cluster.wait_for(lambda: free() == before, timeout=20, what="the memory back")
-    assert len(it.runners(0)) == 1 and it.runners(1) == []
+    assert len(it.runners(0)) == len(it.runners(1)) == 1
     assert it.status()["alerts"] == 0
 
 
@@ -775,10 +939,10 @@ def test_the_first_start_after_the_old_lane(tmp_path: Path) -> None:
             lambda: _quietly(it.serves) == ("home", 1), timeout=60, what="home"
         )
         time.sleep(5)
-        assert it.serves() == ("home", 1)
-        assert len(it.runners(0)) == 1 and it.runners(1) == []
+        assert it.serves() == ("home", 1) and it.form() == "split"
+        assert len(it.runners(0)) == len(it.runners(1)) == 1
         (home,) = it.status()["models"]["home"]["instances"]
-        assert home["maxPrefixSessions"] == 8
+        assert home["maxPrefixSessions"] == 9
         assert it.ask(DEEPSEEK, "x [stub tokens=5]").ok
     finally:
         it.cluster.close()

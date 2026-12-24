@@ -12,7 +12,7 @@ from datetime import datetime, timezone
 from functools import partial
 from http import HTTPStatus
 from pathlib import Path
-from typing import Annotated, Any, Literal, cast, final
+from typing import Annotated, Any, Final, Literal, cast, final
 from uuid import uuid4
 
 import anyio
@@ -252,6 +252,7 @@ from exo.shared.request_errors import (
     INTERRUPTED,
     MODEL_NOT_READY,
     GenerationErrorCode,
+    generation_error_code,
 )
 from exo.shared.residency_config import ResidencyConfig, Role, residency_config
 from exo.shared.serving import (
@@ -466,6 +467,29 @@ class ModelNotReadyError(HTTPException):
             detail=not_ready.message,
             headers={"Retry-After": str(not_ready.retry_after_seconds)},
         )
+
+
+# What a request is told when its instance, or a device of it, went away
+_INSTANCE_WENT: Final[frozenset[GenerationErrorCode | None]] = frozenset(
+    {
+        "device_left",
+        "device_unreachable",
+        "model_stopped",
+        "model_failed",
+        "model_stalled",
+        "interrupted",
+    }
+)
+
+
+def _instance_went_away(stream: ServeStream, chunk: object) -> bool:
+    """Whether a request ends here because its instance did. Only of one over several devices:
+    a model that crashes on its only device may do so over the request, and would again."""
+    return (
+        isinstance(chunk, ErrorChunk)
+        and len(stream.nodes) > 1
+        and generation_error_code(chunk.error_message) in _INSTANCE_WENT
+    )
 
 
 @final
@@ -739,6 +763,7 @@ class API:
         self.app.post("/residency/pause")(self.pause_residency)
         self.app.post("/residency/resume")(self.resume_residency)
         self.app.post("/residency/load/{role}")(self.load_by_hand)
+        self.app.post("/residency/form/{form}")(self.use_form_by_hand)
         self.app.get("/instance/placement")(self.get_placement)
         self.app.get("/instance/previews")(self.get_placement_previews)
         self.app.get("/instance/await", response_model=None)(self.await_instance)
@@ -1254,6 +1279,26 @@ class API:
         """Load this model now, once the requests in flight have ended. Answers when it serves."""
         return await self._go(self._managed(), role)
 
+    async def use_form_by_hand(
+        self, form: Literal["split", "whole", "auto"]
+    ) -> dict[str, Any]:
+        """Run the home model split over the nodes, or whole on one, until exo restarts or this
+        is set to "auto" (by the rules) again. Answers once it is so; if it can't be now, says
+        why, and does it when it can."""
+        residency = self._managed()
+        if residency.config.home_split is None:
+            raise HTTPException(
+                status_code=409,
+                detail="The residency file has no form of the home model over several nodes.",
+            )
+        moved = await residency.use_form(None if form == "auto" else form)
+        status = residency.status()
+        return {
+            "outcome": moved and moved.outcome,
+            "resident": status["resident"],
+            "homeForm": status["homeForm"],
+        }
+
     def stop_loading_models(self) -> None:
         """This node is about to leave the cluster, which removes its instances: the residency
         controller must not answer that by loading a model"""
@@ -1319,42 +1364,78 @@ class API:
         assert self._residency is not None
         task_params = task_params.model_copy(update={"model": model})
         command_id = CommandId()
+        stream: ServeStream | None = None
         try:
             if await self._residency.ask(lease):
                 stream = await self._start_text(task_params, command_id, lease)
-                return command_id, self._token_chunk_stream(stream)
         except RefusedError as error:
             lease.close()
             raise ModelAwayError(error.refusal) from error
         except BaseException:
             lease.close()
             raise
-        return command_id, self._held_chunks(task_params, command_id, lease)
+        return command_id, self._managed_chunks(task_params, command_id, lease, stream)
 
-    async def _held_chunks(
+    async def _managed_chunks(
         self,
         task_params: TextGenerationTaskParams,
         command_id: CommandId,
         lease: Lease,
+        stream: ServeStream | None,
     ) -> AsyncGenerator[
         TokenChunk | ErrorChunk | ToolCallChunk | PrefillProgressChunk, None
     ]:
+        """The output of a request to a model the residency controller loads on demand. One
+        without a stream waits for its model first.
+
+        A request whose instance goes away under it, to a game that takes one of its devices,
+        say, starts again, once, if its client has nothing of the answer yet: its prompt was
+        still being read, or its client gets the answer in one piece."""
         assert self._residency is not None
         try:
-            try:
-                await self._residency.wait(lease)
-                stream = await self._start_text(task_params, command_id, lease)
-            except (RefusedError, HTTPException) as error:
-                message = (
-                    error.refusal.message
-                    if isinstance(error, RefusedError)
-                    else str(error.detail)
+            for first in (True, False):
+                try:
+                    if stream is None:
+                        await self._residency.wait(lease)
+                        stream = await self._start_text(task_params, command_id, lease)
+                except (RefusedError, HTTPException) as error:
+                    message = (
+                        error.refusal.message
+                        if isinstance(error, RefusedError)
+                        else str(error.detail)
+                    )
+                    yield ErrorChunk(model=task_params.model, error_message=message)
+                    return
+                kept: list[
+                    TokenChunk | ErrorChunk | ToolCallChunk | PrefillProgressChunk
+                ] = []
+                said_something = False
+                async with contextlib.aclosing(
+                    self._token_chunk_stream(stream)
+                ) as chunks:
+                    async for chunk in chunks:
+                        if (
+                            first
+                            and not said_something
+                            and _instance_went_away(stream, chunk)
+                        ):
+                            break
+                        if not task_params.stream:
+                            kept.append(chunk)
+                            continue
+                        if not isinstance(chunk, PrefillProgressChunk):
+                            said_something = True
+                        yield chunk
+                    else:
+                        for chunk in kept:
+                            yield chunk
+                        return
+                logger.warning(
+                    f"Request {command_id} lost its instance before its client had "
+                    "anything of the answer: it starts again"
                 )
-                yield ErrorChunk(model=task_params.model, error_message=message)
-                return
-            async with contextlib.aclosing(self._token_chunk_stream(stream)) as chunks:
-                async for chunk in chunks:
-                    yield chunk
+                stream = None
+                await self._residency.again(lease)
         finally:
             lease.close()
 

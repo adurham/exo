@@ -5,6 +5,9 @@ With it, two models take turns in the cluster: the ``home`` model, which is load
 nothing else is asked for, and the ``guest``, which needs every node and is loaded for as long as
 it is used. They never share a node.
 
+The home model can have a second form, ``home_split``: one instance over several nodes, for as
+long as they are there. Without them, or without that form, it runs whole on one node.
+
 One writer decides what is loaded: the controller in the API's process (exo.api.residency). The
 master reads the same file only to know which models to leave to it: it doesn't place them again
 by itself after a lost node (exo.master.deployments), because by then the other model may be
@@ -110,8 +113,27 @@ class Timers(_Strict):
     scale_out_after_s: Seconds = 20.0
     # A guest that can't reach one of its nodes for this long is given up
     node_away_s: Seconds = 15.0
-    # At start, how long the other nodes have to show up before the home model is loaded
+    # At start, how long this node has to show up in the cluster's state before the home model is
+    # loaded
     settle_s: Seconds = 20.0
+    # ... and how long what its split form needs has to show up, too: the first while a request
+    # waits, the second while none does
+    split_settle_wanted_s: Seconds = 15.0
+    split_settle_s: Seconds = 45.0
+    # From whole to split. That form has to have been possible for split_steady_s without a
+    # break, and the home model unused for split_quiet_s: it loses its cached prompts. After
+    # split_patience_s, home_quiet_s is quiet enough; after split_force_s any moment without a
+    # request in flight is
+    split_steady_s: Seconds = 60.0
+    split_quiet_s: Seconds = 300.0
+    split_patience_s: Seconds = 1800.0
+    split_force_s: Seconds = 7200.0
+    # One that lasted less than this, whatever ended it, is tried again only after a pause:
+    # those of a guest that failed to load
+    split_lasts_s: Seconds = 1800.0
+    # From split to whole, with nothing having failed yet: the link between its nodes has been
+    # gone for this long, and nothing was served since
+    link_lost_s: Seconds = 30.0
     # How long freed memory has to come back
     memory_return_s: Seconds = 120.0
     # Waits after a failed load: doubled each time, up to the last
@@ -124,6 +146,8 @@ class Timers(_Strict):
 class ResidencyConfig(_Strict):
     home: ManagedModel
     guest: ManagedModel
+    # The home model as one instance over several nodes; null: it always runs whole
+    home_split: ManagedModel | None = None
     timers: Timers = Timers()
     # The home model is full with this many requests in flight on one instance
     home_full_at: int = Field(default=4, ge=1)
@@ -140,6 +164,13 @@ class ResidencyConfig(_Strict):
             raise ValueError(f"home and guest share the names {sorted(shared)}")
         if self.home.nodes != 1:
             raise ValueError("the home model must run on one node")
+        if (split := self.home_split) is not None:
+            if split.model_id != self.home.model_id:
+                raise ValueError("home_split must be the home model")
+            if split.nodes < 2:
+                raise ValueError("home_split must run on several nodes")
+            if split.names != {str(split.model_id)}:
+                raise ValueError("home_split can't have names of its own")
         if self.guest.max_replicas != 1:
             raise ValueError("the guest runs once")
         if self.timers.hold_load_s > self.timers.hold_total_s:
@@ -148,6 +179,11 @@ class ResidencyConfig(_Strict):
 
     def model(self, role: Role) -> ManagedModel:
         return self.home if role == "home" else self.guest
+
+    def form(self, role: Role, nodes: int) -> ManagedModel | None:
+        """The model as it is launched on this many nodes. None: it isn't"""
+        forms = (self.home, self.home_split) if role == "home" else (self.guest,)
+        return next((it for it in forms if it is not None and it.nodes == nodes), None)
 
     def role_of(self, name: str) -> tuple[Role, bool] | None:
         """The role of the model that goes by this name, and whether the name asks for it only
@@ -203,7 +239,9 @@ def main() -> None:
         config = read_residency_config(Path(sys.argv[1]))
     except ResidencyConfigError as error:
         raise SystemExit(str(error)) from None
-    print(f"ok: home {config.home.model_id}, guest {config.guest.model_id}")
+    split = config.home_split
+    on = f", on {split.nodes} nodes when they are there" if split is not None else ""
+    print(f"ok: home {config.home.model_id}{on}; guest {config.guest.model_id}")
 
 
 if __name__ == "__main__":

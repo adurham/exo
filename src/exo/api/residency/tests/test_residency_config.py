@@ -55,6 +55,12 @@ def test_a_good_file_is_read_as_it_was_written(tmp_path: Path) -> None:
         (("timers", "guest_quite_s"), 5, "guest_quite_s"),
         (("timers", "hold_total_s"), 10, "hold_load_s"),
         (("guest", "settings", "jit"), True, "jit"),
+        (("home_split", "model_id"), str(DEEPSEEK), "must be the home model"),
+        (("home_split", "nodes"), 1, "one node can't run over RDMA"),
+        (("home_split", "max_replicas"), 2, "replicas"),
+        (("home_split", "if_loaded_aliases"), ["q"], "names of its own"),
+        (("home_split", "settings", "max_prefix_sessions"), None, "max_prefix_session"),
+        (("home_splt",), {}, "home_splt"),
     ],
 )
 def test_a_mistake_is_named(
@@ -62,6 +68,26 @@ def test_a_mistake_is_named(
 ) -> None:
     with pytest.raises(ResidencyConfigError, match=said):
         read_residency_config(written(tmp_path, *path, value=value))
+
+
+def test_the_home_model_needs_no_split_form(tmp_path: Path) -> None:
+    whole = read_residency_config(written(tmp_path, "home_split", value=None))
+    assert whole.home_split is None and whole == config(split=False)
+    assert whole.form("home", 1) == whole.home
+    assert whole.form("home", 2) is None
+
+
+def test_the_forms_of_a_model() -> None:
+    """By the number of nodes, which is how an instance found in the cluster is told"""
+    both = config(split=True)
+    assert both.form("home", 1) is both.home
+    assert both.form("home", 2) is both.home_split
+    assert both.form("home", 3) is None
+    assert both.form("guest", 2) is both.guest
+    assert both.form("guest", 1) is None
+    # They are one model: by either form's name, it is the home model
+    assert both.home_split is not None
+    assert both.role_of(str(both.home_split.model_id)) == ("home", False)
 
 
 def test_a_missing_file_is_an_error(tmp_path: Path) -> None:

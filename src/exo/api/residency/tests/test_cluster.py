@@ -61,6 +61,15 @@ HOME = ManagedModel(
     settings=InstanceSettings(max_prefix_sessions=8),
     min_free_gib=62,
 )
+HOME_SPLIT = ManagedModel(
+    model_id=QWEN,
+    sharding=Sharding.Tensor,
+    instance_meta=InstanceMeta.MlxJaccl,
+    nodes=2,
+    settings=InstanceSettings(max_prefix_sessions=8),
+    min_free_gib=62,
+    coordinator_prefix=CABLE,
+)
 GUEST = ManagedModel(
     model_id=DEEPSEEK,
     sharding=Sharding.Tensor,
@@ -222,20 +231,23 @@ async def test_the_home_model_is_placed_whole_on_the_node_it_is_meant_for(
     assert instance.settings == InstanceSettings(max_prefix_sessions=8)
 
 
-async def test_the_guest_is_split_over_both_with_its_control_channel_on_the_cable() -> (
-    None
-):
-    instance = await cluster(studios()).plan(GUEST, None, as_if_empty=False)
+@pytest.mark.parametrize("model", [HOME_SPLIT, GUEST], ids=["home", "guest"])
+async def test_a_model_is_split_over_both_with_its_control_channel_on_the_cable(
+    model: ManagedModel,
+) -> None:
+    instance = await cluster(studios()).plan(model, None, as_if_empty=False)
     assert isinstance(instance, MlxJacclInstance)
     assignments = instance.shard_assignments
     ranks: dict[NodeId, int] = {}
     for node, runner in assignments.node_to_runner.items():
         shard = assignments.runner_to_shard[runner]
         assert isinstance(shard, TensorShardMetadata)
+        # Each has a part of every layer
+        assert (shard.start_layer, shard.end_layer) == (0, shard.n_layers)
         ranks[node] = shard.device_rank
     assert ranks == {ONE: 0, TWO: 1}
     assert instance.jaccl_coordinators[TWO].startswith(f"{CABLE}1:")
-    assert instance.settings == GUEST.settings
+    assert instance.settings == model.settings
 
 
 def test_two_devices_of_one_name_are_told_apart() -> None:
@@ -258,6 +270,14 @@ async def test_the_settings_reach_the_launch() -> None:
     ]
 
 
+async def test_the_split_home_model_fits_where_the_guest_does_not() -> None:
+    """What a game left on the other device may keep the guest away, and not the home model"""
+    plans = cluster(studios(free_gib=70))
+    await plans.plan(HOME_SPLIT, None, as_if_empty=False)
+    with pytest.raises(CannotPlaceError, match="memory"):
+        await plans.plan(GUEST, None, as_if_empty=False)
+
+
 async def test_the_guest_beside_a_loaded_model() -> None:
     """It doesn't fit now, and would with nothing else there"""
     plans = cluster(studios(free_gib=61.8))
@@ -272,18 +292,19 @@ async def test_the_guest_beside_a_loaded_model() -> None:
         (studios(), {TWO}, "2 devices that have its files, and 1 is connected"),
         (studios(cable=False), set[NodeId](), "RDMA"),
         (
-            studios(files={QWEN: (ONE, TWO), DEEPSEEK: (ONE,)}),
+            studios(files={QWEN: (ONE,), DEEPSEEK: (ONE,)}),
             set[NodeId](),
             "2 devices that have its files, and 1 is connected",
         ),
     ],
 )
-async def test_what_stands_in_the_guests_way(
-    state: State, away: set[NodeId], said: str
+@pytest.mark.parametrize("model", [HOME_SPLIT, GUEST], ids=["home", "guest"])
+async def test_what_stands_in_the_way_of_a_split_model(
+    state: State, away: set[NodeId], said: str, model: ManagedModel
 ) -> None:
     """Never on fewer nodes, never without RDMA instead"""
     with pytest.raises(CannotPlaceError, match=said):
-        await cluster(state, away).plan(GUEST, None, as_if_empty=True)
+        await cluster(state, away).plan(model, None, as_if_empty=True)
 
 
 async def test_a_control_channel_on_another_network_is_refused(
