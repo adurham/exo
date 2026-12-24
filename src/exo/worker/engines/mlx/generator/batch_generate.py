@@ -166,6 +166,10 @@ _LOOP_DETECT_ENABLED = os.environ.get("EXO_LOOP_DETECT", "1") != "0"
 _LOOP_DETECT_WINDOW = int(os.environ.get("EXO_LOOP_DETECT_WINDOW", "160"))
 _LOOP_DETECT_MAX_PERIOD = int(os.environ.get("EXO_LOOP_DETECT_MAX_PERIOD", "24"))
 _LOOP_DETECT_MIN_REPEATS = int(os.environ.get("EXO_LOOP_DETECT_MIN_REPEATS", "6"))
+# A cycle without letters (digits, a rule, a table row) is not degeneration, up to
+# this many tokens. The block detector below ends most of them after 95 to 815, but
+# it never sees one of 13, 17, 19 or 23 tokens.
+_LOOP_DETECT_MAX_WORDLESS = 1000
 # What to DO when a repetition loop is detected:
 #   "error" (default) — fail the turn cleanly with finish_reason="error"
 #     (-> ErrorChunk -> 500 -> hermes classifies it retryable and retries).
@@ -531,6 +535,12 @@ def _is_wordless_text(text: str) -> bool:
     return text != "" and not any(ch.isalpha() for ch in text)
 
 
+def _loop_window(window: int, max_period: int) -> int:
+    """How many token ids to keep: also enough to see that a cycle without letters is
+    over its limit."""
+    return max(window, _LOOP_DETECT_MAX_WORDLESS + max_period)
+
+
 def _detect_token_loop(
     token_ids: list[int],
     max_period: int = _LOOP_DETECT_MAX_PERIOD,
@@ -550,7 +560,8 @@ def _detect_token_loop(
     in 80 seconds on 2026-12-23, each for a run of six zeros). The scan goes on
     to longer periods, which can have words. Sustained single-glyph spam is still
     caught, later, by the block-hash long-period detector (72+ identical tokens =
-    3 identical 24-token blocks). With ``token_text=None`` all cycles count.
+    3 identical 24-token blocks), and at the latest here, after
+    ``_LOOP_DETECT_MAX_WORDLESS`` tokens. With ``token_text=None`` all cycles count.
     """
     n = len(token_ids)
     if n < min_repeats:
@@ -569,7 +580,10 @@ def _detect_token_loop(
         if repeats >= min_repeats:
             if token_text is not None and period > wordless:
                 try:
-                    if _is_wordless_text(token_text(cycle)):
+                    if (
+                        period * repeats < _LOOP_DETECT_MAX_WORDLESS
+                        and _is_wordless_text(token_text(cycle))
+                    ):
                         wordless = period * repeats
                 except Exception:  # noqa: BLE001 - a decode fault must not weaken it
                     pass
@@ -4729,8 +4743,9 @@ class ExoBatchGenerator:
             if _LOOP_DETECT_ENABLED and response.finish_reason != "stop":
                 ids = state.recent_token_ids
                 ids.append(int(response.token))
-                if len(ids) > _LOOP_DETECT_WINDOW:
-                    del ids[: len(ids) - _LOOP_DETECT_WINDOW]
+                keep = _loop_window(_LOOP_DETECT_WINDOW, _LOOP_DETECT_MAX_PERIOD)
+                if len(ids) > keep:
+                    del ids[: len(ids) - keep]
                 # Once we've decided to terminate, no need to keep scanning.
                 # Otherwise scan every token (not just until first warn) so the
                 # termination fires the instant the cycle crosses threshold.

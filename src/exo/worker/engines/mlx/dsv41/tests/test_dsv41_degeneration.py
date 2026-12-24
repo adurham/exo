@@ -54,6 +54,8 @@ def _loop_truncation(chunks):
     assert finals[-1].loop_cause.finish_cause == "repetition_loop"
     assert finals[-1].loop_cause.retryable is False
     return finals[-1]
+
+
 from exo.shared.types.common import CommandId
 from exo.shared.types.tasks import TaskId, TextGeneration
 from exo.shared.types.text_generation import (
@@ -868,6 +870,13 @@ class TestSeparatorExemption:
         assert hit is not None
         assert hit.detector == "long_period"
         assert hit.period == 1
+
+    @pytest.mark.parametrize("period", [13, 17, 19, 23])
+    def test_numbers_that_the_long_detector_never_sees_end_too(self, period: int):
+        guard = DegenerationGuard(token_text=lambda ids: "0" * len(ids))
+        hits = [guard.feed(token) for token in list(range(100, 100 + period)) * 100]
+        first = next(i for i, hit in enumerate(hits) if hit is not None)
+        assert 1000 <= first + 1 <= 1000 + period
 
     def test_engine_still_terminates_sustained_separator_spam(
         self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch

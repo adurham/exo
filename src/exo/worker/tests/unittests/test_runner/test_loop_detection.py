@@ -34,6 +34,8 @@ block in batch_generate.py for the full rationale.
 
 from typing import Callable
 
+import pytest
+
 from exo.shared.types.chunks import ErrorChunk
 from exo.shared.types.common import ModelId
 from exo.shared.types.worker.runner_response import GenerationResponse
@@ -44,6 +46,7 @@ from exo.worker.engines.mlx.generator.batch_generate import (
     _LOOP_DETECT_LONG_MAX_PERIOD,
     _LOOP_DETECT_LONG_MIN_REPEATS,
     _LOOP_DETECT_MAX_PERIOD,
+    _LOOP_DETECT_MAX_WORDLESS,
     _LOOP_DETECT_MIN_REPEATS,
     _detect_long_period_loop,
     _detect_token_loop,
@@ -219,6 +222,18 @@ class TestSeparatorExemption:
         assert _detect_token_loop([15] * 160, token_text=_decoder({15: "0"})) is None
         blocks = [hash((15,) * _LOOP_DETECT_LONG_BLOCK)] * 3
         assert _detect_long_period_loop(blocks) == (1, 3)
+
+    @pytest.mark.parametrize("period", [13, 17, 19, 23])
+    def test_numbers_that_the_block_detector_never_sees_end_too(self, period: int):
+        """Its cycles have at most 12 blocks of 24 tokens; these need 13 or more."""
+        cycle = [15] + [100 + i for i in range(period - 1)]
+        text = _decoder({t: "0" if t == 15 else "," for t in cycle})
+        enough = -(-_LOOP_DETECT_MAX_WORDLESS // period)
+        assert _detect_token_loop([1] + cycle * (enough - 1), token_text=text) is None
+        assert _detect_token_loop([1] + cycle * enough, token_text=text) == (
+            period,
+            enough,
+        )
 
     # ---- positives: content cycles MUST still fire (no over-reach) ----
 
