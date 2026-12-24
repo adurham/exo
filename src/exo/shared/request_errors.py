@@ -33,6 +33,8 @@ GenerationErrorCode = Literal[
     "interrupted",
     # The model isn't ready to serve yet (downloading, loading, or failed to start)
     "model_not_ready",
+    # adurham fork: the model isn't loaded, and won't be for this request (exo.api.residency)
+    "model_away",
     # The prompt and max_tokens don't fit in the model's context window (OpenAI's code)
     "context_length_exceeded",
     # The request can't be run as it is (its chat template can't render it, say)
@@ -86,6 +88,8 @@ MODEL_FAILED_BECAUSE = "The model stopped before the reply finished: "
 INTERRUPTED = "The model instance serving this request stopped before it finished"
 # Followed by what the model is doing: see exo.shared.model_readiness
 MODEL_NOT_READY = "The model is not ready yet: "
+# adurham fork. Followed by why
+MODEL_AWAY = "This model can't take the request now: "
 # Followed by the numbers: OpenAI's words, which clients and tools recognise
 CONTEXT_LENGTH_EXCEEDED = "This model's maximum context length is "
 # Followed by what was wrong with the request
@@ -114,6 +118,7 @@ _PREFIX_CODES: tuple[tuple[str, GenerationErrorCode], ...] = (
     (MODEL_FAILED_BECAUSE, "model_failed"),
     (NO_INSTANCE_FOR_MODEL, "model_stopped"),
     (MODEL_NOT_READY, "model_not_ready"),
+    (MODEL_AWAY, "model_away"),
     (CONTEXT_LENGTH_EXCEEDED, "context_length_exceeded"),
     (INVALID_REQUEST, "invalid_request"),
 )

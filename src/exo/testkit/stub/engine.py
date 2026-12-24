@@ -26,6 +26,7 @@ from exo.api.types import (
     PromptTokensDetails,
     Usage,
 )
+from exo.master.placement import shard_bytes
 from exo.shared.types.chunks import Chunk, TokenChunk
 from exo.shared.types.common import ModelId
 from exo.shared.types.events import Event
@@ -46,6 +47,7 @@ from exo.testkit.stub.config import (
     Phase,
     StubConfig,
     claim_fault,
+    hold_memory,
     read_config,
     ring_proxy_port,
 )
@@ -111,9 +113,12 @@ def prompt_of(task: TextGeneration) -> str:
     return ""
 
 
-def _phase(config: StubConfig, phase: Phase, seconds: float, rank: int) -> None:
+def _phase(
+    config: StubConfig, phase: Phase, seconds: float, rank: int, model: ModelId
+) -> None:
     if (
         config.fault_phase == phase
+        and config.fault_model in (None, str(model))
         and config.fault_rank in (None, rank)
         and claim_fault(config)
     ):
@@ -164,7 +169,7 @@ class StubEngine(Engine):
 
     def warmup(self) -> None:
         config = read_config()
-        _phase(config, "warmup", config.warmup_seconds, self.device_rank)
+        _phase(config, "warmup", config.warmup_seconds, self.device_rank, self.model_id)
         self._gather({})
 
     def submit(self, task: GenerationTask) -> None:
@@ -238,6 +243,9 @@ class StubEngine(Engine):
         return output
 
     def close(self) -> None:
+        if read_config().ignores_stop:
+            signal.signal(signal.SIGTERM, signal.SIG_IGN)
+            _hang_forever()
         if self.ring is not None:
             self.ring.close()
 
@@ -348,6 +356,7 @@ class StubBuilder(Builder):
             "connect",
             config.connect_seconds,
             bound_instance.bound_shard.device_rank,
+            self.model_id,
         )
         self.ring = Ring.connect(bound_instance, ring_proxy_port())
 
@@ -356,14 +365,18 @@ class StubBuilder(Builder):
         shard = bound_instance.bound_shard
         self.device_rank, self.world_size = shard.device_rank, shard.world_size
         layers = max(1, shard.end_layer - shard.start_layer)
+        gib = shard_bytes(shard) / 1024**3
+        seconds = config.load_seconds + gib * config.load_seconds_per_gib
         if (
             config.fault_phase == "load"
+            and config.fault_model in (None, str(self.model_id))
             and config.fault_rank in (None, shard.device_rank)
             and claim_fault(config)
         ):
             fail(config.fault, "in load", stall_seconds=config.load_seconds)
         for layer in range(layers):
-            time.sleep(config.load_seconds / layers)
+            time.sleep(seconds / layers)
+            hold_memory(gib * (layer + 1) / layers)
             yield ModelLoadingResponse(layers_loaded=layer + 1, total=layers)
         if self.ring is not None:
             # Loading ends with the ranks waiting for each other, as sharded loading does

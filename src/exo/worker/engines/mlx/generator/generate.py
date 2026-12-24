@@ -502,6 +502,19 @@ class PrefillCancelled(BaseException):
     """Raised when prefill is cancelled via the progress callback."""
 
 
+def ranks_compute_together(model: Model, group: mx.distributed.Group | None) -> bool:
+    """Whether the ranks compute every token together (tensor parallelism; adurham fork). Then
+    each of them has to work on the same requests in the same order at every step, or their sums
+    don't match: they wait for each other for good, or add up numbers of different requests. So
+    nothing one rank knows alone may decide what it computes: not its clock, and not a
+    cancellation that the other one hasn't heard of yet."""
+    return (
+        group is not None
+        and group.size() > 1
+        and not _has_pipeline_communication_layer(model)
+    )
+
+
 def _has_pipeline_communication_layer(model: Model):
     """Detects whether ``model`` has ANY real cross-rank pipeline
     communication layer installed -- gates ``prefill()``'s choice of
@@ -1269,7 +1282,7 @@ def prefill(
 
 
 class LocalChunkedPrefill:
-    """Resumable single-rank chunked prefill for ONE request.
+    """Resumable chunked prefill for ONE request, on one rank or on tensor parallel ones.
 
     Decode-during-prefill primitive (``EXO_DECODE_PER_PREFILL`` /
     ``EXO_PREFILL_CAP_ACTIVE``): the mlx-vlm fork runs K decode steps per
@@ -1310,10 +1323,11 @@ class LocalChunkedPrefill:
     With ``snapshots_at``, the result also has the snapshots after so many of the
     tokens, before the last one.
 
-    Single-rank only: no pipeline layers, no distributed collectives.  The
-    caller gates on ``group is None or group.size() == 1`` and
+    No pipeline layers.  The caller gates on
     ``not _has_pipeline_communication_layer(model)``; chunked-image prompts
-    are not supported here (caller gates on ``vision is None``).
+    are not supported here (caller gates on ``vision is None``).  Tensor
+    parallel ranks have to make the same calls in the same order: the caller
+    sees to that, too.
     """
 
     def __init__(
@@ -1385,6 +1399,10 @@ class LocalChunkedPrefill:
             self.on_prefill_progress(processed, total)
 
     def _forward(self, tokens: mx.array) -> None:
+        if self.group is not None and self.group.size() > 1:
+            # As in prefill(): the batch's next decode step may still be running. Its
+            # collectives have to be over before those of this chunk begin
+            mx.synchronize(_mlx_lm_generation_stream)
         with mx.stream(_mlx_lm_generation_stream):
             self.model(tokens[None], cache=self.cache)
             maybe_quantize_kv_cache(self.cache, 0, KV_GROUP_SIZE, KV_BITS)

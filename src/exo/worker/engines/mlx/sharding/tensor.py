@@ -1,6 +1,7 @@
 from abc import ABC, abstractmethod
 from collections.abc import Callable, Generator
 from inspect import signature
+from typing import ClassVar
 
 import mlx.core as mx
 import mlx.nn as nn
@@ -38,6 +39,10 @@ def patch_tensor_model[T](model: T) -> T:
 
 
 class TensorParallelShardingStrategy(ABC):
+    # Whether the model gets patch_tensor_model's dependency: whoever evaluates the cache then
+    # evaluates the logits, too, which for a chunk of a prompt nobody reads (adurham fork)
+    cache_waits_for_logits: ClassVar[bool] = True
+
     def __init__(
         self,
         group: mx.distributed.Group,

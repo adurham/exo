@@ -35,6 +35,12 @@ class StubConfig(BaseModel):
     fault: FaultKind = "none"
     fault_rank: int | None = None
     fault_limit: int | None = None
+    # ... and only in the runners of this model
+    fault_model: str | None = None
+    # Added to load_seconds for each GiB of the runner's share of the model
+    load_seconds_per_gib: float = 0.0
+    # Told to stop, a runner neither ends by itself nor on SIGTERM
+    ignores_stop: bool = False
 
 
 def claim_fault(config: StubConfig) -> bool:
@@ -53,6 +59,31 @@ def claim_fault(config: StubConfig) -> bool:
         return False
     counter.write_text(str(used + 1))
     return True
+
+
+# The memory of a node's (simulated) machine in GiB. Its runners note there what they hold: a file
+# per process, which counts while the process lives
+MEMORY_ENV = "EXO_TESTKIT_MEMORY_GIB"
+MEMORY_DIR_ENV = "EXO_TESTKIT_MEMORY_DIR"
+
+
+def hold_memory(gib: float) -> None:
+    if directory := os.environ.get(MEMORY_DIR_ENV):
+        Path(directory).mkdir(parents=True, exist_ok=True)
+        (Path(directory) / str(os.getpid())).write_text(str(gib))
+
+
+def held_memory() -> float:
+    """What the node's live runners hold, in GiB"""
+    held = 0.0
+    directory = Path(os.environ.get(MEMORY_DIR_ENV, "/nonexistent"))
+    for note in directory.glob("*") if directory.is_dir() else ():
+        try:
+            os.kill(int(note.name), 0)
+            held += float(note.read_text() or "0")
+        except (ProcessLookupError, ValueError, FileNotFoundError):
+            note.unlink(missing_ok=True)
+    return held
 
 
 def config_path() -> Path | None:

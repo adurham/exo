@@ -5,6 +5,7 @@ import signal
 import subprocess
 import sys
 import time
+from collections.abc import Mapping
 from dataclasses import dataclass, field
 from os import PathLike
 from typing import Callable, Optional, Self
@@ -79,6 +80,7 @@ from exo.worker.runner.failures import (
     RunnerStoppedError,
     describe_failure,
 )
+from exo.worker.runner.model_env import RunnerEnvError, load_runner_env
 
 PREFILL_TIMEOUT_SECONDS = 60
 DECODE_TIMEOUT_SECONDS = 5
@@ -175,9 +177,12 @@ class _Step:
 # hanging until a manual `kill -9` + relaunch. Generous vs real work: decode
 # emits a token sub-second, prefill emits per-chunk progress; only a true hang
 # stays silent this long. 0 disables. Override: EXO_RUNNER_HANG_TIMEOUT_SECONDS.
-def _env_seconds(name: str, default: float) -> float:
+def _env_seconds(
+    name: str, default: float, environment: Mapping[str, str] | None = None
+) -> float:
+    environment = os.environ if environment is None else environment
     try:
-        return float(os.environ.get(name, str(default)))
+        return float(environment.get(name, str(default)))
     except ValueError:
         return default
 
@@ -837,6 +842,9 @@ class RunnerSupervisor:
     # sets it on the report itself, which the plan, looking at the state every so often, could
     # miss: a replacement's status can follow it within moments.
     peer_went: bool = field(default=False, init=False)
+    # The runner's environment, when its model has one of its own (exo.worker.runner.model_env):
+    # the watchdogs' limits in it hold for this runner. None: the node's.
+    environment: Mapping[str, str] | None = None
     # Where the output of each request this runner emits goes: the request's stream on this
     # node (exo.worker.serving). Only the output rank has them; the other ranks emit nothing.
     _outputs: dict[TaskId, Sender[Chunk]] = field(default_factory=dict, init=False)
@@ -860,6 +868,19 @@ class RunnerSupervisor:
         task_sender, task_recv = mp_channel[Task]()
         cancel_sender, cancel_recv = mp_channel[TaskId]()
 
+        environment: dict[str, str] | None = None
+        refused: str | None = None
+        model_id = bound_instance.bound_shard.model_card.model_id
+        nodes = len(bound_instance.instance.shard_assignments.node_to_runner)
+        try:
+            if (own := load_runner_env(model_id, nodes)) is not None:
+                environment = own.applied_to(os.environ)
+                logger.info(f"Runner environment of {model_id}: {own}")
+        except RunnerEnvError as error:
+            # Not on the node's environment instead: the model may run wrong with it, or not
+            # match the instance's other runners
+            refused = str(error)
+
         runner_process = AsyncProcess(
             target=entrypoint,
             args=(
@@ -868,8 +889,10 @@ class RunnerSupervisor:
                 task_recv,
                 cancel_recv,
                 logger,
+                *(() if refused is None else (refused,)),
             ),
             daemon=True,
+            env=environment,
         )
         runner_stdio_handler = await RunnerStdioHandler.create(
             stdout_rx=runner_process.stdout, stderr_rx=runner_process.stderr
@@ -887,9 +910,30 @@ class RunnerSupervisor:
             _cancel_sender=cancel_sender,
             _event_sender=event_sender,
             sibling_loading=sibling_loading,
+            environment=environment,
         )
 
         return self
+
+    @property
+    def hang_timeout(self) -> float:
+        """HANG_TIMEOUT_SECONDS, or what the model's own environment says"""
+        if self.environment is None:
+            return HANG_TIMEOUT_SECONDS
+        return _env_seconds(
+            "EXO_RUNNER_HANG_TIMEOUT_SECONDS", HANG_TIMEOUT_SECONDS, self.environment
+        )
+
+    @property
+    def connect_timeout(self) -> float:
+        """CONNECT_TIMEOUT_SECONDS, or what the model's own environment says"""
+        if self.environment is None:
+            return CONNECT_TIMEOUT_SECONDS
+        return _env_seconds(
+            "EXO_RUNNER_CONNECT_TIMEOUT_SECONDS",
+            CONNECT_TIMEOUT_SECONDS,
+            self.environment,
+        )
 
     async def run(self):
         try:
@@ -1080,7 +1124,14 @@ class RunnerSupervisor:
                     RunnerConnected,
                     # An operator who raises the bring-up watchdog's bound
                     # (EXO_RUNNER_CONNECT_TIMEOUT_SECONDS) means this one too
-                    max(RUNNER_CONNECT_TIMEOUT, CONNECT_TIMEOUT_OVERRIDE),
+                    max(
+                        RUNNER_CONNECT_TIMEOUT,
+                        CONNECT_TIMEOUT_OVERRIDE
+                        if self.environment is None
+                        else _env_seconds(
+                            "EXO_RUNNER_CONNECT_TIMEOUT_SECONDS", 0.0, self.environment
+                        ),
+                    ),
                 )
             case LoadModel():
                 self._step = _Step.start(
@@ -1415,14 +1466,14 @@ class RunnerSupervisor:
         only stops it from firing on real, still-progressing work.
         """
         if (
-            HANG_TIMEOUT_SECONDS <= 0
+            self.hang_timeout <= 0
             or self._hang_killed
             or not self.in_progress
             or not self.runner_process.is_alive()
         ):
             return
         silent_for = time.monotonic() - self._last_event_monotonic
-        if silent_for < HANG_TIMEOUT_SECONDS:
+        if silent_for < self.hang_timeout:
             return
         if isinstance(self.status, RunnerReady) and not self.pending:
             # The runner says it is idle and has acknowledged everything it was sent, so
@@ -1667,7 +1718,7 @@ class RunnerSupervisor:
         logger.critical(
             f"Runner {self.bound_instance.bound_runner_id} hung: "
             f"{len(self.in_progress)} task(s) in progress, no event for "
-            f"{silent_for:.0f}s (>{HANG_TIMEOUT_SECONDS:.0f}s). SIGKILLing to "
+            f"{silent_for:.0f}s (>{self.hang_timeout:.0f}s). SIGKILLing to "
             f"force RunnerFailed + re-placement."
         )
         # DIAGNOSTIC (2026-08-16, design doc Section 116): capture WHERE the
@@ -1707,20 +1758,20 @@ class RunnerSupervisor:
         keeps making progress never trips this. Fires once per runner.
         """
         if (
-            CONNECT_TIMEOUT_SECONDS <= 0
+            self.connect_timeout <= 0
             or self._hang_killed
             or not self.runner_process.is_alive()
             or isinstance(self.status, (RunnerReady, RunnerRunning))
         ):
             return
         silent_for = time.monotonic() - self._last_event_monotonic
-        if silent_for < CONNECT_TIMEOUT_SECONDS:
+        if silent_for < self.connect_timeout:
             return
         self._hang_killed = True
         logger.critical(
             f"Runner {self.bound_instance.bound_runner_id} stuck in bring-up: "
             f"status={type(self.status).__name__}, no event for "
-            f"{silent_for:.0f}s (>{CONNECT_TIMEOUT_SECONDS:.0f}s). SIGKILLing to "
+            f"{silent_for:.0f}s (>{self.connect_timeout:.0f}s). SIGKILLing to "
             f"force RunnerFailed + re-placement."
         )
         with contextlib.suppress(Exception):
@@ -1741,7 +1792,7 @@ class RunnerSupervisor:
         runner inside one long, genuinely-progressing prefill chunk that the probe
         exists to extend."""
         return (
-            HANG_TIMEOUT_SECONDS <= 0
+            self.hang_timeout <= 0
             and self.bound_instance.bound_shard.device_rank == 0
             and isinstance(self.status, RunnerRunning)
             and any(isinstance(t, TextGeneration) for t in self.in_progress.values())

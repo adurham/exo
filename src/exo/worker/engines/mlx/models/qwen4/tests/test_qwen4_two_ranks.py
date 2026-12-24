@@ -1,0 +1,237 @@
+"""Qwen4 split over two nodes, served by exo's engine: every answer is the one an instance alone
+gives, whatever reaches the two ranks at different moments. (See ranks.py. The environment is what
+homelab's role gives the split model's runners.)"""
+
+import random
+from collections.abc import Iterator
+
+import pytest
+
+from exo.worker.engines.mlx.models.qwen4.tests.ranks import (
+    THINK,
+    THOUGHT,
+    VOCAB,
+    Ask,
+    Cancel,
+    Forget,
+    Ranks,
+    Record,
+    Script,
+    Slip,
+)
+
+ENVIRONMENT = {
+    # Prompts that arrive together are read one by one: only so do they use the prompt cache
+    "EXO_DSV4_BATCHED_PREFILL": "0",
+    # Others' answers go on while a prompt is read
+    "EXO_TP_INTERLEAVED_PREFILL": "1",
+    "EXO_PRIORITY_QUEUE": "1",
+    "EXO_BG_MAX_WAIT_S": "25",
+    "EXO_DECODE_PER_PREFILL": "4",
+    "EXO_PREFILL_CAP_ACTIVE": "64",
+    "EXO_BG_DECODE_PER_PREFILL": "2",
+}
+
+
+@pytest.fixture(scope="module")
+def pair() -> Iterator[Ranks]:
+    with Ranks(2, ENVIRONMENT) as ranks:
+        yield ranks
+
+
+@pytest.fixture(scope="module")
+def alone() -> Iterator[Ranks]:
+    with Ranks(1, ENVIRONMENT) as ranks:
+        yield ranks
+
+
+def _tokens(count: int, seed: int) -> list[int]:
+    draw = random.Random(seed)
+    return [draw.randrange(4, VOCAB) for _ in range(count)]
+
+
+def _in_step(records: list[Record]) -> Record:
+    """Both ranks did the same in every step. (Compared as a whole, so a failure shows where)"""
+    first, second = records
+    assert first == second
+    return first
+
+
+def test_answers_are_those_of_an_instance_alone(pair: Ranks, alone: Ranks) -> None:
+    script = Script(
+        [
+            Ask("chat", _tokens(300, 1), 20),
+            Ask("helper", _tokens(40, 2), 10, at=(2, 3), request_class="normal"),
+            Ask("side", _tokens(90, 3), 15, at=(4, 4), request_class="background"),
+            Ask("warm", _tokens(50, 4), 12, at=(5, 9), temperature=0.8, seed=7),
+        ]
+    )
+    split = _in_step(pair.run(script))
+    (whole,) = alone.run(script)
+    assert set(split.ended.values()) == {"FinishedResponse"}
+    # The random numbers of an answer depend on which others are written beside it at the time,
+    # and that on who else's prompt is read when. The ranks draw the same ones (_in_step)
+    assert len(split.answers.pop("warm")) == len(whole.answers.pop("warm"))
+    assert split.answers == whole.answers
+
+
+def test_the_next_turn_starts_from_the_cached_prompt(pair: Ranks, alone: Ranks) -> None:
+    """Of both chats, though their turns arrive together"""
+    chats = {"a": _tokens(700, 5), "b": _tokens(500, 6)}
+    first = [Ask(name, chat, 6) for name, chat in chats.items()]
+    before = _in_step(pair.run(Script(first)))
+    alone.run(Script(first))
+    turns = [
+        Ask(name, chat + before.answers[name] + _tokens(30, 7), 6)
+        for name, chat in chats.items()
+    ]
+    after = _in_step(pair.run(Script(turns, keep_cache=True)))
+    (whole,) = alone.run(Script(turns, keep_cache=True))
+    assert after.cached == {"a": 698, "b": 498}
+    assert after.answers == whole.answers
+
+
+@pytest.mark.parametrize("late", range(5))
+@pytest.mark.parametrize("first", [0, 1])
+def test_a_cancellation_that_reaches_one_rank_first(
+    pair: Ranks, alone: Ranks, first: int, late: int
+) -> None:
+    """In the middle of a step, too: one rank must not drop the request before the other"""
+    asks = [Ask(name, _tokens(40, seed), 24) for seed, name in enumerate("abc")]
+    at = [6.5, 6.5]
+    at[1 - first] += late * 0.5
+    script = Script(asks, [Cancel("b", (at[0], at[1]))])
+    split = _in_step(pair.run(script))
+    (whole,) = alone.run(Script(asks))
+    assert split.ended["b"] == "CancelledResponse"
+    assert split.last_step["b"] <= 10
+    for name in "ac":
+        assert split.answers[name] == whole.answers[name]
+
+
+def test_others_go_on_while_a_long_prompt_is_read(pair: Ranks, alone: Ranks) -> None:
+    script = Script(
+        [
+            Ask("chat", _tokens(40, 1), 60),
+            Ask("long", _tokens(1500, 2), 6, at=(3, 3), request_class="background"),
+            Ask("short", _tokens(30, 3), 6, at=(8, 8)),
+        ]
+    )
+    split = _in_step(pair.run(script))
+    (whole,) = alone.run(script)
+    assert split.answers == whole.answers
+    # An answer has a token in every step, and a short prompt doesn't wait for the long one
+    chat = len(split.answers["chat"])
+    assert split.last_step["chat"] - split.first_step["chat"] == chat - 1 > 50
+    assert split.first_step["short"] < split.first_step["long"]
+
+
+@pytest.mark.parametrize("nodes", [1, 2])
+def test_a_client_that_leaves_while_its_prompt_is_read_costs_nobody_a_word(
+    pair: Ranks, alone: Ranks, nodes: int
+) -> None:
+    """At a chunk of its prompt, or at a step in between"""
+    asks = [
+        Ask("chat", _tokens(40, 1), 60),
+        Ask("side", _tokens(30, 4), 60),
+        Ask("long", _tokens(1500, 2), 6, at=(3, 3)),
+    ]
+    lane = alone if nodes == 1 else pair
+    whole = lane.run(Script(asks))[0]
+    for step in range(20, 24):
+        cancel = Cancel("long", (step + 0.5, step + 0.5))
+        left = lane.run(Script(asks, [cancel]))[0]
+        assert left.ended["long"] == "CancelledResponse"
+        assert left.last_step["long"] <= step + 1
+        for name in ("chat", "side"):
+            assert left.answers[name] == whole.answers[name]
+
+
+def test_two_clocks_that_differ_choose_the_same_prompt(pair: Ranks) -> None:
+    """A background prompt is next once it has waited long enough, by a clock"""
+    script = Script(
+        [
+            Ask("chat", _tokens(40, 1), 90),
+            Ask("back", _tokens(700, 2), 4, at=(2, 2), request_class="background"),
+            Ask("front", _tokens(900, 3), 4, at=(3, 3)),
+        ],
+        seconds_per_step=1.0,
+        clock_rates=(1.0, 0.9),
+    )
+    _in_step(pair.run(script))
+
+
+def test_two_clocks_that_differ_end_no_thought(pair: Ranks) -> None:
+    """The limit on the time of a thought is one clock's. Two ranks would end it a token apart,
+    and each go on with an answer of its own. The limit on its tokens holds."""
+    script = Script(
+        [Ask("thinker", [*_tokens(30, 8), THINK], 40)],
+        seconds_per_step=1.0,
+        clock_rates=(1.0, 0.9),
+        patches={"batch_generate._REASONING_BUDGET_MAX_SECONDS": 10.0},
+    )
+    answer = _in_step(pair.run(script)).answers["thinker"]
+    assert answer.index(THOUGHT) == 30  # three quarters of its 40 tokens
+
+
+def test_a_prompt_only_one_rank_has_cached_is_read_again(
+    pair: Ranks, alone: Ranks
+) -> None:
+    chat = _tokens(600, 9)
+    before = _in_step(pair.run(Script([Ask("chat", chat)])))
+    turn = Ask("chat", chat + before.answers["chat"] + _tokens(20, 10))
+    after = _in_step(pair.run(Script([turn], forgets=[Forget(1, 0)], keep_cache=True)))
+    (whole,) = alone.run(Script([turn]))
+    assert after.cached["chat"] == 0
+    assert after.answers == whole.answers
+
+
+def test_ranks_that_write_different_words_stop() -> None:
+    """Nobody would notice: the client gets the first one's, and from there on they mean nothing.
+    A sampled word too, whose random numbers each rank draws for itself"""
+    chat = Ask("chat", _tokens(30, 1), 40, temperature=0.8, seed=3)
+    beside = Ask("beside", _tokens(50, 2), 40)
+    with Ranks(2, ENVIRONMENT) as ranks:
+        _in_step(ranks.run(Script([chat, beside])))
+        with pytest.raises(AssertionError, match="have written different tokens"):
+            ranks.run(Script([chat, beside], slips=[Slip(1, 12)]))
+        # They can be told not to compare
+    with Ranks(2, {**ENVIRONMENT, "EXO_TP_COMPARE_TOKENS": "0"}) as ranks:
+        first, second = ranks.run(Script([chat, beside], slips=[Slip(1, 12)]))
+        assert first.answers != second.answers
+
+
+@pytest.mark.slow
+@pytest.mark.parametrize("seed", range(6))
+def test_a_busy_hour(pair: Ranks, alone: Ranks, seed: int) -> None:
+    """Chats, helpers and side work, each at its own moment on each rank, many cancelled"""
+    draw = random.Random(seed)
+    asks: list[Ask] = []
+    cancels: list[Cancel] = []
+    system = _tokens(260, 100 + seed)
+    for number in range(24):
+        name, at = f"{number:02d}", draw.randrange(0, 120)
+        shared = system if draw.random() < 0.5 else []
+        length = draw.choice([20, 60, 200, 900])
+        asks.append(
+            Ask(
+                name,
+                [*shared, *_tokens(length, 1000 * seed + number)],
+                draw.randrange(1, 40),
+                at=(at, at + draw.choice([0, 0, 1, 3])),
+                request_class=draw.choice(["interactive", "normal", "background"]),
+            )
+        )
+        if draw.random() < 0.35:
+            heard = at + draw.randrange(4, 60) + draw.choice([0.0, 0.5])
+            late = draw.choice([0.0, 0.5, 1.0, 2.5])
+            both = (
+                (heard, heard + late) if draw.random() < 0.5 else (heard + late, heard)
+            )
+            cancels.append(Cancel(name, both))
+    split = _in_step(pair.run(Script(asks, cancels), within=200))
+    (whole,) = alone.run(Script(asks), within=200)
+    finished = [it for it, how in split.ended.items() if how == "FinishedResponse"]
+    assert len(finished) >= 8, "most were cancelled: this tests too little"
+    for name in finished:
+        assert split.answers[name] == whole.answers[name], name

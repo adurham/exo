@@ -34,6 +34,7 @@ from exo.shared.request_priority import (
     pick_pending_prefill,
     protect_decode_for,
     request_class_of,
+    tp_interleaved_prefill,
 )
 from exo.shared.types.memory import Memory
 from exo.shared.types.text_generation import TextGenerationTaskParams
@@ -54,6 +55,7 @@ from exo.worker.engines.mlx.constants import (
 from exo.worker.engines.mlx.generator.generate import (
     ChunkedPrefillDrive,
     LocalChunkedPrefill,
+    PrefillCancelled,
     _has_pipeline_communication_layer,
     ban_token_ids,
     eos_ids_from_tokenizer,
@@ -62,6 +64,7 @@ from exo.worker.engines.mlx.generator.generate import (
     patch_embed_tokens,
     prefill,
     prefill_batched,
+    ranks_compute_together,
     safe_think_token_id,
 )
 from exo.worker.engines.mlx.generator.remote_prefill import (
@@ -82,6 +85,7 @@ from exo.worker.engines.mlx.utils_mlx import (
     fix_unmatched_think_end_tokens,
     get_coord_group,
     mx_any,
+    mx_min_int,
     pipeline_agree_prefix_hit_length,
     system_prompt_token_count,
 )
@@ -2379,13 +2383,18 @@ class ExoBatchGenerator:
 
     def _interleave_prefill_supported(self) -> bool:
         """Whether this generator can defer a serial prefill into the
-        chunked driver: single rank, no pipeline layers, no vision, no
+        chunked driver: single rank (or tensor parallel ranks, with
+        EXO_TP_INTERLEAVED_PREFILL), no pipeline layers, no vision, no
         MTP/PP-spec/batched-decode, and EXO_DECODE_PER_PREFILL > 1.
         Anything else keeps the stock synchronous prefill()."""
         try:
             if decode_per_prefill() <= 1:
                 return False
-            if self.group is not None and self.group.size() > 1:
+            if (
+                self.group is not None
+                and self.group.size() > 1
+                and not tp_interleaved_prefill()
+            ):
                 return False
             if self._pp_spec_active or self._batched_decode_active:
                 return False
@@ -2499,10 +2508,27 @@ class ExoBatchGenerator:
         idx = pick_pending_prefill(self._pending_prefills, time.monotonic())
         if idx is None:
             return
+        if ranks_compute_together(self.model, self.group):
+            # The list is the same on every rank, but not the clock that says who has
+            # waited too long: they agree on one
+            idx = mx_min_int(idx, get_coord_group(self.group))
         entry = self._pending_prefills[idx]
         self._interleave_decode_steps = 0
         try:
             done = entry.driver.advance(budget)
+        except PrefillCancelled:
+            # adurham fork: its client is gone, which the caller reports in this same step
+            # (_apply_cancellations). Raised further, it would take the tokens with it
+            # that this step has for everybody else
+            logger.info(
+                "PREFILL_CANCELLED_PATH: prefill cancelled at a chunk "
+                "(decode-during-prefill)"
+            )
+            self._pending_prefills = [
+                p for p in self._pending_prefills if p is not entry
+            ]
+            self._update_fence_arming()
+            return
         except BaseException:
             # Drop the failed/cancelled pending prefill before propagating:
             # the caller's PrefillCancelled / runner error path reports the
@@ -2839,6 +2865,20 @@ class ExoBatchGenerator:
                                 self.model, max_kv_size=self.max_kv_tokens
                             )
                 else:
+                    if ranks_compute_together(
+                        self.model, self.group
+                    ) and not self.kv_prefix_cache.same_on_every_rank(local_hit_length):
+                        # adurham fork: one rank has lost a prompt that another one still
+                        # has. From here on they have to do the same, so they start again
+                        # with none
+                        logger.warning(
+                            "The ranks don't have the same prompts cached "
+                            f"({local_hit_length} tokens of this one here): forgetting all"
+                        )
+                        self.kv_prefix_cache.clear()
+                        matched_index = None
+                        is_exact_hit = False
+                        local_hit_length = 0
                     prefix_hit_length = local_hit_length
                     if prefix_hit_length > 0:
                         logger.info(
@@ -3010,7 +3050,11 @@ class ExoBatchGenerator:
                             int(max_tokens * _REASONING_BUDGET_FRACTION),
                             _REASONING_BUDGET_MAX_TOKENS,
                         ),
-                        max_seconds=_REASONING_BUDGET_MAX_SECONDS,
+                        # Ranks that compute every token together would each end the
+                        # thought by their own clock, a token apart
+                        max_seconds=None
+                        if ranks_compute_together(self.model, self.group)
+                        else _REASONING_BUDGET_MAX_SECONDS,
                         starts_in_thinking=detect_thinking_prompt_suffix(
                             prompt, self.tokenizer
                         ),

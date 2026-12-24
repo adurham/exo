@@ -30,14 +30,17 @@ import httpx
 from fastapi import Request
 from fastapi.responses import JSONResponse, Response
 
+import exo.api.main
 import exo.main
 import exo.utils.info_gatherer.net_profile as net_profile
 import exo.worker.main as worker_main
 import exo.worker.runner.supervisor as supervisor
 from exo.shared.topology import Topology
 from exo.shared.types.common import NodeId
-from exo.shared.types.profiling import NodeNetworkInfo
+from exo.shared.types.memory import Memory
+from exo.shared.types.profiling import MemoryUsage, NodeNetworkInfo
 from exo.testkit.network_table import PROBE_OWN_PORT_ENV, read_table
+from exo.testkit.stub.config import MEMORY_ENV, held_memory
 from exo.testkit.stub.entrypoint import entrypoint as stub_entrypoint
 
 # A probe of a blackholed address fails only after every attempt times out: httpx's 5 s
@@ -148,7 +151,36 @@ def _install_serving_hooks() -> None:
         setattr(ClusterRoutes, "_member_only", refusing)  # noqa: B010
 
 
+def _simulate_memory(gib: float) -> None:
+    """Report a machine of this size, whose memory only the node's runners use"""
+
+    def from_psutil(
+        _cls: type[MemoryUsage],
+        *,
+        override_memory: int | None,
+        gpu_working_set: Memory | None = None,
+    ) -> MemoryUsage:
+        total = int(gib * 1024**3)
+        return MemoryUsage.from_bytes(
+            ram_total=total,
+            ram_available=max(0, total - int(held_memory() * 1024**3)),
+            swap_total=0,
+            swap_available=0,
+        )
+
+    setattr(MemoryUsage, "from_psutil", classmethod(from_psutil))  # noqa: B010
+
+
+# 1: this node's API has no residency controller, as that of a node started with --no-api. (Every
+# node of a test cluster has an API: the harness asks each for its state)
+NO_CONTROLLER_ENV = "EXO_TESTKIT_NO_RESIDENCY_CONTROLLER"
+
+
 def install(node_id: NodeId) -> None:
+    if os.environ.get(NO_CONTROLLER_ENV) == "1":
+        exo.api.main.residency_config = lambda: None
+    if memory := os.environ.get(MEMORY_ENV):
+        _simulate_memory(float(memory))
     exo.main.get_node_zid = lambda: node_id
     supervisor.entrypoint = stub_entrypoint
     net_profile.check_reachability = _probe_for(node_id)

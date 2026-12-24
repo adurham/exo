@@ -288,6 +288,8 @@ class Node:
         self._tg.start_soon(self._leave_and_stop)
 
     async def _leave_and_stop(self) -> None:
+        if self.api is not None:
+            self.api.stop_loading_models()
         try:
             announced = False
             with anyio.move_on_after(LEAVE_ANNOUNCE_TIMEOUT) as scope:

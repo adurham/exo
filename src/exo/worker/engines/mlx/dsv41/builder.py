@@ -24,6 +24,8 @@ from __future__ import annotations
 
 import inspect
 import os
+import subprocess
+import sys
 import time
 from collections.abc import Callable, Generator
 from dataclasses import dataclass, field
@@ -51,8 +53,45 @@ _SPEC_ENV = "EXO_DSV41_SPECULATIVE"
 _LOAD_HEARTBEAT_SECONDS = 15.0
 
 
+#: 0 (macOS's default): GPU memory that isn't used for 1-2 s is unwired. 1: it stays.
+_WIRED_COLLECTOR_SYSCTL = "iogpu.disable_wired_collector"
+#: Set to ``1`` to load whatever the sysctl says (to measure what it does).
+_ALLOW_COLLECTOR_ENV = "EXO_DSV41_ALLOW_WIRED_COLLECTOR"
+
+
 def speculation_enabled() -> bool:
     return os.environ.get(_SPEC_ENV, "1") != "0"
+
+
+def require_wired_memory_to_stay() -> None:
+    """Refuse to load while macOS unwires idle GPU memory.
+
+    This model's ~107 GiB are then wired again on every round, which takes longer than the
+    collector waits, so it never catches up: a round goes from 0.1 to 2 s, and the load's warmup
+    crawls for 8 minutes until the watchdog kills it (5 of 8 loads on 2026-12-21, while all 30
+    loads with the sysctl at 1 took 2 minutes). ``start_cluster.sh`` sets it for its nodes; a
+    node started another way needs it set before the load.
+    """
+    if sys.platform != "darwin" or os.environ.get(_ALLOW_COLLECTOR_ENV) == "1":
+        return
+    try:
+        answer = subprocess.run(
+            ["/usr/sbin/sysctl", "-n", _WIRED_COLLECTOR_SYSCTL],
+            capture_output=True,
+            text=True,
+            timeout=5,
+            check=False,
+        )
+    except (OSError, subprocess.SubprocessError) as e:
+        logger.warning(f"[DSV41] can't read {_WIRED_COLLECTOR_SYSCTL}: {e!r}")
+        return
+    # A macOS without this sysctl has no such collector to turn off
+    if answer.returncode == 0 and answer.stdout.strip() == "0":
+        raise RuntimeError(
+            f"{_WIRED_COLLECTOR_SYSCTL} is 0 on this Mac: macOS would keep unwiring the "
+            f"model's memory and the load would crawl. Set it to 1 first: "
+            f"sudo sysctl {_WIRED_COLLECTOR_SYSCTL}=1"
+        )
 
 
 @dataclass
@@ -70,6 +109,7 @@ class Dsv41Builder(MlxBuilder):
     def load(self, bound_instance: BoundInstance) -> Generator[ModelLoadingResponse]:
         self.bound_instance = bound_instance
         shard = bound_instance.bound_shard
+        require_wired_memory_to_stay()
         loaded: Dsv41Loaded = yield from load_dsv41(
             shard, shard.model_card, group=self.group
         )

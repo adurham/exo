@@ -744,3 +744,82 @@ def test_announcing_what_the_master_has_changes_nothing() -> None:
         )
         == []
     )
+
+
+# A model the residency controller loads on demand (exo.shared.residency_config, adurham fork)
+
+
+@pytest.fixture
+def managed(monkeypatch: pytest.MonkeyPatch) -> State:
+    """One, running on one node"""
+    state = cluster(deployed(instance_on(STAYS)), STAYS)
+    model_id = only(state).spec.model_id
+    monkeypatch.setattr("exo.master.deployments.is_managed", model_id.__eq__)
+    return state
+
+
+def test_a_managed_model_runs_as_any_other_model(managed: State) -> None:
+    assert decide(managed) == []
+
+
+def test_a_managed_model_ends_with_its_instance(managed: State) -> None:
+    """It isn't placed again, now or when its node is back: its place may be taken by then."""
+    state = lost(managed)
+
+    events = decide(state)
+
+    (event,) = events
+    assert isinstance(event, DeploymentRemoved)
+    assert event.deployment_id == only(state).deployment_id
+    after = _apply_all(state, events)
+    assert after.deployments == {}
+    assert decide(after) == []
+
+
+def test_a_managed_model_that_failed_to_start_is_not_kept_as_held(
+    managed: State,
+) -> None:
+    state = lost(managed)
+    held = event_apply(
+        DeploymentHeld(
+            deployment_id=only(state).deployment_id, hold=Hold(kind="StartFailed")
+        ),
+        state,
+    )
+    assert [type(event) for event in decide(held)] == [DeploymentRemoved]
+
+
+def test_a_managed_model_does_not_come_back_from_a_nodes_disk(managed: State) -> None:
+    """After a restart of the cluster, or under a new master that hasn't an instance of it: the
+    nodes that keep it are told that it ended."""
+    record = record_of(only(managed), [STAYS])
+    for announcement in (
+        _announce([record], restored=[record.deployment_id]),
+        _announce([record], running=[record.deployment_id]),
+    ):
+        events = _announced(State(), announcement)
+        assert [type(event) for event in events] == [DeploymentRemoved]
+        after = _apply_all(State(), events)
+        assert after.deployments == {}
+        # Told again, nothing more happens
+        assert _announced(after, announcement) == []
+
+
+def test_a_managed_model_that_runs_here_is_not_ended_from_elsewhere(
+    managed: State,
+) -> None:
+    """A node that was alone for a moment, after a restart or a cut, saw no instance of it, and
+    took it for over (as above). It says so when it is back."""
+    ended = _announce([], removed={only(managed).deployment_id: NOW.isoformat()})
+    assert _announced(managed, ended) == []
+    # One that doesn't run here is over
+    assert [type(event) for event in _announced(lost(managed), ended)] == [
+        DeploymentRemoved
+    ]
+
+
+def test_a_new_master_keeps_a_managed_model_that_runs(managed: State) -> None:
+    record = record_of(only(managed), [STAYS])
+    assert (
+        _announced(managed, _announce([record], running=[record.deployment_id])) == []
+    )

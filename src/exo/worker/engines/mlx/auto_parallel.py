@@ -147,6 +147,8 @@ def tensor_auto_parallel(
     )
 
     model = yield from tensor_parallel_sharding_strategy.shard_model(model)
+    if not tensor_parallel_sharding_strategy.cache_waits_for_logits:
+        return model
     return patch_tensor_model(model)
 
 

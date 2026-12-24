@@ -17,7 +17,7 @@ import sys
 import threading
 import time
 import uuid
-from collections.abc import Callable, Iterator, Mapping
+from collections.abc import Callable, Iterator, Mapping, Sequence
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Literal, Self, cast, final
@@ -55,6 +55,7 @@ from exo.testkit.network_table import (
 )
 from exo.testkit.ports import PortLease, lease_port
 from exo.testkit.stub.config import (
+    MEMORY_DIR_ENV,
     RING_PROXY_ENV,
     STUB_CONFIG_ENV,
     StubConfig,
@@ -445,11 +446,20 @@ class Cluster:
         models: tuple[StubModel, ...] = (StubModel(),),
         stub: StubConfig | None = None,
         probe_own_port: bool = False,
+        # Added to every node's environment
+        environment: Mapping[str, str] | None = None,
+        # ... and to these nodes' only
+        environment_of: Mapping[int, Mapping[str, str]] | None = None,
+        # More command line arguments for these nodes' exo
+        arguments_of: Mapping[int, Sequence[str]] | None = None,
     ) -> None:
         if not 1 <= size <= 15:
             raise ValueError("a test cluster has 1 to 15 nodes")
         self.root = root
         self.models = models
+        self.environment = dict(environment or {})
+        self._environment_of = dict(environment_of or {})
+        self._arguments_of = dict(arguments_of or {})
         # What the harness had to force (see _fallback); a scenario that expects some sets
         # expect_fallbacks, otherwise the test fails when its cluster closes
         self.fallbacks: list[str] = []
@@ -600,6 +610,9 @@ class Cluster:
                 STUB_CONFIG_ENV: str(node.stub_config_path),
                 NETWORK_TABLE_ENV: str(self.network_table_path),
                 PROBE_OWN_PORT_ENV: "1" if self.probe_own_port else "0",
+                MEMORY_DIR_ENV: str(node.home / "stub_memory"),
+                **self.environment,
+                **self._environment_of.get(node.index, {}),
             }
         )
         return environment
@@ -621,6 +634,7 @@ class Cluster:
             "--discovery-port",
             str(node.discovery_port),
             "--offline",
+            *self._arguments_of.get(node.index, ()),
         ]
         with node.output_path.open("ab") as output:
             output.write(

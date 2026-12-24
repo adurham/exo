@@ -7,7 +7,11 @@ import time
 from collections.abc import AsyncGenerator
 from typing import Any
 
-from exo.api.collected_response import GenerationFailedError, request_error
+from exo.api.collected_response import (
+    GenerationFailedError,
+    away_error,
+    request_error,
+)
 from exo.api.phase_marks import mark as mark_phase
 from exo.api.phase_marks import snapshot_and_clear as snapshot_phase_marks
 from exo.api.types import (
@@ -397,6 +401,7 @@ async def generate_chat_stream(
                 message = chunk.error_message or "Internal server error"
                 error_response = ErrorResponse(
                     error=request_error(message)
+                    or away_error(message)
                     or ErrorInfo(
                         message=message,
                         type="InternalServerError",

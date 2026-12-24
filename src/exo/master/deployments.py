@@ -10,7 +10,9 @@ is placed again here, and only here:
   waits for the nodes it last ran on, a model whose node quit waits for it) unless those nodes
   are back;
 - an RDMA instance comes back as a TCP ring when the RDMA-linked nodes aren't all there.
-A deployment that keeps losing its devices is paused instead (CRASH_LOOP_LIMIT).
+A deployment that keeps losing its devices is paused instead (CRASH_LOOP_LIMIT). One of a model
+the residency controller loads on demand (exo.shared.residency_config, adurham fork) ends with its
+instance: whether, when and where it is placed again is for the controller alone to say.
 
 Everything here is pure: the master calls `reconcile` from its plan loop and sends the events.
 """
@@ -24,6 +26,7 @@ from datetime import datetime, timedelta, timezone
 from exo.master.placement import place_instance
 from exo.master.placement_utils import Cycle
 from exo.shared.models.model_cards import ModelCard, ModelId
+from exo.shared.residency_config import is_managed
 from exo.shared.types.commands import AnnounceDeployments
 from exo.shared.types.common import DeploymentId, NodeId
 from exo.shared.types.deployments import (
@@ -198,15 +201,22 @@ def announced(
     a node, and one this master has is lifted for a deployment the node's previous master was
     running."""
     events: list[Event] = []
+    placed = {instance.deployment_id for instance in state.instances.values()}
     for deployment_id, at in announcement.removed.items():
+        here = state.deployments.get(deployment_id)
         if (
-            deployment_id in state.deployments
-            or deployment_id not in state.removed_deployments
+            here is not None
+            and deployment_id in placed
+            and is_managed(here.spec.model_id)
         ):
+            # adurham fork: it runs here. The node was alone for a moment, after a restart or a
+            # cut, saw no instance of it, and took it for over (as below). Whether it is, is for
+            # the controller to say, which is on this master's side
+            continue
+        if here is not None or deployment_id not in state.removed_deployments:
             events.append(DeploymentRemoved(deployment_id=deployment_id, at=at))
     restored = set(announcement.restored)
     running = set(announcement.running)
-    placed = {instance.deployment_id for instance in state.instances.values()}
     for record in announcement.deployments:
         deployment_id = record.deployment_id
         if (
@@ -215,7 +225,13 @@ def announced(
         ):
             continue
         current = state.deployments.get(deployment_id)
-        if current is None:
+        if current is None and is_managed(record.spec.model_id):
+            # It ran under another master, or before a restart, and has no instance here: its
+            # turn is over. Said, so that the nodes that keep it forget it
+            events.append(
+                DeploymentRemoved(deployment_id=deployment_id, at=now.isoformat())
+            )
+        elif current is None:
             hold = (
                 Hold(kind="Restored", message=RESTORED_MESSAGE)
                 if deployment_id in restored
@@ -420,6 +436,11 @@ def reconcile(
     events: list[Event] = []
     still_unfit: dict[DeploymentId, Hashable] = {}
     for deployment_id, deployment in state.deployments.items():
+        if deployment_id not in placed and is_managed(deployment.spec.model_id):
+            events.append(
+                DeploymentRemoved(deployment_id=deployment_id, at=now.isoformat())
+            )
+            continue
         if deployment_id in placed or deployment.hold is not None:
             continue
         if (hold := _hold(deployment, now)) is not None:

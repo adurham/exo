@@ -9,6 +9,7 @@ from exo.metrics.metrics import (
     render_latest,
     set_is_master,
     set_requests_in_flight,
+    set_residency,
 )
 
 __all__ = [
@@ -22,4 +23,5 @@ __all__ = [
     "render_latest",
     "set_is_master",
     "set_requests_in_flight",
+    "set_residency",
 ]

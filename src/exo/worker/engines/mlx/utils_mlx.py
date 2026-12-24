@@ -2199,6 +2199,29 @@ def mx_min_int(value: int, group: mx.distributed.Group | None) -> int:
     return int(reduced.item())
 
 
+def mx_any_and_same(
+    bool_: bool, value: int, group: mx.distributed.Group | None
+) -> tuple[bool, bool]:
+    """``mx_any`` of the flag, and whether ``value`` (up to 31 bits) is the same on every rank:
+    two answers for one small message (adurham fork)."""
+    if group is None:
+        return bool_, True
+    said = mx.distributed.all_gather(
+        mx.array([int(bool_), value]),
+        group=group,
+        stream=mx.default_stream(mx.Device(mx.cpu)),
+    )
+    mx.eval(said)
+    numbers = cast(list[int], said.tolist())
+    return any(numbers[::2]), len(set(numbers[1::2])) == 1
+
+
+def mx_all_same_int(value: int, group: mx.distributed.Group | None) -> bool:
+    """Whether ``value`` is the same on every rank of ``group``; every rank gets the same
+    answer. On the coord subgroup, as ``mx_min_int`` (adurham fork)."""
+    return mx_min_int(value, group) == -mx_min_int(-value, group)
+
+
 # Per-process cache of coordination subgroups. Built off the model TP
 # group exactly once per parent so all non-model-forward collectives
 # (agree_on_tasks, agree_on_cancellations, has_work gate, upstream uid

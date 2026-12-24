@@ -19,6 +19,19 @@ def request_error(message: str) -> ErrorInfo | None:
     return None
 
 
+def away_error(message: str) -> ErrorInfo | None:
+    """adurham fork: the error for a request that waited for a model that didn't come. Its code is
+    the status, a number: inside a stream there is no other place for it, and clients that turn
+    elsewhere on a 503 look for one."""
+    if generation_error_code(message) != "model_away":
+        return None
+    return ErrorInfo(
+        message=message,
+        type="model_away",
+        code=int(HTTPStatus.SERVICE_UNAVAILABLE),
+    )
+
+
 class GenerationFailedError(ValueError):
     """A generation that ended with an error, and the stable code saying why"""
 
@@ -32,6 +45,8 @@ class GenerationFailedError(ValueError):
 _STATUS_OF_CODE: dict[GenerationErrorCode, HTTPStatus] = {
     # No ready instance by the time the request reached the master
     "model_not_ready": HTTPStatus.SERVICE_UNAVAILABLE,
+    # The residency controller doesn't load it for this request (adurham fork)
+    "model_away": HTTPStatus.SERVICE_UNAVAILABLE,
     # A device serving the model can't be reached now: worth trying again later
     "device_unreachable": HTTPStatus.SERVICE_UNAVAILABLE,
 }

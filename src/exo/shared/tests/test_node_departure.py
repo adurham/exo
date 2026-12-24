@@ -12,6 +12,7 @@ from exo_rs import NetworkingHandle
 
 import exo.download.store as download_store
 import exo.main as exo_main
+from exo.api.main import API
 from exo.download.coordinator import DownloadCoordinator
 from exo.download.transfer import DownloadSettings
 from exo.main import Node
@@ -79,6 +80,7 @@ def node_with(
     node.worker = cast(Worker, cast(object, worker))
     node.event_router = cast(EventRouter, cast(object, router))
     node.download_coordinator = download_coordinator
+    node.api = None
     # Only whether there is one matters to a quitting node
     node.master = cast(Master, object()) if is_master else None
     node.node_id = NODE
@@ -129,6 +131,30 @@ async def test_a_quitting_node_announces_its_departure_before_stopping() -> None
             await run_until_stopped(node, during)
 
     assert during == ["departure applied", "stopped"]
+
+
+async def test_a_quitting_node_loads_no_more_models() -> None:
+    """Said before the departure is announced: the node's instances go with it, and to the API
+    they would look like models to load again"""
+    order: list[str] = []
+
+    class FakeAPI:
+        def stop_loading_models(self) -> None:
+            order.append("no more loading")
+
+    worker, router = FakeWorker(), FakeEventRouter()
+    node = node_with(worker, router)
+    node.api = cast(API, cast(object, FakeAPI()))
+
+    async def master() -> None:
+        await router.events.receive()
+        order.append("departure announced")
+        worker.state = State()
+
+    async with anyio.create_task_group() as tg:
+        tg.start_soon(master)
+        await run_until_stopped(node, order)
+    assert order == ["no more loading", "departure announced", "stopped"]
 
 
 async def test_an_unconfirmed_departure_holds_the_quit_up_only_briefly(

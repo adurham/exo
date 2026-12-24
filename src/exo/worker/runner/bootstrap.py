@@ -275,7 +275,10 @@ def entrypoint(
     task_receiver: MpReceiver[Task],
     cancel_receiver: MpReceiver[TaskId],
     _logger: "loguru.Logger",
+    refused: str | None = None,
 ) -> None:
+    """`refused` is why this runner must not start (its model's environment file can't be used):
+    it is reported as any other failure of a runner is (adurham fork)."""
     global logger
     logger = _logger
 
@@ -406,6 +409,8 @@ def entrypoint(
 
     # Import main after setting global logger - this lets us just import logger from this module
     try:
+        if refused is not None:
+            raise RuntimeError(refused)
         from exo.worker.runner.runner import Runner
 
         builder: Builder | None

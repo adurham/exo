@@ -1,6 +1,7 @@
 import itertools
 import os
 import time
+import zlib
 from collections import deque
 from collections.abc import Generator, Iterator
 from dataclasses import dataclass, field
@@ -12,6 +13,7 @@ from mlx_lm.tokenizer_utils import TokenizerWrapper
 
 from exo.shared.constants import EXO_DSV4_BATCHED_PREFILL, EXO_MAX_CONCURRENT_REQUESTS
 from exo.shared.request_errors import user_facing_detail
+from exo.shared.request_priority import tp_compare_tokens
 from exo.shared.types.chunks import ErrorChunk, GenerationChunk, PrefillProgressChunk
 from exo.shared.types.common import ModelId
 from exo.shared.types.events import ChunkGenerated, RunnerEvent
@@ -37,6 +39,7 @@ from exo.worker.engines.mlx.generator.batch_generate import ExoBatchGenerator
 from exo.worker.engines.mlx.generator.generate import (
     PrefillCancelled,
     mlx_generate,
+    ranks_compute_together,
     warmup_inference,
 )
 from exo.worker.engines.mlx.models.registry import model_type_of
@@ -47,6 +50,7 @@ from exo.worker.engines.mlx.utils_mlx import (
     get_coord_group,
     mx_all_gather_tasks,
     mx_any,
+    mx_any_and_same,
     mx_min_int,
     prewarm_coord_group,
 )
@@ -496,6 +500,9 @@ class BatchGenerator(Engine):
             Iterator[GenerationChunk | None],
         ],
     ] = field(default_factory=dict, init=False)
+    # Whether the ranks compare what they write, and a checksum of all of it so far (see step)
+    _compares_tokens: bool = field(default=False, init=False)
+    _tokens_written: int = field(default=0, init=False)
     _jaccl_step_count: int = field(default=0, init=False)
     # Section 43 continued (2026-08-10): uids whose cancel() was flagged
     # but whose underlying PP-spec generator (ExoBatchGenerator's
@@ -539,6 +546,9 @@ class BatchGenerator(Engine):
             default_repetition_penalty=self.default_repetition_penalty,
             default_frequency_penalty=self.default_frequency_penalty,
             context_length=self.context_length,
+        )
+        self._compares_tokens = tp_compare_tokens() and ranks_compute_together(
+            self.model, self.group
         )
 
     @property
@@ -954,7 +964,24 @@ class BatchGenerator(Engine):
         # Coord group: gate fires per-step at decode rate, must not
         # share call_id space with the model TP forward. Race fix
         # 2026-05-07 — see get_coord_group in utils_mlx.
-        if not mx_any(self._gen.has_work, get_coord_group(self.group)):
+        #
+        # adurham fork: tensor parallel ranks each choose every token themselves, and it is
+        # the same one. If it ever weren't, each would go on with a text of its own, their
+        # sums would mean nothing, and nobody would notice: the client gets the first rank's
+        # words. The message that they exchange here has room for a checksum of all tokens.
+        coord = get_coord_group(self.group)
+        if self._compares_tokens:
+            has_work, alike = mx_any_and_same(
+                self._gen.has_work, self._tokens_written, coord
+            )
+            if not alike:
+                raise RuntimeError(
+                    "the nodes of this model have written different tokens: "
+                    "its answers would make no sense from here on"
+                )
+        else:
+            has_work = mx_any(self._gen.has_work, coord)
+        if not has_work:
             return itertools.chain(refused, self._apply_cancellations())
 
         self._jaccl_dump_step("pre_gen_step")
@@ -1010,6 +1037,11 @@ class BatchGenerator(Engine):
             )
             return itertools.chain(refused, self._apply_cancellations())
 
+        if self._compares_tokens and results:
+            written = repr([(uid, response.token) for uid, response in results])
+            self._tokens_written = 0x7FFFFFFF & zlib.crc32(
+                written.encode(), self._tokens_written
+            )
         output: list[
             tuple[TaskId, GenerationChunk | CancelledResponse | FinishedResponse]
         ] = [*refused]
@@ -1368,6 +1400,7 @@ class BatchGenerator(Engine):
         self._gen.set_prefill_cancel_probe(prefill_cancel_requested)
 
         tokens_since_cancel_check = self.check_for_cancel_every
+        together = ranks_compute_together(self.model, self.group)
 
         def on_generation_token() -> None:
             nonlocal tokens_since_cancel_check
@@ -1396,10 +1429,16 @@ class BatchGenerator(Engine):
             # UNCHANGED -- it remains the authority for cross-rank
             # agreement; this only shortens the latency before a rank
             # notices a cancel it has already been told about directly.
-            for _cancelled_id in self.cancel_receiver.collect():
-                self._cancelled_tasks.add(_cancelled_id)
-            if self.should_cancel(task.task_id):
-                self._cancelled_tasks.add(task.task_id)
+            #
+            # adurham fork: only for pipeline ranks, which take turns. Ranks that
+            # compute every token together would work on different requests from here
+            # on, whenever one of them hears of it a moment before the other. step()
+            # asks before every token anyway, and there they agree.
+            if not together:
+                for _cancelled_id in self.cancel_receiver.collect():
+                    self._cancelled_tasks.add(_cancelled_id)
+                if self.should_cancel(task.task_id):
+                    self._cancelled_tasks.add(task.task_id)
 
             if tokens_since_cancel_check >= self.check_for_cancel_every:
                 tokens_since_cancel_check = 0
