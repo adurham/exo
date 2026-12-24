@@ -554,7 +554,7 @@ requires-dist = [
     { name = "mlx-cpu", marker = "sys_platform == 'linux' and extra == 'mlx-cpu'", specifier = "==0.32.4" },
     { name = "mlx-cuda-12", marker = "sys_platform == 'linux' and extra == 'mlx-cuda12'", specifier = "==0.32.4" },
     { name = "mlx-cuda-13", marker = "sys_platform == 'linux' and extra == 'mlx-cuda13'", specifier = "==0.32.4" },
-    { name = "mlx-lm", marker = "extra == 'mlx'", git = "https://github.com/adurham/mlx-lm.git?rev=39c1df4f2bcd4e3d2fac557dbde598796f520e41" },
+    { name = "mlx-lm", marker = "extra == 'mlx'", git = "https://github.com/adurham/mlx-lm.git?rev=176aad74bcec77bcde2b062643bb8e672e3b15b8" },
     { name = "mlx-vlm", marker = "extra == 'mlx'", specifier = ">=0.6.5" },
     { name = "msgspec", specifier = ">=0.19.0" },
     { name = "nanobind", marker = "extra == 'build'" },
@@ -1423,8 +1423,8 @@ wheels = [
 
 [[package]]
 name = "mlx-lm"
-version = "0.32.3.dev0+g39c1df4f2"
-source = { git = "https://github.com/adurham/mlx-lm.git?rev=39c1df4f2bcd4e3d2fac557dbde598796f520e41#39c1df4f2bcd4e3d2fac557dbde598796f520e41" }
+version = "0.32.3.dev0+g176aad74b"
+source = { git = "https://github.com/adurham/mlx-lm.git?rev=176aad74bcec77bcde2b062643bb8e672e3b15b8#176aad74bcec77bcde2b062643bb8e672e3b15b8" }
 dependencies = [
     { name = "jinja2" },
     { name = "mlx", version = "0.34.0.dev20261222+a4d84b7f", source = { git = "https://github.com/adurham/mlx.git?rev=a4d84b7fb7da69bcafac7ceff78cf1149bcd2f0b#a4d84b7fb7da69bcafac7ceff78cf1149bcd2f0b" }, marker = "sys_platform != 'linux'" },
