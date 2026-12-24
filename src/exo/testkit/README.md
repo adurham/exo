@@ -169,6 +169,19 @@ Replaced or simulated:
   through the harness, which maps them to 127.0.0.1; any new exo code that dials an edge
   address would work on Linux and hang on macOS here.
 
+## Several networks between two machines (Linux)
+
+`Cluster(2, root, machines=Machines())` puts each node in a network namespace of its own, with the
+links of two Mac Studios between them (exo/testkit/machines.py): a Thunderbolt cable, a wired LAN, a
+slow USB adapter and a VPN. There is no simulated network then: discovery, the link layer
+(docs/control-link.md), the reachability probe and the stub's ring use the real one. A test unplugs a
+link, silences it, slows it down, or does what macOS does to a background process that calls its
+local network. These tests need a namespace to be root in, and are skipped without:
+
+```bash
+unshare -Urn uv run pytest -m "" src/exo/testkit/tests/test_links.py     # ~20 min
+```
+
 What this can't show: anything MLX or Metal does (GPU timeouts, real load and warm-up times,
 memory), Thunderbolt and RDMA, real sleep (a SIGSTOP keeps sockets open and the clock
 running), and real Wi-Fi loss, latency or packet loss. Use real hosts for those.

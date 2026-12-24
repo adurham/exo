@@ -20,6 +20,7 @@ import pytest
 
 from exo.shared.types.common import ModelId
 from exo.testkit.cluster import ChatHandle, Cluster, StubModel
+from exo.testkit.machines import Machines
 from exo.testkit.node import NO_CONTROLLER_ENV
 from exo.testkit.stub.config import MEMORY_ENV, StubConfig
 
@@ -115,7 +116,13 @@ class Reply:
 
 class Studios:
     def __init__(
-        self, root: Path, environment: dict[str, str] | None = None, **changes: Any
+        self,
+        root: Path,
+        environment: dict[str, str] | None = None,
+        *,
+        environment_of: dict[int, dict[str, str]] | None = None,
+        machines: Machines | None = None,
+        **changes: Any,
     ) -> None:
         root.mkdir(parents=True, exist_ok=True)
         file = root / "residency.json"
@@ -138,7 +145,11 @@ class Studios:
             },
             # Studio 1 is the master whenever it is there; Studio 2 has no API
             arguments_of={0: ("--force-master",)},
-            environment_of={1: {NO_CONTROLLER_ENV: "1"}},
+            environment_of={
+                0: (environment_of or {}).get(0, {}),
+                1: {NO_CONTROLLER_ENV: "1", **(environment_of or {}).get(1, {})},
+            },
+            machines=machines,
         )
 
     def start(self) -> None:

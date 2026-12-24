@@ -17,13 +17,18 @@ This is exo's own `exo.main.main()`, with these changes made in this process bef
    bound (TESTKIT_WEDGE_SECONDS), or make the nodes refuse every delivery of a request
    (TESTKIT_REFUSE_DELIVERIES=1). A build without serving without the master runs without these.
 
+With a real network between the nodes (exo.testkit.machines) 3 and the first of 4 are left out:
+the nodes probe and reach each other as exo does.
+
 Everything else - discovery, zenoh, election, master, worker, API, downloads, runners - is the
 production code, unchanged.
 """
 
+import functools
 import os
 import sys
 from collections.abc import AsyncGenerator, Mapping
+from typing import Any
 
 import anyio
 import httpx
@@ -32,13 +37,16 @@ from fastapi.responses import JSONResponse, Response
 
 import exo.api.main
 import exo.main
+import exo.master.placement_utils as placement_utils
 import exo.utils.info_gatherer.net_profile as net_profile
+import exo.utils.info_gatherer.system_info as system_info
 import exo.worker.main as worker_main
 import exo.worker.runner.supervisor as supervisor
 from exo.shared.topology import Topology
 from exo.shared.types.common import NodeId
 from exo.shared.types.memory import Memory
-from exo.shared.types.profiling import MemoryUsage, NodeNetworkInfo
+from exo.shared.types.profiling import InterfaceType, MemoryUsage, NodeNetworkInfo
+from exo.testkit.machines import INTERFACE_TYPES, RANKS_NETWORK, REAL_NETWORK_ENV
 from exo.testkit.network_table import PROBE_OWN_PORT_ENV, read_table
 from exo.testkit.stub.config import MEMORY_ENV, held_memory
 from exo.testkit.stub.entrypoint import entrypoint as stub_entrypoint
@@ -49,6 +57,7 @@ BLACKHOLED_PROBE_SECONDS = net_profile.REACHABILITY_ATTEMPTS * (5.0 + 1.0)
 
 _real_check_reachability = net_profile.check_reachability
 _real_check_reachable = net_profile.check_reachable
+_HAS_REAL_NETWORK = os.environ.get(REAL_NETWORK_ENV) == "1"
 
 
 def _probe_for(self_id: NodeId):
@@ -135,7 +144,8 @@ def _install_serving_hooks() -> None:
         if error.name not in _SERVING_MODULES:
             raise
         return
-    serving.node_urls = node_urls
+    if not _HAS_REAL_NETWORK:
+        serving.node_urls = node_urls
     if seconds := os.environ.get(WEDGE_SECONDS_ENV):
         for module in (worker_serving, serving_client):
             module.WEDGE_SECONDS = float(seconds)  # pyright: ignore[reportAttributeAccessIssue]
@@ -171,6 +181,19 @@ def _simulate_memory(gib: float) -> None:
     setattr(MemoryUsage, "from_psutil", classmethod(from_psutil))  # noqa: B010
 
 
+async def _interface_types() -> dict[str, InterfaceType]:
+    return INTERFACE_TYPES
+
+
+_real_find_ip_prioritised = placement_utils.find_ip_prioritised
+
+
+@functools.wraps(_real_find_ip_prioritised)
+def _address_for_ranks(*args: Any, **options: Any) -> str | None:  # pyright: ignore[reportAny]
+    address = _real_find_ip_prioritised(*args, **options)  # pyright: ignore[reportAny]
+    return address if address and address.startswith(RANKS_NETWORK) else None
+
+
 # 1: this node's API has no residency controller, as that of a node started with --no-api. (Every
 # node of a test cluster has an API: the harness asks each for its state)
 NO_CONTROLLER_ENV = "EXO_TESTKIT_NO_RESIDENCY_CONTROLLER"
@@ -183,8 +206,14 @@ def install(node_id: NodeId) -> None:
         _simulate_memory(float(memory))
     exo.main.get_node_zid = lambda: node_id
     supervisor.entrypoint = stub_entrypoint
-    net_profile.check_reachability = _probe_for(node_id)
-    worker_main.check_reachable = check_reachable
+    if _HAS_REAL_NETWORK:
+        setattr(  # noqa: B010
+            system_info, "_get_interface_types_from_networksetup", _interface_types
+        )
+        placement_utils.find_ip_prioritised = _address_for_ranks
+    else:
+        net_profile.check_reachability = _probe_for(node_id)
+        worker_main.check_reachable = check_reachable
     _install_serving_hooks()
 
 
