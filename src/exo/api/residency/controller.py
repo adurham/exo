@@ -61,6 +61,8 @@ _LINK_WAIT: Final = 45.0
 _REST: Final = 5.0
 # How often it is checked that a guest somebody waits for could still be placed
 _LOOK_AGAIN: Final = 5.0
+# How long a node may take to answer before it counts as gone. It takes milliseconds
+_ANSWERS_WITHIN: Final = 3.0
 _APPEARS_WITHIN: Final = 5.0
 # A request is held through a wait for the next try that is this short; a longer one is better
 # spent elsewhere
@@ -501,6 +503,14 @@ class ResidencyController:
         except Exception as error:
             logger.opt(exception=error).error(f"Residency: no plan for {model}")
             return f"it can't be placed ({type(error).__name__})"
+        # One that went without a word (its power, its network) is in the cluster for some
+        # seconds more. What is loaded would make room for nothing.
+        for node in self._cluster.nodes():
+            answer = None
+            with anyio.move_on_after(_ANSWERS_WITHIN):
+                answer = await self._cluster.processes_on(node)
+            if answer is None:
+                return f"{self._cluster.name_of(node)} doesn't answer"
         return None
 
     def _begin_look(self) -> int:

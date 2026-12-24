@@ -119,6 +119,8 @@ class FakeCluster(Cluster):
         self.now = now
         self.running: dict[DeploymentId, Running] = {}
         self.away: set[NodeId] = set()
+        # Those that went without a word: still in the cluster, for some seconds
+        self.silent: set[NodeId] = set()
         # Runner processes, and when each is gone once its instance was stopped
         self.processes: dict[NodeId, dict[str, float | None]] = {S1: {}, S2: {}}
         # What each holds, while it loads (until then) and afterwards
@@ -280,6 +282,8 @@ class FakeCluster(Cluster):
             )
 
     async def processes_on(self, node: NodeId) -> AbstractSet[str] | None:
+        if node in self.silent:
+            await anyio.sleep(60 / SPEED)
         return None if node in self.away else set(self._alive(node))
 
     # --- what happens to it ----------------------------------------------------------------
@@ -544,6 +548,7 @@ async def lab(
 ) -> AsyncIterator[Lab]:
     monkeypatch.setattr(controller_module, "_POLL", 0.002)
     monkeypatch.setattr(controller_module, "_TICK", 0.004)
+    monkeypatch.setattr(controller_module, "_ANSWERS_WITHIN", 3 / SPEED)
     async with anyio.create_task_group() as tg:
         it = Lab(residency or config(), tg)
         if before is not None:
