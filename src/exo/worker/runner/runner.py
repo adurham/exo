@@ -65,6 +65,7 @@ from exo.shared.types.worker.runners import (
     RunnerWarmingUp,
 )
 from exo.utils.channels import MpReceiver, MpSender
+from exo.utils.loaded_code import loaded_code
 from exo.utils.log_format import truncate_for_log
 from exo.utils.ports import random_ephemeral_port
 from exo.worker.disaggregated.server import (
@@ -538,6 +539,7 @@ class Runner:
                     self.shard_metadata.end_layer - self.shard_metadata.start_layer
                 )
                 logger.info("runner loading")
+                logger.info(f"running {loaded_code('exo', 'mlx_lm')}")
 
                 self.update_status(
                     RunnerLoading(layers_loaded=0, total_layers=total_layers)
