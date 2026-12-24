@@ -42,15 +42,17 @@ def _clean_env(monkeypatch: pytest.MonkeyPatch) -> None:
 
 
 class _FakeDriver:
-    def __init__(self, finish_after: int = 1, fail: bool = False) -> None:
+    def __init__(
+        self, finish_after: int = 1, fail: BaseException | None = None
+    ) -> None:
         self.finish_after = finish_after
         self.fail = fail
         self.calls: list[int] = []
 
     def advance(self, chunk_tokens: int | None = None) -> bool:
         self.calls.append(int(chunk_tokens or 0))
-        if self.fail:
-            raise PrefillCancelled()
+        if self.fail is not None:
+            raise self.fail
         return len(self.calls) >= self.finish_after
 
     def result(self) -> tuple[float, int, list[Any]]:
@@ -155,9 +157,7 @@ def test_priority_chooses_interactive_pending_prefill_first() -> None:
     bg_driver = _FakeDriver(finish_after=1)
     user_driver = _FakeDriver(finish_after=1)
     bg_entry, bg_finalized = _entry(10, bg_driver, request_class="background")
-    user_entry, user_finalized = _entry(
-        11, user_driver, request_class="interactive"
-    )
+    user_entry, user_finalized = _entry(11, user_driver, request_class="interactive")
     gen._pending_prefills = [bg_entry, user_entry]
 
     for _ in range(16):
@@ -174,14 +174,30 @@ def test_priority_chooses_interactive_pending_prefill_first() -> None:
     assert gen._pending_prefills == []
 
 
-def test_prefill_cancelled_drops_pending_and_reraises() -> None:
+def test_prefill_cancelled_drops_pending_and_the_step_goes_on() -> None:
+    """Raised, it would take the tokens with it that this step has for the others. That its
+    client is gone is reported by the caller, in the same step."""
     gen = _bare_generator()
     gen._active_tasks = {1: _task("interactive", True)}
-    driver = _FakeDriver(finish_after=1, fail=True)
-    entry, _finalized = _entry(12, driver)
+    driver = _FakeDriver(finish_after=1, fail=PrefillCancelled())
+    entry, finalized = _entry(12, driver)
+    other, _ = _entry(13, _FakeDriver(finish_after=99))
+    gen._pending_prefills = [entry, other]
+
+    for _ in range(16):
+        gen._advance_interleaved_prefill()
+    assert len(driver.calls) == 1
+    assert gen._pending_prefills == [other]
+    assert finalized == []
+
+
+def test_any_other_failure_of_a_prefill_drops_pending_and_reraises() -> None:
+    gen = _bare_generator()
+    gen._active_tasks = {1: _task("interactive", True)}
+    entry, _finalized = _entry(12, _FakeDriver(fail=RuntimeError("[jaccl] stalled")))
     gen._pending_prefills = [entry]
 
-    with pytest.raises(PrefillCancelled):
+    with pytest.raises(RuntimeError, match="stalled"):
         for _ in range(16):
             gen._advance_interleaved_prefill()
     assert gen._pending_prefills == []
