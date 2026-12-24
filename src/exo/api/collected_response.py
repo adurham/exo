@@ -20,15 +20,15 @@ def request_error(message: str) -> ErrorInfo | None:
 
 
 def away_error(message: str) -> ErrorInfo | None:
-    """adurham fork: the error for a request that waited for a model that didn't come. Its code is
-    the status, a number: inside a stream there is no other place for it, and clients that turn
-    elsewhere on a 503 look for one."""
-    if generation_error_code(message) != "model_away":
+    """adurham fork: the error for a request that waited for a model that didn't come, or whose
+    reply was cut short because a device serving the model went away: worth another try, here
+    or elsewhere. Its code is the status, a number: inside a stream there is no other place for
+    it, and clients that turn elsewhere on a 503 look for one. Its type says which it was."""
+    code = generation_error_code(message)
+    if code not in ("model_away", "device_left", "device_unreachable"):
         return None
     return ErrorInfo(
-        message=message,
-        type="model_away",
-        code=int(HTTPStatus.SERVICE_UNAVAILABLE),
+        message=message, type=code, code=int(HTTPStatus.SERVICE_UNAVAILABLE)
     )
 
 
@@ -47,8 +47,9 @@ _STATUS_OF_CODE: dict[GenerationErrorCode, HTTPStatus] = {
     "model_not_ready": HTTPStatus.SERVICE_UNAVAILABLE,
     # The residency controller doesn't load it for this request (adurham fork)
     "model_away": HTTPStatus.SERVICE_UNAVAILABLE,
-    # A device serving the model can't be reached now: worth trying again later
+    # A device serving the model can't be reached now, or went away: worth trying again
     "device_unreachable": HTTPStatus.SERVICE_UNAVAILABLE,
+    "device_left": HTTPStatus.SERVICE_UNAVAILABLE,
 }
 
 
