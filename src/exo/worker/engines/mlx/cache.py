@@ -1044,14 +1044,15 @@ class KVPrefixCache:
         """
         self._active_leaf_id = None
 
-    def same_on_every_rank(self, hit_length: int) -> bool:
-        """Whether every rank has the same prompts cached, and as much of a new one (its
-        ``hit_length``). One can lose a prompt by a failure of its own, such as memory that
-        isn't there when it stores it. Tensor parallel ranks would then read different parts
-        of a prompt (adurham fork). Every rank has to call this, and gets the same answer."""
+    def same_on_every_rank(self, *plan: int) -> bool:
+        """Whether every rank has the same prompts cached, and has found the same for a new one
+        (``plan``: what decides in which pieces it is read). One can lose a prompt by a failure
+        of its own, such as memory that isn't there when it stores it. Tensor parallel ranks
+        would then read different parts of a prompt, or wait for each other for good (adurham
+        fork). Every rank has to call this, and gets the same answer."""
         # Which one it is, too: their numbers go up by one with each that is stored
         cached = ((it.leaf_id, len(it.full_tokens)) for it in self._leaves.values())
-        contents = (hit_length, *cached)
+        contents = (*plan, *cached)
         digest = zlib.crc32(repr(contents).encode()) & 0x7FFFFFFF
         return mx_all_same_int(digest, get_coord_group(self._group))
 

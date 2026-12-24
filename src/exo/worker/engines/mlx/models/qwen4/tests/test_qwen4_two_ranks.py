@@ -4,6 +4,7 @@ homelab's role gives the split model's runners.)"""
 
 import random
 from collections.abc import Iterator
+from dataclasses import replace
 
 import pytest
 
@@ -147,6 +148,24 @@ def test_a_client_that_leaves_while_its_prompt_is_read_costs_nobody_a_word(
             assert left.answers[name] == whole.answers[name]
 
 
+@pytest.mark.parametrize("nodes", [1, 2])
+def test_a_client_that_leaves_while_nothing_else_runs(
+    pair: Ranks, alone: Ranks, nodes: int
+) -> None:
+    """The same prompt again is answered as if nothing had been"""
+    lane = alone if nodes == 1 else pair
+    long = Ask("long", _tokens(1500, 2))
+    whole = lane.run(Script([long]))[0]
+    for step in range(1, 5):
+        cancel = Cancel("long", (step + 0.5, step + 0.5))
+        left = lane.run(Script([long], [cancel]))[0]
+        assert left.ended == {"long": "CancelledResponse"}
+        assert not left.answers
+        assert left.last_step["long"] <= step + 1
+        again = lane.run(Script([long], keep_cache=True))[0]
+        assert again.answers == whole.answers
+
+
 def test_two_clocks_that_differ_choose_the_same_prompt(pair: Ranks) -> None:
     """A background prompt is next once it has waited long enough, by a clock"""
     script = Script(
@@ -183,6 +202,29 @@ def test_a_prompt_only_one_rank_has_cached_is_read_again(
     after = _in_step(pair.run(Script([turn], forgets=[Forget(1, 0)], keep_cache=True)))
     (whole,) = alone.run(Script([turn]))
     assert after.cached["chat"] == 0
+    assert after.answers == whole.answers
+
+
+def test_a_place_only_one_rank_would_mark_is_marked_by_none(
+    pair: Ranks, alone: Ranks
+) -> None:
+    """A chat that leaves a cached one marks where, and is read in pieces that end there. A rank
+    that has forgotten the cached one knows of no such place."""
+    system = _tokens(1400, 11)
+    first = Script([Ask("first", [*system, *_tokens(300, 12)])])
+    second = Script(
+        [Ask("second", [*system, *_tokens(500, 13)])],
+        # A place in so short a prompt counts, too
+        patches={
+            "batch_generate._MARK_EVERY": 32,
+            "batch_generate._MIN_MARKED_TOKENS": 64,
+        },
+    )
+    _in_step(pair.run(first))
+    forgetful = replace(second, forgets=[Forget(1, 0)], keep_cache=True)
+    after = _in_step(pair.run(forgetful))
+    (whole,) = alone.run(second)
+    assert after.cached["second"] == 0
     assert after.answers == whole.answers
 
 

@@ -2867,7 +2867,9 @@ class ExoBatchGenerator:
                 else:
                     if ranks_compute_together(
                         self.model, self.group
-                    ) and not self.kv_prefix_cache.same_on_every_rank(local_hit_length):
+                    ) and not self.kv_prefix_cache.same_on_every_rank(
+                        local_hit_length, cached_in_common
+                    ):
                         # adurham fork: one rank has lost a prompt that another one still
                         # has. From here on they have to do the same, so they start again
                         # with none
@@ -2876,10 +2878,17 @@ class ExoBatchGenerator:
                             f"({local_hit_length} tokens of this one here): forgetting all"
                         )
                         self.kv_prefix_cache.clear()
-                        matched_index = None
-                        is_exact_hit = False
-                        local_hit_length = 0
-                        cached_in_common = 0
+                        cache, remaining_tokens, matched_index, is_exact_hit = (
+                            self.kv_prefix_cache.get_kv_cache(
+                                self.model,
+                                all_prompt_tokens,
+                                media_regions=media_regions,
+                            )
+                        )
+                        local_hit_length = len(all_prompt_tokens) - len(
+                            remaining_tokens
+                        )
+                        cached_in_common = self.kv_prefix_cache.last_match_length
                     prefix_hit_length = local_hit_length
                     if prefix_hit_length > 0:
                         logger.info(
