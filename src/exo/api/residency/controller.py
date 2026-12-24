@@ -199,13 +199,18 @@ class ResidencyController:
         self._split_looked_at = 0.0
         self._split_ok_from: float | None = None
         self._split_bad_from: float | None = None
+        # Two can look at the same time. The last one that began and has an answer counts
+        self._looks = 0
+        self._last_look: dict[Role, int] = {"home": 0, "guest": 0}
         # Those that didn't come up or didn't last, in a row, and when the next one may be tried
         self._split_failures = 0
         self._split_retry_at = 0.0
+        # The last one tried didn't come up, and nothing was in its way
+        self._split_is_broken = False
         self._form_by_hand: Form | None = None
         # Since when the home model has been whole though the nodes for more are there
         self._whole_from: float | None = None
-        # When a request to the home model last ended, of any kind
+        # When the home model last finished an answer, to a request of any kind
         self._home_served_at = 0.0
         # When each deployment's runners last reported anything
         self._heard: dict[DeploymentId, float] = {}
@@ -232,7 +237,7 @@ class ResidencyController:
         self._leases.discard(lease)
         if lease.primary and (lease.admitted_at is not None or lease.held):
             self._last_use[lease.role] = self._now()
-        if lease.role == "home" and lease.admitted_at is not None:
+        if lease.role == "home" and lease.served:
             self._home_served_at = self._now()
         self.changed()
 
@@ -289,12 +294,12 @@ class ResidencyController:
         lease.admitted_at, lease.held = None, True
         self.started_again += 1
         self.changed()
-        with anyio.move_on_after(_CRASH_KNOWN_AFTER):
-            while any(
-                it.instance is not None and it.instance.instance_id == lost
-                for it in self._usable(lease.role)
-            ):
-                await anyio.sleep(_POLL)
+        since = self._now()
+        while self._now() - since < _CRASH_KNOWN_AFTER and any(
+            it.instance is not None and it.instance.instance_id == lost
+            for it in self._usable(lease.role)
+        ):
+            await anyio.sleep(_POLL)
 
     def _held_until(self, lease: Lease) -> float:
         timers = self.config.timers
@@ -494,14 +499,30 @@ class ResidencyController:
             return f"it can't be placed ({type(error).__name__})"
         return None
 
+    def _begin_look(self) -> int:
+        self._looks += 1
+        return self._looks
+
+    def _still_counts(self, look: int, role: Role) -> bool:
+        """Whether nobody who began to look later has had an answer already"""
+        if look < self._last_look[role]:
+            return False
+        self._last_look[role] = look
+        return True
+
     async def _look_at_guest(self) -> None:
-        self._guest_problem = await self._problem_with(self.config.guest)
-        self._looked_at = self._now()
+        look = self._begin_look()
+        problem = await self._problem_with(self.config.guest)
+        if self._still_counts(look, "guest"):
+            self._guest_problem, self._looked_at = problem, self._now()
 
     async def _look_at_split(self) -> None:
         if (split := self.config.home_split) is None:
             return
+        look = self._begin_look()
         problem, now = await self._problem_with(split), self._now()
+        if not self._still_counts(look, "home"):
+            return
         if problem is None:
             self._split_bad_from = None
             self._split_ok_from = self._split_ok_from or now
@@ -646,7 +667,7 @@ class ResidencyController:
         )
         if by_hand == "guest" and guest_possible:
             return Transition("load", "guest", "asked for by hand", now, by_hand=True)
-        if self._has_wrong_form(homes, now):
+        if self._has_wrong_form(homes, now) and not (waiting and guest_possible):
             return Transition(
                 "load", "home", "asked for by hand", now, by_hand=True, reform=True
             )
@@ -715,23 +736,26 @@ class ResidencyController:
             if now - gone_from >= timers.link_lost_s:
                 return f"it can't stay split: {self._split_problem}"
             return None
-        if not self._split_is_possible(now) or self._split_ok_from is None:
-            return None
-        possible_for = now - self._split_ok_from
-        # Each try costs the cached prompts: after one that failed only when nobody would notice
-        quiet = (
-            timers.split_quiet_s
-            if possible_for < timers.split_patience_s or self._split_failures
-            else timers.home_quiet_s
-            if possible_for < timers.split_force_s
-            else 0.0
-        )
         if (
-            possible_for >= timers.split_steady_s
-            and self._quiet_for("home", now) >= quiet
+            self._split_is_possible(now)
+            and self._split_ok_from is not None
+            and now - self._split_ok_from >= timers.split_steady_s
+            and self._quiet_for("home", now) >= self._quiet_for_split(now)
         ):
             return "it can run split"
         return None
+
+    def _quiet_for_split(self, now: float) -> float:
+        """How long the home model has to have been unused before it is made split again. What
+        it gains by that isn't urgent, and a chat that goes on afterwards is read again: so it
+        waits for a long pause at first, and takes a shorter one the longer it has waited."""
+        timers = self.config.timers
+        if self._split_is_broken:
+            # The next try may cost the cached prompts for nothing: only when nobody would notice
+            return timers.split_quiet_s
+        since = max(self._split_ok_from or now, self._split_retry_at)
+        left = 1 - (now - since) / timers.split_force_s
+        return max(timers.home_quiet_s, timers.split_quiet_s * left)
 
     def _broken_homes(self, now: float) -> list[Launch]:
         """Those that don't serve, except one whose device may be back in a moment"""
@@ -1068,6 +1092,11 @@ class ResidencyController:
         """Unload the home model to load it again in its other form, if that is still wanted"""
         homes = self._launches("home")
         to_split = not self._is_split(homes)
+        running = [
+            self._served[it.deployment_id]
+            for it in homes
+            if it.deployment_id in self._served
+        ]
 
         def called_off() -> str | None:
             if to_split and self._split_problem is not None:
@@ -1084,6 +1113,9 @@ class ResidencyController:
         await self._drain("home", called_off)
         moving.phase = "unloading"
         await self._unload(homes)
+        for it in running if not (to_split or moving.by_hand) else []:
+            it.gone_from = self._now()
+            self._note_lost_split(it, "its link was gone")
         if self._waiting("guest") and not (moving.by_hand or self._waiting("home")):
             raise _GivenUpError("the guest is wanted, and nothing is in its way now")
 
@@ -1098,15 +1130,25 @@ class ResidencyController:
             await self._load(split, None, None)
         except LoadFailedError as error:
             self.journal.note("load failed", to="home", split=True, why=str(error))
+            failed_at = self._now()
             await self._unload(self._launches("home"))
             await self._look_at_split()
+            # A node that is gone, to a game, say, can take a moment to show
+            while (
+                self._split_problem is None
+                and self._now() - failed_at < _CRASH_KNOWN_AFTER
+            ):
+                await anyio.sleep(_POLL)
+                await self._look_at_split()
             if self._split_problem is None:
+                self._split_is_broken = True
                 self._split_ended(str(error), alert=True)
             # Whoever is held, is held for the next one from here on
             moving.load_started = self._now()
             self.changed()
             return False
         moving.outcome = "ready, split"
+        self._split_is_broken = False
         self._came_up("home", unasked=moving.reform)
         return True
 
@@ -1449,8 +1491,9 @@ class ResidencyController:
                     )
 
     def _note_lost_split(self, served: _Served, why: str) -> None:
-        """A split home model went down by itself. One that hadn't lasted isn't tried again at
-        once, whatever it was: each time costs its cached prompts, and half a minute without."""
+        """A split home model is gone, by itself or because its link was. One that hadn't lasted
+        isn't tried again at once, whatever it was: each time costs its cached prompts, and half
+        a minute without."""
         if served.role != "home" or len(served.nodes) < 2:
             return
         assert served.gone_from is not None
@@ -1534,6 +1577,9 @@ class ResidencyController:
         by the rules again. Returns the transition once it is over, or None if there is nothing
         to do now. A form that isn't possible now is taken once it is."""
         await self._idle()
+        if form is None and self._form_by_hand is not None:
+            # The time it was kept in one form by hand is no time it has waited for the other
+            self._split_ok_from = None
         self._form_by_hand = form
         if form == "split":
             self._split_failures, self._split_retry_at = 0, 0.0

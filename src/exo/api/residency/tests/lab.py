@@ -350,6 +350,8 @@ class Call:
     started: float
     # How long its prompt is read, with nothing for its client yet
     reads: float = 0.0
+    # It ends with an error, and the instance goes on
+    fails: bool = False
     outcome: str = "open"
     # The number of nodes of the instance that serves it
     nodes: int = 0
@@ -446,8 +448,9 @@ class Lab:
         conversation: str | None = None,
         can_wait: bool = True,
         reads: float = 0.0,
+        fails: bool = False,
     ) -> Call:
-        call = Call(role, self.now(), reads)
+        call = Call(role, self.now(), reads, fails)
         lease = self.controller.enter(
             role, primary=primary, conversation=conversation, can_wait=can_wait
         )
@@ -509,7 +512,8 @@ class Lab:
         finally:
             in_flight[call.instance] = max(0, in_flight.get(call.instance, 0) - 1)
         if done.cancelled_caught:
-            call.outcome = "served"
+            call.outcome = "failed" if call.fails else "served"
+            lease.served = not call.fails
         elif self.now() - call.admitted < call.reads and call.nodes > 1:
             return False
         else:

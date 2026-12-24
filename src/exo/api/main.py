@@ -1420,6 +1420,11 @@ class API:
                             and _instance_went_away(stream, chunk)
                         ):
                             break
+                        if (
+                            not isinstance(chunk, (PrefillProgressChunk, ErrorChunk))
+                            and chunk.finish_reason is not None
+                        ):
+                            lease.served = True
                         if not task_params.stream:
                             kept.append(chunk)
                             continue

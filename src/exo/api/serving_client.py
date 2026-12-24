@@ -250,12 +250,18 @@ class ServingClient:
         except BaseException:
             # Its client went away while it was being delivered: cancel it on every rank
             stream.close()
-            self._streams.pop(task.command_id, None)
+            self._forget(stream)
             raise
         if outcome and outcome[0] is not None:
-            self._streams.pop(task.command_id, None)
+            self._forget(stream)
             raise outcome[0]
         return stream
+
+    def _forget(self, stream: ServeStream) -> None:
+        """A request that starts again on another instance (adurham fork) has the same command
+        id there, and its first stream may end after the second one has begun"""
+        if self._streams.get(stream.command_id) is stream:
+            del self._streams[stream.command_id]
 
     async def _pump(
         self,
@@ -311,7 +317,7 @@ class ServingClient:
         finally:
             settle(RefusalError(stream.ended_because or DEVICE_DISCONNECTED))
             stream.close()
-            self._streams.pop(request.task.command_id, None)
+            self._forget(stream)
 
     @contextlib.asynccontextmanager
     async def _frames(

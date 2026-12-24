@@ -120,20 +120,19 @@ class Timers(_Strict):
     # waits, the second while none does
     split_settle_wanted_s: Seconds = 15.0
     split_settle_s: Seconds = 45.0
-    # From whole to split. That form has to have been possible for split_steady_s without a
-    # break, and the home model unused for split_quiet_s: it loses its cached prompts. After
-    # split_patience_s, home_quiet_s is quiet enough; after split_force_s any moment without a
-    # request in flight is
+    # From whole to split, which costs the cached prompts: a long chat is then read again for
+    # minutes. That form has to have been possible for split_steady_s without a break, and the
+    # home model unused: for split_quiet_s at first, and for less and less the longer it has
+    # been possible, down to home_quiet_s after split_force_s
     split_steady_s: Seconds = 60.0
-    split_quiet_s: Seconds = 300.0
-    split_patience_s: Seconds = 1800.0
-    split_force_s: Seconds = 7200.0
+    split_quiet_s: Seconds = 600.0
+    split_force_s: Annotated[float, Field(gt=0)] = 28800.0
     # One that lasted less than this, whatever ended it, is tried again only after a pause:
     # those of a guest that failed to load
     split_lasts_s: Seconds = 1800.0
     # From split to whole, with nothing having failed yet: the link between its nodes has been
-    # gone for this long, and nothing was served since
-    link_lost_s: Seconds = 30.0
+    # gone for this long, and nothing was served since. A short break costs nothing
+    link_lost_s: Seconds = 120.0
     # How long freed memory has to come back
     memory_return_s: Seconds = 120.0
     # Waits after a failed load: doubled each time, up to the last
@@ -169,7 +168,7 @@ class ResidencyConfig(_Strict):
                 raise ValueError("home_split must be the home model")
             if split.nodes < 2:
                 raise ValueError("home_split must run on several nodes")
-            if split.names != {str(split.model_id)}:
+            if split.names != frozenset({str(split.model_id)}):
                 raise ValueError("home_split can't have names of its own")
         if self.guest.max_replicas != 1:
             raise ValueError("the guest runs once")

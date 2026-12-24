@@ -80,6 +80,8 @@ class Lease:
     instance_id: InstanceId | None = None
     # It had to wait
     held: bool = False
+    # It has had its answer, to the end
+    served: bool = False
     closed: bool = False
 
     @property

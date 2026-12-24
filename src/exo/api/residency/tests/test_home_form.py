@@ -4,12 +4,15 @@ and what that costs whom. (lab.py checks after each test that nothing was cut of
 controller; a request that a game took its instance from counts as `cut`.)"""
 
 import random
+from typing import cast
 
+import anyio
 import pytest
 
 from exo.api.residency.tests.lab import DEEPSEEK, QWEN, S1, S2, Call, Lab, config, lab
-from exo.shared.types.common import ModelId
-from exo.shared.types.worker.instances import InstanceSettings
+from exo.shared.residency_config import ManagedModel
+from exo.shared.types.common import ModelId, NodeId
+from exo.shared.types.worker.instances import Instance, InstanceSettings
 
 MonkeyPatch = pytest.MonkeyPatch
 SPLIT, WHOLE = (QWEN, 2), (QWEN, 1)
@@ -17,6 +20,10 @@ SPLIT, WHOLE = (QWEN, 2), (QWEN, 1)
 
 def _without_s2(it: Lab) -> None:
     it.cluster.away.add(S2)
+
+
+def _home_form(it: Lab) -> dict[str, object]:
+    return cast(dict[str, object], it.controller.status()["homeForm"])
 
 
 async def _served(it: Lab, call: Call, within: float = 120) -> None:
@@ -139,42 +146,60 @@ async def test_after_a_game_it_is_split_again_once_nobody_uses_it(
         assert it.form() == 1
         await _served(it, it.call("home", 1))
         quiet_from = it.now()
-        await it.runs(2, 400)
-        assert it.now() - quiet_from > 290
+        await it.runs(2, 800)
+        assert it.now() - quiet_from > 540
         assert it.cluster.forms == [SPLIT, WHOLE, SPLIT]
 
 
 async def test_one_that_is_never_quiet_for_long_gets_its_turn_all_the_same(
     monkeypatch: MonkeyPatch,
 ) -> None:
-    """After half an hour a pause of 30 s is enough"""
-    async with lab(monkeypatch, before=_without_s2) as it:
-        await it.runs(1)
-        it.cluster.away.clear()
-        back = it.now()
-        while it.form() != 2 and it.now() - back < 3000:
-            await _served(it, it.call("home", 5))
-            await it.seconds(50)
-        assert it.form() == 2
-        assert 1750 < it.now() - back < 2100
-
-
-async def test_without_any_pause_a_moment_will_do_after_two_hours(
-    monkeypatch: MonkeyPatch,
-) -> None:
-    timers = {"split_patience_s": 300, "split_force_s": 900}
+    """The longer it has been possible, the shorter a pause will do: of 600 s at first 100 are
+    left after five sixths of the time"""
+    timers = {"split_force_s": 3600}
     async with lab(monkeypatch, config(timers=timers), before=_without_s2) as it:
         await it.runs(1)
         it.cluster.away.clear()
         back = it.now()
-        calls: list[Call] = []
-        while it.form() != 2 and it.now() - back < 1500:
-            calls.append(it.call("home", 15))
-            await it.until(lambda: calls[-1].ended is not None, 90)
-            await it.seconds(5)
+        while it.form() != 2 and it.now() - back < 4000:
+            await _served(it, it.call("home", 5))
+            await it.seconds(100)
         assert it.form() == 2
-        assert 890 < it.now() - back < 1000
-        assert {call.outcome for call in calls} == {"served"}
+        assert 2850 < it.now() - back < 3300
+
+
+async def test_the_moment_between_two_turns_is_no_pause(
+    monkeypatch: MonkeyPatch,
+) -> None:
+    """However long it has been possible: the next turn would be held, and read again"""
+    async with lab(
+        monkeypatch, config(timers={"split_force_s": 300}), before=_without_s2
+    ) as it:
+        await it.runs(1)
+        it.cluster.away.clear()
+        await _keep_using(it, every=20, for_s=1500)
+        assert it.form() == 1
+        await it.runs(2, 100)
+
+
+async def test_a_lost_one_does_not_keep_it_whole_for_good(
+    monkeypatch: MonkeyPatch,
+) -> None:
+    """A game ten minutes after the last one is nobody's fault. The way back gets longer by a
+    pause, and still has an end."""
+    timers = {"split_force_s": 3600}
+    async with lab(monkeypatch, config(timers=timers)) as it:
+        await it.runs(2)
+        await it.seconds(100)
+        it.cluster.take(S2)
+        await it.runs(1)
+        it.cluster.away.clear()
+        back = it.now()
+        while it.form() != 2 and it.now() - back < 4500:
+            await _served(it, it.call("home", 5))
+            await it.seconds(100)
+        assert it.form() == 2
+        assert 3100 < it.now() - back < 3700
 
 
 async def test_who_comes_while_it_changes_its_form_is_held(
@@ -183,7 +208,7 @@ async def test_who_comes_while_it_changes_its_form_is_held(
     async with lab(monkeypatch, before=_without_s2) as it:
         await it.runs(1)
         it.cluster.away.clear()
-        await it.until(lambda: it.controller.transition is not None, 400)
+        await it.until(lambda: it.controller.transition is not None, 800)
         await it.seconds(2)
         call, helper = it.call("home"), it.call("home", primary=False)
         await it.seconds(1)
@@ -212,19 +237,19 @@ async def test_a_node_that_comes_and_goes(monkeypatch: MonkeyPatch) -> None:
     """Every time costs the cached prompts: the pauses get longer"""
     async with lab(monkeypatch) as it:
         await it.runs(2)
-        for _ in range(12):
-            await it.seconds(400)
+        for _ in range(9):
+            await it.seconds(900)
             it.cluster.take(S2)
             await it.runs(1)
             await it.seconds(100)
             it.cluster.away.clear()
-        # In two hours, not twelve
+        # Not ten
         assert it.cluster.forms.count(SPLIT) <= 5
-        await it.seconds(3700)
+        await it.seconds(4300)
         assert it.form() == 2
         # One that lasts is forgiven
         await it.seconds(1900)
-        assert it.controller.status()["homeForm"]["splitFailures"] == 0  # pyright: ignore[reportIndexIssue]
+        assert _home_form(it)["splitFailures"] == 0
 
 
 # --- the link between them ---------------------------------------------------------------------
@@ -235,7 +260,7 @@ async def test_a_link_that_is_gone_for_good(monkeypatch: MonkeyPatch) -> None:
         await it.runs(2)
         await it.seconds(100)
         it.cluster.link_down = True
-        await it.seconds(20)
+        await it.seconds(100)
         assert it.form() == 2
         await it.runs(1, 100)
         assert it.controller.journal.alerts == 0
@@ -243,7 +268,7 @@ async def test_a_link_that_is_gone_for_good(monkeypatch: MonkeyPatch) -> None:
         await it.seconds(3700)
         assert it.controller.numbers().home_whole_s > 3600
         it.cluster.link_down = False
-        await it.runs(2, 500)
+        await it.runs(2, 800)
         assert it.controller.numbers().home_whole_s == 0
         assert it.cluster.forms == [SPLIT, WHOLE, SPLIT]
 
@@ -253,10 +278,25 @@ async def test_a_link_that_is_away_for_a_moment(monkeypatch: MonkeyPatch) -> Non
         await it.runs(2)
         for _ in range(5):
             it.cluster.link_down = True
-            await it.seconds(20)
+            await it.seconds(90)
             it.cluster.link_down = False
             await it.seconds(20)
         assert it.cluster.forms == [SPLIT]
+
+
+async def test_a_link_that_comes_and_goes(monkeypatch: MonkeyPatch) -> None:
+    """Unused, it is taken down and brought back by the rules alone, and nothing ever failed:
+    the pauses get longer all the same"""
+    async with lab(monkeypatch) as it:
+        await it.runs(2)
+        for _ in range(9):
+            it.cluster.link_down = True
+            await it.seconds(200)
+            it.cluster.link_down = False
+            await it.seconds(800)
+        # Not ten
+        assert it.cluster.forms.count(SPLIT) <= 5
+        assert it.controller.journal.alerts == 0
 
 
 async def test_a_link_that_works_whatever_the_nodes_say(
@@ -266,8 +306,49 @@ async def test_a_link_that_works_whatever_the_nodes_say(
     async with lab(monkeypatch) as it:
         await it.runs(2)
         it.cluster.link_down = True
-        await _keep_using(it, every=15, for_s=300)
+        await _keep_using(it, every=15, for_s=600)
         assert it.cluster.forms == [SPLIT]
+
+
+async def test_a_failed_answer_proves_nothing_about_the_link(
+    monkeypatch: MonkeyPatch,
+) -> None:
+    """Its client tries again and again, and would keep the broken one there"""
+    async with lab(monkeypatch) as it:
+        await it.runs(2)
+        it.cluster.link_down = True
+        for _ in range(12):
+            it.call("home", 1, fails=True)
+            await it.seconds(20)
+        await it.runs(1, 60)
+        await _served(it, it.call("home", 1))
+
+
+async def test_of_two_looks_at_it_the_later_one_counts(
+    monkeypatch: MonkeyPatch,
+) -> None:
+    """One that was asked for before a cable was pulled, and is answered after the next one"""
+    async with lab(monkeypatch) as it:
+        await it.runs(2)
+        plan, waits = it.cluster.plan, [anyio.Event()]
+        slow = waits[0]
+
+        async def answered_late(
+            model: ManagedModel, node: NodeId | None, *, as_if_empty: bool
+        ) -> Instance:
+            instance = await plan(model, node, as_if_empty=as_if_empty)
+            if waits:
+                await waits.pop().wait()
+            return instance
+
+        monkeypatch.setattr(it.cluster, "plan", answered_late)
+        await it.until(lambda: not waits, 60)
+        it.cluster.link_down = True
+        await it.controller.use_form(None)
+        assert "RDMA" in str(_home_form(it)["splitProblem"])
+        slow.set()
+        await it.seconds(1)
+        assert "RDMA" in str(_home_form(it)["splitProblem"])
 
 
 async def test_a_second_one_where_it_can_not_run_split(
@@ -285,7 +366,7 @@ async def test_a_second_one_where_it_can_not_run_split(
         await it.until(lambda: all(call.ended for call in calls), 300)
         it.cluster.link_down = False
         # Both go for the split one
-        await it.runs(2, 500)
+        await it.runs(2, 800)
         assert it.cluster.forms == [WHOLE, WHOLE, SPLIT]
         assert it.cluster.stopped == [QWEN, QWEN]
 
@@ -296,7 +377,7 @@ async def test_no_second_one_where_it_could_run_split(monkeypatch: MonkeyPatch) 
         it.cluster.away.clear()
         calls = [it.call("home", 200) for _ in range(8)]
         await it.until(lambda: all(call.ended for call in calls), 300)
-        await it.runs(2, 500)
+        await it.runs(2, 800)
         assert it.cluster.forms == [WHOLE, SPLIT]
 
 
@@ -317,10 +398,10 @@ async def test_one_that_does_not_come_up_is_loaded_whole(
         assert call.nodes == 1
         assert it.cluster.forms == [SPLIT, WHOLE]
         assert it.controller.journal.alerts == 1
-        # Five minutes unused, and as many since the failure
-        await it.seconds(280)
+        # Ten minutes unused
+        await it.seconds(500)
         assert it.form() == 1
-        await it.runs(2, 200)
+        await it.runs(2, 250)
         assert it.controller.journal.alerts == 1
 
 
@@ -378,21 +459,28 @@ async def test_memory_that_something_else_has_on_the_other_node(
         await _served(it, call)
         await it.seconds(3000)
         assert it.cluster.forms == [WHOLE]
-        problem = it.controller.status()["homeForm"]["splitProblem"]  # pyright: ignore[reportIndexIssue]
-        assert "something else on studio-2" in str(problem)  # pyright: ignore[reportUnknownArgumentType]
+        assert "something else on studio-2" in str(_home_form(it)["splitProblem"])
         it.cluster.memory_lost.clear()
         await it.runs(2, 200)
 
 
-async def test_a_game_that_starts_as_it_is_loaded(monkeypatch: MonkeyPatch) -> None:
+@pytest.mark.parametrize("shows_after", [0.0, 2.0])
+async def test_a_game_that_starts_as_it_is_loaded(
+    monkeypatch: MonkeyPatch, shows_after: float
+) -> None:
+    """Its other half can fail before anyone knows that the node is gone"""
     async with lab(monkeypatch) as it:
         call = it.call("home")
         await it.until(lambda: it.cluster.forms == [SPLIT], 60)
         await it.seconds(10)
+        if shows_after:
+            it.cluster.fail(QWEN)
+            await it.seconds(shows_after)
         it.cluster.take(S2)
         await _served(it, call, 120)
         assert call.nodes == 1
         assert it.controller.journal.alerts == 0
+        assert _home_form(it)["splitFailures"] == 0
 
 
 # --- the guest ---------------------------------------------------------------------------------
@@ -406,7 +494,7 @@ async def test_the_guest_comes_before_a_change_of_form(
         await it.runs(1)
         it.cluster.exit_seconds[QWEN] = 10.0
         it.cluster.away.clear()
-        await it.until(lambda: it.cluster.stopped == [QWEN], 500)
+        await it.until(lambda: it.cluster.stopped == [QWEN], 800)
         guest = it.call("guest")
         await it.until(lambda: guest.outcome == "served", 200)
         assert it.cluster.forms == [WHOLE, (DEEPSEEK, 2)]
@@ -419,7 +507,7 @@ async def test_a_guest_is_not_kept_waiting_by_a_change_of_form(
     async with lab(monkeypatch, before=_without_s2) as it:
         await it.runs(1)
         it.cluster.away.clear()
-        await it.until(lambda: len(it.cluster.launches()) == 0, 500)
+        await it.until(lambda: len(it.cluster.launches()) == 0, 800)
         await it.until(lambda: len(it.cluster.launches()) == 1, 60)
         guest = it.call("guest")
         await it.until(lambda: guest.outcome == "served", 300)
@@ -452,6 +540,34 @@ async def test_by_hand(monkeypatch: MonkeyPatch) -> None:
         await it.controller.use_form(None)
         await it.runs(2, 400)
         assert it.controller.status()["swapsInWindow"] == 0
+
+
+async def test_by_hand_and_back_it_is_not_changed_in_the_middle_of_a_chat(
+    monkeypatch: MonkeyPatch,
+) -> None:
+    """The time it was kept whole by hand doesn't count as patience"""
+    timers = {"split_force_s": 900}
+    async with lab(monkeypatch, config(timers=timers)) as it:
+        await it.runs(2)
+        await it.controller.use_form("whole")
+        await _keep_using(it, every=60, for_s=1000)
+        await it.controller.use_form(None)
+        await _keep_using(it, every=60, for_s=300)
+        assert it.form() == 1
+        await it.runs(2, 500)
+
+
+async def test_by_hand_the_guest_still_comes_first(monkeypatch: MonkeyPatch) -> None:
+    async with lab(monkeypatch, before=_without_s2) as it:
+        await it.runs(1)
+        await it.controller.use_form("split")
+        busy = it.call("home", 100)
+        await it.seconds(1)
+        it.cluster.away.clear()
+        guest = it.call("guest")
+        await it.until(lambda: guest.outcome == "served", 400)
+        assert busy.outcome == "served"
+        assert it.cluster.forms == [WHOLE, (DEEPSEEK, 2)]
 
 
 async def test_by_hand_what_is_not_possible_now(monkeypatch: MonkeyPatch) -> None:
@@ -500,7 +616,7 @@ async def test_a_home_model_that_is_there_is_kept(
         call = it.call("home", 30)
         await _served(it, call, 40)
         assert call.nodes == nodes
-        await it.runs(2, 500)
+        await it.runs(2, 800)
         assert len(it.cluster.launched) == launched + (1 if nodes == 2 else 2)
 
 
