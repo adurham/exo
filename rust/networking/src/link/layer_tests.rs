@@ -1,6 +1,8 @@
 //! Two link layers in one process, over the loopback. (What happens when a path fails is tested
 //! with whole nodes in network namespaces, and in `session_tests` in made-up time.)
 
+use std::sync::atomic::{AtomicU16, Ordering};
+
 use super::*;
 
 const LOOPBACK: &str = if cfg!(target_os = "macos") {
@@ -16,12 +18,18 @@ struct Side {
     address: SocketAddrV6,
 }
 
-/// A port nothing listens on now
+/// A port nothing listens on. It isn't one of those that the system gives to whoever asks for any,
+/// or another test could have it by the time it is used.
 fn free_port() -> u16 {
-    std::net::TcpListener::bind((Ipv6Addr::LOCALHOST, 0))
-        .and_then(|it| it.local_addr())
-        .expect("a loopback")
-        .port()
+    static NEXT: AtomicU16 = AtomicU16::new(0);
+    // Test processes that run at the same time begin at different places
+    let first = 20_000 + u16::try_from(std::process::id() % 100).unwrap_or(0) * 100;
+    loop {
+        let port = first + NEXT.fetch_add(1, Ordering::Relaxed);
+        if std::net::TcpListener::bind((Ipv6Addr::UNSPECIFIED, port)).is_ok() {
+            return port;
+        }
+    }
 }
 
 /// A program that sends back whatever it is sent, until the other side ends
@@ -277,11 +285,6 @@ async fn addresses_given_by_hand_are_called_and_its_own_is_left_alone() {
         assert_eq!(link.links().len(), 1);
     }
     assert_eq!(b.links()[0].node, "f2".parse().expect("an id"));
-    // Its own port hears nobody but the other node: not itself, however long it waits
-    let port = free_port();
-    let listener = TcpListener::bind((Ipv6Addr::LOCALHOST, port))
-        .await
-        .expect("a loopback");
     let here = Here::new(
         &LinkConfig::parse(&format!("only={LOOPBACK}"), "", "")
             .expect("valid")
@@ -290,7 +293,6 @@ async fn addresses_given_by_hand_are_called_and_its_own_is_left_alone() {
         &netwatcher::list_interfaces().expect("interfaces"),
     );
     assert!(here.is_own(IpAddr::V6(Ipv6Addr::LOCALHOST)));
-    drop(listener);
 }
 
 /// An exo whose machine turns calls away, and that makes some itself: it goes silent for a while, and
