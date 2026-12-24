@@ -94,6 +94,7 @@ from exo.worker.engines.mlx.generator.batch_generate import (
     _LOOP_DETECT_WINDOW,
     _detect_long_period_loop,
     _detect_token_loop,
+    _loop_window,
 )
 from exo.worker.runner.bootstrap import logger
 
@@ -404,8 +405,11 @@ class DegenerationGuard:
             return None
         ids = self.recent_token_ids
         ids.append(token_id)
-        if len(ids) > self.window:
-            del ids[: len(ids) - self.window]
+        keep = self.window
+        if self.token_text is not None:
+            keep = _loop_window(keep, self.max_period)
+        if len(ids) > keep:
+            del ids[: len(ids) - keep]
         loop = _detect_token_loop(
             ids, self.max_period, self.min_repeats, self.token_text
         )
