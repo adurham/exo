@@ -19,6 +19,11 @@ class Qwen4MoeShardingStrategy(TensorParallelShardingStrategy):
     strategies, to avoid FAST_SYNCH load-order deadlocks.
     """
 
+    # adurham fork. The ranks build the same graph at every step and evaluate the same parts of
+    # it, so what nobody reads can stay uncomputed on both, as it does on one device. For 4,096
+    # tokens of a prompt the logits are 2 GB, half of which each rank would get from the other
+    cache_waits_for_logits = False
+
     def shard_model(
         self,
         model: nn.Module,

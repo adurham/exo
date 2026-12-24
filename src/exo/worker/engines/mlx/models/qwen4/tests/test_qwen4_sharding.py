@@ -25,7 +25,7 @@ SPLITS = (150, 210)
 LENGTH = 224
 
 
-def _model(*, quantized: bool) -> Model:
+def _model(*, quantized: bool, vocab: int = VOCAB) -> Model:
     """The same random weights on every call and every rank. Quantized as the real checkpoint is:
     8 bits, and the n-gram table in groups of 32."""
     mx.random.seed(11)
@@ -45,7 +45,7 @@ def _model(*, quantized: bool) -> Model:
             num_experts_per_tok=2,
             shared_expert_intermediate_size=128,
             moe_intermediate_size=128,
-            vocab_size=VOCAB,
+            vocab_size=vocab,
             hc_lowrank=64,
             full_attention_interval=2,
             ple_layer_ids=[1],
@@ -125,23 +125,27 @@ def _held(model: Model, cache: list[Any]) -> dict[str, int]:
     return held
 
 
+def _loaded(model: Model, group: mx.distributed.Group) -> tuple[Model, int]:
+    """As exo loads it: its registry knows the model, and takes progress from the generator.
+    And how often it reported some"""
+    from exo.worker.engines.mlx.auto_parallel import tensor_auto_parallel
+
+    loading = tensor_auto_parallel(model, group)
+    layers = 0
+    while True:
+        try:
+            next(loading)
+            layers += 1
+        except StopIteration as stop:
+            return stop.value, layers
+
+
 def _rank(rank: int, hostfile: str, quantized: bool, results: Any) -> None:
     os.environ["MLX_HOSTFILE"] = hostfile
     os.environ["MLX_RANK"] = str(rank)
     try:
-        from exo.worker.engines.mlx.auto_parallel import tensor_auto_parallel
-
         group = mx.distributed.init(backend="ring", strict=True)
-        # As exo loads it: its registry knows the model, and takes progress from the generator
-        loading = tensor_auto_parallel(_model(quantized=quantized), group)
-        layers = 0
-        while True:
-            try:
-                next(loading)
-                layers += 1
-            except StopIteration as stop:
-                model = stop.value
-                break
+        model, layers = _loaded(_model(quantized=quantized), group)
         cache = model.make_cache()
         logits = np.array(_logits(model, cache).astype(mx.float32))
         results.put((rank, None, (logits, layers, _held(model, cache))))
@@ -206,3 +210,24 @@ def test_two_ranks_answer_as_one_device_and_hold_what_the_plan_says(
         # Of the state a conversation has whatever its length, all but the n-gram layer's window
         assert held["state"] < 0.6 * whole["state"]
         assert held["rest"] < whole["rest"]
+
+
+def test_reading_a_prompt_computes_no_logits() -> None:
+    """Nobody reads those of a prompt, and they are large: 2 GB for a chunk of 4,096 tokens of the
+    real model, half of which each rank would send to the other one"""
+    words, chunk = 100_000, 256
+    model, _ = _loaded(_model(quantized=False, vocab=words), mx.distributed.init())
+    cache: list[Any] = model.make_cache()
+    prompt = mx.array(np.random.default_rng(5).integers(1, VOCAB, size=(1, 2 * chunk)))
+    model(prompt[:, :chunk], cache=cache)
+    mx.eval(prompt, [entry.state for entry in cache])
+
+    before = mx.get_active_memory()
+    mx.reset_peak_memory()
+    logits = model(prompt[:, chunk:], cache=cache)
+    mx.eval([entry.state for entry in cache])
+    size = chunk * words * 4
+    assert mx.get_peak_memory() - before < size / 2
+    # It would show
+    mx.eval(logits)
+    assert mx.get_peak_memory() - before > size
