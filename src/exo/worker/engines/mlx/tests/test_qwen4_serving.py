@@ -493,6 +493,28 @@ def test_a_chat_that_grows_alone_drops_others_under_pressure(
     assert sorted(len(p) for p in lane.prefix_cache.prompts.values()) == [336, 1300]
 
 
+@pytest.mark.parametrize("more", [0, 1, 2, 3])
+@pytest.mark.parametrize("busy", [False, True])
+def test_a_prompt_that_ends_at_a_snapshot_of_a_longer_one(
+    model: Model, more: int, busy: bool
+) -> None:
+    """All of it is in the cache then, but the answer needs its last token computed. There
+    was nothing left to do, and that was an error."""
+    lane = _Lane(model)
+    chat = _tokens(600, 1)
+    lane.ask(chat[:300])
+    lane.ask(chat)
+    (leaf,) = lane.prefix_cache._leaves.values()
+    depths = [s.token_count for s in leaf.leaf_snapshots or []]
+    assert depths == [298, 598]
+    uids = lane.submit(lane.task(_tokens(700, 2), 40)) if busy else []
+    prompt = chat[: depths[-1] + more] + _tokens(max(0, more - 2), 3)
+    answer, cached = lane.ask(prompt)
+    assert answer == _cold(model, prompt)
+    assert cached == (298 if more == 0 else 598)
+    lane.finish(*uids)
+
+
 def test_the_same_prompt_again_takes_no_other_slot(model: Model) -> None:
     """The health check sends the same 25 tokens every 5 minutes."""
     lane = _Lane(model)

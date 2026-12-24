@@ -1631,9 +1631,9 @@ class KVPrefixCache:
             )
 
         is_exact = match_length >= max_length - 1
-        # For exact hits on non-SSM models we keep the last token out so the
-        # generator always has ≥1 token to feed. For non-sliceable layers this
-        # is constrained by snapshot availability.
+        # The last token stays out, so that the generator always has one to feed. For
+        # non-sliceable layers this is constrained by snapshot availability: a snapshot
+        # right at the end of the prompt is no use.
         sliceable_mask = donor_leaf.leaf_layer_caches
         has_non_sliceable = any(c is not None for c in sliceable_mask)
         if _diag:
@@ -1647,9 +1647,7 @@ class KVPrefixCache:
                 f"is_exact={is_exact} has_non_sliceable={has_non_sliceable} "
                 f"n_snapshots={len(_snap_counts)} snapshot_token_counts={_snap_counts}"
             )
-        target = (
-            (max_length - 1) if is_exact and not has_non_sliceable else match_length
-        )
+        target = min(match_length, max_length - 1)
 
         restore_pos, snapshot = self._resolve_restore_position(
             donor_leaf, target, has_non_sliceable
@@ -2135,8 +2133,9 @@ class KVPrefixCache:
         the two have in common.
 
         Without rows to slice, that is not always the leaf with the longest match (``donor``):
-        a prompt can only start from a snapshot, and another leaf may have a deeper one."""
-        query = _tokens_to_np(prompt_tokens)
+        a prompt can only start from a snapshot, and another leaf may have a deeper one.
+        The last token of the prompt always has to be computed."""
+        query = _tokens_to_np(prompt_tokens)[:-1]
         best, best_length, best_rank = donor, match_length, (0, 0)
         for leaf in self._leaves.values():
             depth, shared = self._restorable(leaf, query)
