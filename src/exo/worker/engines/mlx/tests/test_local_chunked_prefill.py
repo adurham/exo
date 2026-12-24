@@ -217,10 +217,11 @@ def test_snapshots_follow_prefill_retention_and_offset(
 
 
 @pytest.mark.parametrize(
-    "place,chunks", [(7, [5, 2, 5]), (5, [5, 5, 2]), (0, [5, 5, 2])]
+    "places,chunks",
+    [([7], [5, 2, 5]), ([5], [5, 5, 2]), ([], [5, 5, 2]), ([7, 3], [3, 4, 5])],
 )
-def test_a_snapshot_at_a_given_place(
-    place: int, chunks: list[int], monkeypatch: pytest.MonkeyPatch
+def test_snapshots_at_given_places(
+    places: list[int], chunks: list[int], monkeypatch: pytest.MonkeyPatch
 ) -> None:
     """The place where this prompt leaves a cached one, for the next one that does."""
     monkeypatch.setattr(gen_mod, "has_non_kv_caches", lambda _cache: True)
@@ -238,13 +239,13 @@ def test_a_snapshot_at_a_given_place(
         on_prefill_progress=lambda processed, _total: done.append(processed),
         prefill_step_size=5,
         snapshot_offset=100,
-        snapshot_after=place,
+        snapshots_at=places,
     )
     while not driver.advance():
         pass
     read = [b - a for a, b in zip(done[1:], done[2:], strict=False)]
     assert read == [*chunks, 1]
-    marked = [100 + place] if place else []
+    marked = [100 + place for place in sorted(places)]
     assert [s.token_count for s in driver.result()[2]] == [*marked, 112]
 
 

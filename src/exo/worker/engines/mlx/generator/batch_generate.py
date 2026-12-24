@@ -43,6 +43,7 @@ from exo.worker.engines.mlx.cache import (
     KVPrefixCache,
     encode_prompt,
     make_kv_cache,
+    shares_rows,
 )
 from exo.worker.engines.mlx.constants import (
     DEFAULT_TOP_LOGPROBS,
@@ -106,6 +107,9 @@ _MIN_PREFIX_HIT_RATIO_TO_UPDATE = 0.5
 # can have the first words of their first message in common, and a third one has not.
 _MIN_MARKED_TOKENS = 1024
 _MARK_EVERY = 512
+# So far before its end, and 4, 16, 64 times as far, a long prompt that is read at once gets
+# snapshots too.
+_MARK_BEFORE_END = 2048
 # Re-exported from `remote_prefill`, which now owns the whole remote-routing
 # rule (threshold + the vision exclusion) in one place. Kept as a module
 # attribute here because callers and tests import it from this module.
@@ -2413,15 +2417,31 @@ class ExoBatchGenerator:
         return classify_task(task_params, prompt_tokens_len)
 
     @staticmethod
-    def _place_to_mark(common: int, restored: int, prompt_tokens: int) -> int:
-        """After how many of the tokens to read this prompt leaves the cached ones, with which
-        it has the first ``common`` tokens in common.
+    def _places_to_mark(
+        common: int, restored: int, prompt_tokens: int, cache: KVCacheType
+    ) -> list[int]:
+        """After how many of the tokens to read a snapshot is kept, besides the one at the end.
 
-        A chat that starts with the system prompt of another one can't start from there if
-        no snapshot is at that place. With one kept now, the next such chat can. 0: not
-        worth it."""
-        place = min(common, prompt_tokens - 3) // _MARK_EVERY * _MARK_EVERY - restored
-        return place if place >= _MIN_MARKED_TOKENS else 0
+        One is where this prompt leaves the cached ones, with which it has the first ``common``
+        tokens in common. A chat that starts with the system prompt of another one can't start
+        from there if no snapshot is at that place. With one kept now, the next such chat can.
+
+        The others are for an agent that takes back its last steps. Each turn of a chat leaves
+        a snapshot, but after a restart all of them are read at once, and a change anywhere in
+        that meant to read 360K tokens again. (Only for caches where a snapshot is small.)"""
+        places: list[int] = []
+        mark = min(common, prompt_tokens - 3) // _MARK_EVERY * _MARK_EVERY - restored
+        if mark >= _MIN_MARKED_TOKENS:
+            places.append(mark)
+        before_end = _MARK_BEFORE_END
+        while (
+            shares_rows(cache)
+            and (place := prompt_tokens - before_end - restored) >= 2 * _MARK_BEFORE_END
+        ):
+            if abs(place - mark) >= _MIN_MARKED_TOKENS:
+                places.append(place)
+            before_end *= 4
+        return places
 
     def _reserve_mlx_uid(self) -> int:
         """Reserve the uid mlx-lm's BatchGenerator will assign to this
@@ -3161,8 +3181,8 @@ class ExoBatchGenerator:
                 distributed_prompt_progress_callback,
                 prefill_step_size=self.prefill_step_size,
                 snapshot_offset=prefix_hit_length,
-                snapshot_after=self._place_to_mark(
-                    cached_in_common, prefix_hit_length, len(all_prompt_tokens)
+                snapshots_at=self._places_to_mark(
+                    cached_in_common, prefix_hit_length, len(all_prompt_tokens), cache
                 ),
             )
             reserved_uid = self._reserve_mlx_uid()

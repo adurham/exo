@@ -204,6 +204,50 @@ def test_every_turn_of_a_chat_continues_the_last(
     assert lane.histories() == [2] and copies == []
 
 
+@pytest.mark.parametrize(
+    "ending,known,slots",
+    [(2, [0, 1300, 1370, 1440, 1510], 1), (4, [0, 0, 1024, 1024, 1024], 2)],
+)
+def test_a_chat_whose_prompts_have_an_ending_keeps_its_slot(
+    model: Model, copies: list[int], ending: int, known: list[int], slots: int
+) -> None:
+    """The template ends each prompt with "<think>", or with "<think></think>" if there is to be
+    no reasoning. The next turn has other tokens there. No snapshot has the last two tokens, but
+    the one at the end has more of the longer ending, so the chat starts from a mark."""
+    lane = _Lane(model)
+    chat, end = _tokens(1300, seed=1), _tokens(ending, seed=2)
+    cached: list[int] = []
+    for turn in range(5):
+        answer, hit = lane.ask(chat + end)
+        assert answer == _cold(model, chat + end)
+        cached.append(hit)
+        chat += _tokens(70, seed=10 + turn)
+    assert cached == known
+    assert len(lane.prefix_cache.prompts) == slots and copies == []
+
+
+@pytest.fixture
+def _small_ladder(monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setattr(batch_generate, "_MIN_MARKED_TOKENS", 64)
+    monkeypatch.setattr(batch_generate, "_MARK_BEFORE_END", 128)
+
+
+@pytest.mark.usefixtures("_small_ladder")
+def test_a_chat_that_was_read_at_once_can_take_back_its_last_steps(
+    model: Model,
+) -> None:
+    """After a restart, the first turn of a chat reads all of it. With one snapshot at the end
+    only, a change before that meant to read all of it again, 6 minutes for 360K tokens."""
+    lane = _Lane(model)
+    chat = _tokens(3000, seed=1)
+    lane.ask(chat)
+    assert lane.histories() == [2]
+    for back, kept in ((100, 3000 - 128), (400, 3000 - 512), (1500, 3000 - 2048)):
+        rewritten = chat[:-back] + _tokens(50, seed=back)
+        answer, cached = lane.ask(rewritten)
+        assert (answer, cached) == (_cold(model, rewritten), kept)
+
+
 def test_two_requests_at_once_both_continue_their_chat(model: Model) -> None:
     lane = _Lane(model)
     chats = [_tokens(1300, seed=1), _tokens(1100, seed=2)]
@@ -335,7 +379,7 @@ def test_a_prompt_takes_over_only_what_it_has_in_common(
 def _small_scale(monkeypatch: pytest.MonkeyPatch) -> None:
     monkeypatch.setattr(batch_generate, "_MIN_MARKED_TOKENS", 256)
     monkeypatch.setattr(batch_generate, "_MARK_EVERY", 64)
-    monkeypatch.setattr(cache_module, "_MAX_REWRITTEN_TOKENS", 256)
+    monkeypatch.setattr(cache_module, "_ENDING_TOKENS", 8)
 
 
 @pytest.mark.usefixtures("_small_scale")
@@ -362,6 +406,39 @@ def test_a_new_chat_starts_after_the_system_prompt_of_another(
     if first_message > 500:
         for chat in chats:
             assert lane.ask(chat)[1] == system + first_message - 2
+
+
+@pytest.mark.usefixtures("_small_scale")
+def test_young_chats_of_two_kinds_keep_their_slots(model: Model) -> None:
+    """The subagents have other tools than the main chat. So there is a snapshot where the kinds
+    part, before the one at the end of the system prompt, and a chat that starts from the second
+    is still a new one."""
+    lane = _Lane(model)
+    start, kinds = _tokens(512, seed=1), [_tokens(600, seed=2), _tokens(640, seed=3)]
+    chats = [start + kinds[i % 2] + _tokens(40, seed=20 + i) for i in range(6)]
+    known = [0] * 6
+    for turn in range(3):
+        for i, chat in enumerate(chats):
+            answer, cached = lane.ask(chat)
+            assert answer == _cold(model, chat)
+            assert cached == known[i] or turn == 0
+            known[i] = len(chat) - 2
+            chat += answer + _tokens(40, seed=100 * turn + i)
+    assert len(lane.prefix_cache.prompts) == 6
+
+
+@pytest.mark.usefixtures("_small_scale")
+def test_a_new_version_of_a_chat_replaces_the_old_one(model: Model) -> None:
+    """Room is made before the new version is stored. Without it, the old one looked like the
+    most valuable prompt, and another chat was dropped."""
+    lane = _Lane(model)
+    lane.prefix_cache._max_sessions = 2
+    chat, other = _tokens(1300, seed=1), _tokens(900, seed=2)
+    for prompt in (other, chat):
+        lane.ask(prompt)
+    new = chat[:1000] + _tokens(400, seed=3)
+    lane.ask(new)
+    assert list(map(len, lane.prefix_cache.prompts.values())) == [900, 1400]
 
 
 def _pressure(monkeypatch: pytest.MonkeyPatch, total: int) -> None:
@@ -398,6 +475,22 @@ def test_memory_pressure_does_not_drop_the_chat(
     lane.ask(_tokens(25, seed=9), 6)
     assert [len(p) for p in lane.prefix_cache.prompts.values()] == [1300, 25]
     assert lane.ask(chat + answer + _tokens(30, seed=3))[1] == 1298
+
+
+def test_a_chat_that_grows_alone_drops_others_under_pressure(
+    model: Model, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Only a new prompt looked at the memory, and an agent can work for hours without one."""
+    lane = _Lane(model)
+    chat = _tokens(300, seed=1)
+    answer, _ = lane.ask(chat)
+    lane.ask(_tokens(1200, seed=2))
+    lane.ask(_tokens(1300, seed=3))
+    _pressure(monkeypatch, total=2**60)
+    chat += answer + _tokens(30, seed=4)
+    assert lane.ask(chat)[1] == 298
+    # The chat that goes on now stays, and so does the one that is worth the most
+    assert sorted(len(p) for p in lane.prefix_cache.prompts.values()) == [336, 1300]
 
 
 def test_the_same_prompt_again_takes_no_other_slot(model: Model) -> None:

@@ -6,7 +6,7 @@ import socket
 import sys
 import time
 import uuid
-from collections.abc import Iterable
+from collections.abc import Iterable, Sequence
 from copy import deepcopy
 from dataclasses import dataclass
 from typing import Any, Callable, Generator, Iterator, Literal, cast, get_args
@@ -1307,8 +1307,8 @@ class LocalChunkedPrefill:
     BatchGenerator then decodes the last two prompt tokens exactly as it does
     after ``prefill()``.
 
-    With ``snapshot_after``, the result also has the snapshot at that place, before
-    the last one.
+    With ``snapshots_at``, the result also has the snapshots after so many of the
+    tokens, before the last one.
 
     Single-rank only: no pipeline layers, no distributed collectives.  The
     caller gates on ``group is None or group.size() == 1`` and
@@ -1326,7 +1326,7 @@ class LocalChunkedPrefill:
         distributed_prompt_progress_callback: Callable[[], None] | None = None,
         prefill_step_size: int | None = None,
         snapshot_offset: int = 0,
-        snapshot_after: int = 0,
+        snapshots_at: Sequence[int] = (),
     ) -> None:
         self.model = model
         self.prompt = prompt_inputs
@@ -1338,8 +1338,8 @@ class LocalChunkedPrefill:
             prefill_step_size = int(os.environ.get("EXO_PREFILL_STEP_SIZE", "4096"))
         self.prefill_step_size = max(1, int(prefill_step_size))
         self.snapshot_offset = int(snapshot_offset)
-        # Also keep the state after this many tokens (0: no). A chunk ends there.
-        self.snapshot_after = int(snapshot_after)
+        # A chunk ends at each of these places
+        self.snapshots_at = sorted(snapshots_at)
         self.kept_snapshots: list[CacheSnapshot] = []
         self.num_tokens = int(len(prompt_inputs))
         self.has_ssm = has_non_kv_caches(cache)
@@ -1377,7 +1377,7 @@ class LocalChunkedPrefill:
             )
             if len(self.snapshots) > _SNAPSHOT_RETENTION:
                 self.snapshots.pop(0)
-        elif self.has_ssm and 0 < processed == self.snapshot_after:
+        elif self.has_ssm and processed in self.snapshots_at:
             self.kept_snapshots.append(
                 snapshot_ssm_states(self.cache, self.snapshot_offset + processed)
             )
@@ -1419,8 +1419,9 @@ class LocalChunkedPrefill:
         remaining = self.num_tokens - self.processed
         if remaining > 1:
             n = min(budget, remaining - 1)
-            if self.processed < self.snapshot_after:
-                n = min(n, self.snapshot_after - self.processed)
+            ahead = [place for place in self.snapshots_at if place > self.processed]
+            if ahead:
+                n = min(n, ahead[0] - self.processed)
             self._forward(self.prompt[self.processed : self.processed + n])
             remaining = self.num_tokens - self.processed
             if remaining > 1:
