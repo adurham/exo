@@ -441,6 +441,15 @@ class ResidencyController:
         since = self._away_from.setdefault(launch.deployment_id, now)
         return True if now - since >= self.config.timers.node_away_s else None
 
+    def _note_away(self, now: float) -> None:
+        """Of every instance, those that serve too: the time a device was out of reach is over
+        once it is back, and doesn't count the next time"""
+        launches = {it.deployment_id: it for it in self._cluster.launches()}
+        for deployment_id in self._away_from.keys() - launches.keys():
+            del self._away_from[deployment_id]
+        for launch in launches.values():
+            self._is_away(launch, now)
+
     def _active(self, role: Role) -> int:
         """Requests in flight, of every kind"""
         instances = {
@@ -662,6 +671,7 @@ class ResidencyController:
 
     def _decide(self, now: float) -> None:
         self._note_losses(now)
+        self._note_away(now)
         self._note_demand(now)
         if (
             self.transition is not None
@@ -723,7 +733,7 @@ class ResidencyController:
             return Transition(
                 "load", "home", "asked for by hand", now, by_hand=True, reform=True
             )
-        if waiting and guest_possible:
+        if waiting and guest_possible and not self._may_be_back(homes, now):
             patience = self.config.timers.guest_patience_s
             waited = self._guest_waited(now)
             if not self._usable("home") and (
@@ -759,6 +769,12 @@ class ResidencyController:
             return Transition("load", "home", why, now, reform=True)
         why = self._why_another(now, homes)
         return None if why is None else Transition("replica", "home", why, now)
+
+    def _may_be_back(self, launches: Sequence[Launch], now: float) -> bool:
+        """Whether one of them only has a device that is out of reach at the moment. It is
+        loaded, and nothing can take its place without that device: a request for the other
+        model would be let through, and fail, instead of waiting for its turn."""
+        return any(self._is_away(it, now) is None for it in launches)
 
     def _has_wrong_form(self, homes: Sequence[Launch], now: float) -> bool:
         """Whether an operator wants the home model, which serves, in its other form"""
@@ -1457,14 +1473,15 @@ class ResidencyController:
                 left.setdefault(node, set()).add(runner)
         while left:
             for node in list(left):
-                # One that can't be reached is off, or a game has it: its exo is gone, and its
-                # runners with it
-                present = (
-                    await self._cluster.processes_on(node)
-                    if node in self._cluster.nodes()
-                    else None
-                )
-                left[node] &= set(present or ())
+                if node not in self._cluster.nodes():
+                    # It is off, or a game has it: its exo is gone, and its runners with it
+                    del left[node]
+                    continue
+                present = await self._cluster.processes_on(node)
+                if present is None:
+                    # It is there and doesn't answer now: that says nothing about its runners
+                    continue
+                left[node] &= present
                 if not left[node]:
                     del left[node]
             if left and self._now() >= deadline:
