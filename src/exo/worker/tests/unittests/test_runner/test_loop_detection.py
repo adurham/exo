@@ -34,15 +34,19 @@ block in batch_generate.py for the full rationale.
 
 from typing import Callable
 
+import pytest
+
 from exo.shared.types.chunks import ErrorChunk
 from exo.shared.types.common import ModelId
 from exo.shared.types.worker.runner_response import GenerationResponse
 from exo.worker.engines.mlx.generator.batch_generate import (
     _DEGENERATION_ERROR_TEXT,
     _LOOP_DETECT_ACTION,
+    _LOOP_DETECT_LONG_BLOCK,
     _LOOP_DETECT_LONG_MAX_PERIOD,
     _LOOP_DETECT_LONG_MIN_REPEATS,
     _LOOP_DETECT_MAX_PERIOD,
+    _LOOP_DETECT_MAX_WORDLESS,
     _LOOP_DETECT_MIN_REPEATS,
     _detect_long_period_loop,
     _detect_token_loop,
@@ -191,6 +195,45 @@ class TestSeparatorExemption:
 
     def test_indentation_whitespace_run_does_not_fire(self):
         assert _detect_token_loop([32] * 12, token_text=_decoder({32: " "})) is None
+
+    # ---- numbers: Qwen4 writes one digit per token ----
+
+    def test_a_run_of_one_digit_does_not_fire(self):
+        """``1000000`` ended four turns of one chat in 80 seconds."""
+        text = _decoder({15: "0", 16: "1", 87: "x", 90: " limit="})
+        assert _detect_token_loop([90, 16] + [15] * 6, token_text=text) is None
+        assert _detect_token_loop([15, 87] + [15] * 64, token_text=text) is None
+
+    def test_an_array_of_zeros_does_not_fire(self):
+        text = _decoder({15: "0", 11: ",", 220: " ", 58: "["})
+        assert _detect_token_loop([58] + [15, 11, 220] * 16, token_text=text) is None
+
+    def test_a_banner_below_a_title_does_not_fire(self):
+        text = _decoder({45: "-", 71: "Title", 198: "\n"})
+        assert _detect_token_loop([71, 198] + [45] * 12, token_text=text) is None
+
+    def test_a_sentence_that_ends_in_a_number_still_fires(self):
+        """The shortest cycle at the tail is the digits, the loop is the sentence."""
+        text = _decoder({15: "0", 16: "1", 90: " So N = "})
+        result = _detect_token_loop(([90, 16] + [15] * 6) * 12, token_text=text)
+        assert result == (8, 12)
+
+    def test_endless_digits_are_left_to_the_block_detector(self):
+        assert _detect_token_loop([15] * 160, token_text=_decoder({15: "0"})) is None
+        blocks = [hash((15,) * _LOOP_DETECT_LONG_BLOCK)] * 3
+        assert _detect_long_period_loop(blocks) == (1, 3)
+
+    @pytest.mark.parametrize("period", [13, 17, 19, 23])
+    def test_numbers_that_the_block_detector_never_sees_end_too(self, period: int):
+        """Its cycles have at most 12 blocks of 24 tokens; these need 13 or more."""
+        cycle = [15] + [100 + i for i in range(period - 1)]
+        text = _decoder({t: "0" if t == 15 else "," for t in cycle})
+        enough = -(-_LOOP_DETECT_MAX_WORDLESS // period)
+        assert _detect_token_loop([1] + cycle * (enough - 1), token_text=text) is None
+        assert _detect_token_loop([1] + cycle * enough, token_text=text) == (
+            period,
+            enough,
+        )
 
     # ---- positives: content cycles MUST still fire (no over-reach) ----
 
