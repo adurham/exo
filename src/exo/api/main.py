@@ -494,6 +494,15 @@ def _instance_went_away(stream: ServeStream, chunk: object) -> bool:
     )
 
 
+def _refused_by_one_gone(error: Exception) -> bool:
+    """Whether a request was turned away because its instance, or a device of it, had gone the
+    moment before. It ran nowhere."""
+    return (
+        isinstance(error, HTTPException)
+        and generation_error_code(str(error.detail)) in _INSTANCE_WENT
+    )
+
+
 @final
 class ModelAwayError(HTTPException):
     """A 503 for a request the residency controller doesn't serve (adurham fork). It says
@@ -1383,16 +1392,24 @@ class API:
         task_params = task_params.model_copy(update={"model": model})
         command_id = CommandId()
         stream: ServeStream | None = None
+        lost = False
         try:
             if await self._residency.ask(lease):
                 stream = await self._start_text(task_params, command_id, lease)
         except RefusedError as error:
             lease.close()
             raise ModelAwayError(error.refusal) from error
+        except Exception as error:
+            lost = _refused_by_one_gone(error)
+            if not lost:
+                lease.close()
+                raise
         except BaseException:
             lease.close()
             raise
-        return command_id, self._managed_chunks(task_params, command_id, lease, stream)
+        return command_id, self._managed_chunks(
+            task_params, command_id, lease, stream, lost=lost
+        )
 
     async def _managed_chunks(
         self,
@@ -1400,6 +1417,8 @@ class API:
         command_id: CommandId,
         lease: Lease,
         stream: ServeStream | None,
+        *,
+        lost: bool = False,
     ) -> AsyncGenerator[
         TokenChunk | ErrorChunk | ToolCallChunk | PrefillProgressChunk, None
     ]:
@@ -1408,15 +1427,30 @@ class API:
 
         A request whose instance goes away under it, to a game that takes one of its devices,
         say, starts again, once, if its client has nothing of the answer yet: its prompt was
-        still being read, or its client gets the answer in one piece."""
-        assert self._residency is not None
+        still being read, or its client gets the answer in one piece, or it came just after
+        and was refused (`lost`, if that has happened already)."""
+        residency = self._residency
+        assert residency is not None
+
+        async def start_again() -> None:
+            logger.warning(
+                f"Request {command_id} lost its instance before its client had "
+                "anything of the answer: it starts again"
+            )
+            await residency.again(lease)
+
         try:
-            for first in (True, False):
+            if lost:
+                await start_again()
+            for first in (False,) if lost else (True, False):
                 try:
                     if stream is None:
-                        await self._residency.wait(lease)
+                        await residency.wait(lease)
                         stream = await self._start_text(task_params, command_id, lease)
                 except (RefusedError, HTTPException) as error:
+                    if first and _refused_by_one_gone(error):
+                        await start_again()
+                        continue
                     message = (
                         error.refusal.message
                         if isinstance(error, RefusedError)
@@ -1439,7 +1473,7 @@ class API:
                         ):
                             break
                         if not isinstance(chunk, (PrefillProgressChunk, ErrorChunk)):
-                            self._residency.hears(lease)
+                            residency.hears(lease)
                         if not task_params.stream:
                             kept.append(chunk)
                             continue
@@ -1450,12 +1484,8 @@ class API:
                         for chunk in kept:
                             yield chunk
                         return
-                logger.warning(
-                    f"Request {command_id} lost its instance before its client had "
-                    "anything of the answer: it starts again"
-                )
                 stream = None
-                await self._residency.again(lease)
+                await start_again()
         finally:
             lease.close()
 

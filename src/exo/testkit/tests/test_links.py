@@ -80,6 +80,13 @@ class Linked(Studios):
         (link,) = self.status()["links"]
         return link
 
+    def connections(self) -> set[str]:
+        """The link's own on machine 0: from where to where"""
+        port = self.cluster.nodes[0].zenoh_port
+        ends = f"( sport = :{port} or dport = :{port} )"
+        lines = self.machines.on(0, "ss", "-tnH", "state", "established", ends)
+        return {" ".join(line.split()[-2:]) for line in lines.splitlines()}
+
     def runs_over(self, path: str | None, within: float) -> float:
         started = time.monotonic()
         self.cluster.wait_for(
@@ -482,10 +489,8 @@ def test_a_drop_longer_than_the_grace(tmp_path: Path, during: str) -> None:
             took = time.monotonic() - cut
             assert GRACE - 2 < took < GRACE + 4, f"{took:.1f} s"
             if during != "drain":
-                # It has waited for the other half only for as long as anybody did
-                refused = asked.wait(1)
-                assert refused.status == 503, refused
-                assert (refused.error or {}).get("code") == "device_unreachable"
+                # Its client had nothing of the answer yet: it is served by what is loaded next
+                assert asked.wait(40).ok, asked.reply
         if guest is not None:
             refused = guest.wait(GRACE + 15)
             assert refused.error is not None and refused.error["code"] == 503, refused
@@ -542,7 +547,8 @@ def test_an_exo_that_is_killed_is_not_waited_for(tmp_path: Path, can_call: str) 
     can call and is turned away. Where macOS lets it make no calls, it takes a few more. Nor can
     it answer the new exo's question who is there, over any network: that one has to know where
     to call (EXO_LINK_PEERS)."""
-    with linked(tmp_path, environment=PEERS) as it:
+    environment = {} if can_call == "can call" else PEERS
+    with linked(tmp_path, environment=environment) as it:
         if can_call == "can't call":
             it.machines.deny_local_network(0, it.ports)
             it.machines.silence(VPN)
@@ -563,6 +569,18 @@ def test_an_exo_that_is_killed_is_not_waited_for(tmp_path: Path, can_call: str) 
         assert it.ask(QWEN, "on one [stub tokens=5]").ok
         assert it.alerts() == [], "a game does that"
         it.cluster.restart(1)
+        # The one that was there before is called for a minute longer. That mustn't disturb the
+        # connections to the new one, which answers now where it was.
+        it.cluster.wait_for(
+            lambda: any(link["up"] for link in it.status()["links"]),
+            timeout=30,
+            what="the link to the new exo",
+        )
+        time.sleep(6)
+        settled = it.connections()
+        time.sleep(4)
+        assert settled and it.connections() == settled
+        assert time.monotonic() - killed < 55
         if can_call == "can call":
             # (The stub's ranks are placed by the nodes' checks of each other, which fail
             # where one can't call)

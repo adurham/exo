@@ -52,7 +52,9 @@ join: they count as two builds.
 Once a node is lost, exo's membership may ask it once more, for 2 s. Then the requests that need it end
 with a 503 (inside a stream: an error whose `code` is 503 and whose `type` is `device_unreachable` or
 `device_left`), and after `node_away_s` the residency controller loads its home model on what is left.
-It also gives a model up whose device goes out of reach for the third time within ten minutes.
+A request to that model whose client has nothing of the answer yet doesn't end: it is answered by what
+is loaded then. The controller also gives a model up whose device goes out of reach for the third time
+within ten minutes.
 
 ## Seeing what it does
 
