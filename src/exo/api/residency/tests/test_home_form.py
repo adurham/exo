@@ -154,21 +154,21 @@ async def test_after_a_game_it_is_split_again_once_nobody_uses_it(
 async def test_one_that_is_never_quiet_for_long_gets_its_turn_all_the_same(
     monkeypatch: MonkeyPatch,
 ) -> None:
-    """The longer it has been possible, the shorter a pause will do: of 600 s at first 100 are
-    left after five sixths of the time"""
+    """The longer it has been possible, the shorter a pause will do: of 600 s at first 400 are
+    left after a third of the time"""
     timers = {"split_force_s": 3600}
     async with lab(monkeypatch, config(timers=timers), before=_without_s2) as it:
         await it.runs(1)
         it.cluster.away.clear()
         back = it.now()
-        while it.form() != 2 and it.now() - back < 4000:
+        while it.form() != 2 and it.now() - back < 2500:
             await _served(it, it.call("home", 5))
-            await it.seconds(100)
+            await it.seconds(400)
         assert it.form() == 2
-        assert 2850 < it.now() - back < 3300
+        assert 1150 < it.now() - back < 1700
 
 
-async def test_the_moment_between_two_turns_is_no_pause(
+async def test_a_tool_that_runs_for_some_minutes_is_no_pause(
     monkeypatch: MonkeyPatch,
 ) -> None:
     """However long it has been possible: the next turn would be held, and read again"""
@@ -177,9 +177,9 @@ async def test_the_moment_between_two_turns_is_no_pause(
     ) as it:
         await it.runs(1)
         it.cluster.away.clear()
-        await _keep_using(it, every=20, for_s=1500)
+        await _keep_using(it, every=250, for_s=3000)
         assert it.form() == 1
-        await it.runs(2, 100)
+        await it.runs(2, 400)
 
 
 async def test_a_lost_one_does_not_keep_it_whole_for_good(
@@ -195,11 +195,11 @@ async def test_a_lost_one_does_not_keep_it_whole_for_good(
         await it.runs(1)
         it.cluster.away.clear()
         back = it.now()
-        while it.form() != 2 and it.now() - back < 4500:
+        while it.form() != 2 and it.now() - back < 3000:
             await _served(it, it.call("home", 5))
-            await it.seconds(100)
+            await it.seconds(400)
         assert it.form() == 2
-        assert 3100 < it.now() - back < 3700
+        assert 1450 < it.now() - back < 2100
 
 
 async def test_who_comes_while_it_changes_its_form_is_held(
@@ -546,15 +546,16 @@ async def test_by_hand_and_back_it_is_not_changed_in_the_middle_of_a_chat(
     monkeypatch: MonkeyPatch,
 ) -> None:
     """The time it was kept whole by hand doesn't count as patience"""
-    timers = {"split_force_s": 900}
+    timers = {"split_force_s": 3600}
     async with lab(monkeypatch, config(timers=timers)) as it:
         await it.runs(2)
         await it.controller.use_form("whole")
-        await _keep_using(it, every=60, for_s=1000)
-        await it.controller.use_form(None)
-        await _keep_using(it, every=60, for_s=300)
+        await _keep_using(it, every=350, for_s=3700)
         assert it.form() == 1
-        await it.runs(2, 500)
+        await it.controller.use_form(None)
+        await _keep_using(it, every=350, for_s=1000)
+        assert it.form() == 1
+        await it.runs(2, 700)
 
 
 async def test_by_hand_the_guest_still_comes_first(monkeypatch: MonkeyPatch) -> None:

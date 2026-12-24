@@ -513,7 +513,8 @@ class Lab:
             in_flight[call.instance] = max(0, in_flight.get(call.instance, 0) - 1)
         if done.cancelled_caught:
             call.outcome = "failed" if call.fails else "served"
-            lease.served = not call.fails
+            if not call.fails:
+                controller.hears(lease)
         elif self.now() - call.admitted < call.reads and call.nodes > 1:
             return False
         else:

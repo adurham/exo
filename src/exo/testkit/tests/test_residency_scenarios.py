@@ -83,6 +83,7 @@ CONFIG: dict[str, Any] = {
         "split_settle_s": 15,
         "split_steady_s": 3,
         "split_quiet_s": 8,
+        "split_quiet_least_s": 2,
         "split_force_s": 80,
         "split_lasts_s": 15,
         "link_lost_s": 4,

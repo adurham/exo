@@ -210,8 +210,8 @@ class ResidencyController:
         self._form_by_hand: Form | None = None
         # Since when the home model has been whole though the nodes for more are there
         self._whole_from: float | None = None
-        # When the home model last finished an answer, to a request of any kind
-        self._home_served_at = 0.0
+        # When a word of an answer last came from the home model
+        self._home_heard_at = 0.0
         # When each deployment's runners last reported anything
         self._heard: dict[DeploymentId, float] = {}
         self.beat_at = self._now()
@@ -237,9 +237,13 @@ class ResidencyController:
         self._leases.discard(lease)
         if lease.primary and (lease.admitted_at is not None or lease.held):
             self._last_use[lease.role] = self._now()
-        if lease.role == "home" and lease.served:
-            self._home_served_at = self._now()
         self.changed()
+
+    def hears(self, lease: Lease) -> None:
+        """A word of the request's answer has come. All nodes of its model had to work for it,
+        and the links between them."""
+        if lease.role == "home":
+            self._home_heard_at = self._now()
 
     async def ask(self, lease: Lease) -> bool:
         """Whether the request can go to its model now; False if it has to wait (`wait`). Raises
@@ -731,8 +735,8 @@ class ResidencyController:
         ):
             return None
         if self._is_split(homes):
-            # A request that was served proves that the link works, whatever the nodes report
-            gone_from = max(self._split_bad_from or now, self._home_served_at)
+            # An answer proves that the link works, whatever the nodes report
+            gone_from = max(self._split_bad_from or now, self._home_heard_at)
             if now - gone_from >= timers.link_lost_s:
                 return f"it can't stay split: {self._split_problem}"
             return None
@@ -753,9 +757,9 @@ class ResidencyController:
         if self._split_is_broken:
             # The next try may cost the cached prompts for nothing: only when nobody would notice
             return timers.split_quiet_s
-        since = max(self._split_ok_from or now, self._split_retry_at)
-        left = 1 - (now - since) / timers.split_force_s
-        return max(timers.home_quiet_s, timers.split_quiet_s * left)
+        waited = now - max(self._split_ok_from or now, self._split_retry_at)
+        left = 1 - max(0.0, waited) / timers.split_force_s
+        return max(timers.split_quiet_least_s, timers.split_quiet_s * left)
 
     def _broken_homes(self, now: float) -> list[Launch]:
         """Those that don't serve, except one whose device may be back in a moment"""
