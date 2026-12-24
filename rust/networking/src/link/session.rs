@@ -327,7 +327,8 @@ pub struct Session {
     /// When a connection last worked, both ways
     alive: Instant,
     /// ... which was only taken for granted, for a new one. That counts once: what is small gets
-    /// through some paths on which nothing else does.
+    /// through some paths on which nothing else does. (If each new one answers a ping before it
+    /// carries anything the session does live on over such a path. Then zenoh's lease ends it.)
     is_credit: bool,
     /// Since when the other machine turns calls away, with no connection that works
     turned_away: Option<Instant>,
@@ -661,8 +662,9 @@ impl Session {
             }
             self.todo.push(Do::Close(id));
         }
-        // Over whichever are left: the other side may not know that the last one is over
-        if self.leads && !self.offered {
+        // Over whichever are left: the other side may not know that the last one is over. (Not if
+        // its answer can't come: it would be in a session alone.)
+        if self.leads && !self.offered && self.any_works(now) {
             self.begin_next();
         }
 

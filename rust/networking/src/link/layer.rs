@@ -347,6 +347,9 @@ struct Node {
     port: u16,
     /// Where it was reached, or called from, in this session
     proven: HashSet<Address>,
+    /// ... and where this node's own calls got through. Only there does a refusal say that it is no
+    /// more: a machine may turn calls away all the time, and make some itself.
+    reached: HashSet<Address>,
     programs: HashMap<StreamId, Program>,
     relays: Vec<Relay>,
     zenoh_called: Option<Instant>,
@@ -388,10 +391,17 @@ impl Node {
         all
     }
 
+    /// Whether this address was its own, as far as anybody has said
+    fn was_at(&self, address: Address) -> bool {
+        self.proven.contains(&address)
+            || (0..self.calls.len()).any(|path| self.addresses(path).contains(&address))
+    }
+
     /// Another exo is at this address now
     fn lost(&mut self, address: Address, now: Instant) {
         self.heard.retain(|(_, it)| *it != address);
         self.known.retain(|(_, it)| *it != address);
+        self.reached.remove(&address);
         if address.1 == self.port {
             self.told.retain(|(_, ip)| *ip != address.0);
         }
@@ -532,6 +542,7 @@ impl Hub {
             latest: vec![Vec::new(); paths],
             port: self.shared.port,
             proven: HashSet::new(),
+            reached: HashSet::new(),
             programs: HashMap::new(),
             relays: Vec::new(),
             zenoh_called: None,
@@ -680,7 +691,7 @@ impl Hub {
                 if let Some(node) = self.nodes.get_mut(&id) {
                     let urgent = node.is_urgent(now);
                     node.calls[path].failed(urgent);
-                    if turned_away.iter().any(|it| node.proven.contains(it)) {
+                    if turned_away.iter().any(|it| node.reached.contains(it)) {
                         node.session.turned_away(now);
                     }
                 }
@@ -708,19 +719,13 @@ impl Hub {
             || (unmapped(remote.ip()), greeting.port),
             |(_, address)| address,
         );
-        // An exo gets a new id each time it starts: whoever was at this address is no more
+        // An exo gets a new id each time it starts: whoever was at this address is no more. (It
+        // would be called for a while yet, and each answer, from the new one, would take the place
+        // of the connection there is.)
         let others: Vec<ZenohId> = self
             .nodes
             .iter()
-            .filter(|(other, node)| {
-                **other != id
-                    && (node.proven.contains(&address)
-                        || node
-                            .heard
-                            .iter()
-                            .chain(&node.known)
-                            .any(|it| it.1 == address))
-            })
+            .filter(|(other, node)| **other != id && node.was_at(address))
             .map(|(other, _)| *other)
             .collect();
         for other in others {
@@ -742,6 +747,9 @@ impl Hub {
         node.seen = now;
         node.port = greeting.port;
         node.proven.insert(address);
+        if call.is_some() {
+            node.reached.insert(address);
+        }
         if let Some((Caller::Known(_), _)) = call
             && !node.known.contains(&(path, address))
         {
@@ -1024,8 +1032,13 @@ impl Node {
                 }
                 self.relays.clear();
                 self.proven.clear();
+                self.reached.clear();
                 for line in self.lines.values() {
-                    self.proven.insert((unmapped(line.remote.ip()), self.port));
+                    let address = (unmapped(line.remote.ip()), self.port);
+                    self.proven.insert(address);
+                    if line.ours {
+                        self.reached.insert(address);
+                    }
                 }
                 self.dropped_at = None;
                 self.ended = Some(why);

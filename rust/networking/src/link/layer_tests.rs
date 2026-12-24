@@ -293,6 +293,69 @@ async fn addresses_given_by_hand_are_called_and_its_own_is_left_alone() {
     drop(listener);
 }
 
+/// An exo whose machine turns calls away, and that makes some itself: it goes silent for a while, and
+/// that it can't be called says nothing about it
+#[tokio::test]
+async fn a_machine_that_never_took_a_call_isnt_asked_whether_its_exo_stopped() {
+    let grace = Duration::from_secs(8);
+    let config = LinkConfig::parse(&format!("only={LOOPBACK}"), "", "8")
+        .expect("valid")
+        .expect("on");
+    let port = free_port();
+    let settings = Settings {
+        own: "f2".parse().expect("an id"),
+        cluster: [1; 8],
+        config,
+        port,
+        zenoh: 1,
+        api: None,
+    };
+    let link = Link::start(settings, mpsc::unbounded_channel().0).expect("a link layer");
+    let mut calls = TcpStream::connect((Ipv6Addr::LOCALHOST, port))
+        .await
+        .expect("a listener");
+    // Nobody listens there
+    let closed = free_port();
+    let greeting = Greeting {
+        cluster: [1; 8],
+        from: "a1".parse().expect("an id"),
+        port: closed,
+        path: "only".to_owned(),
+    };
+    link.heard(
+        greeting.from,
+        SocketAddrV6::new(Ipv6Addr::LOCALHOST, closed, 0, 0),
+    );
+    calls.write_all(&greeting.encode()).await.expect("sent");
+    read_greeting(&mut calls).await.expect("an answer");
+    let (from, mut to) = calls.into_split();
+    let mut from = BufReader::new(from);
+    let send = async |to: &mut OwnedWriteHalf, frame: Frame| {
+        to.write_all(&frame.encode().0).await.expect("sent");
+    };
+    let since = Instant::now();
+    while since.elapsed() < Duration::from_secs(2) {
+        match Frame::read(&mut from).await.expect("a frame") {
+            Frame::Session(number) => send(&mut to, Frame::Agreed(number)).await,
+            Frame::Ping(number) => {
+                send(&mut to, Frame::Pong(number)).await;
+                send(&mut to, Frame::Ping(number)).await;
+            }
+            _ => {}
+        }
+    }
+    assert!(link.links()[0].up);
+    // It says nothing from here on
+    let silent = Instant::now();
+    until("the end", grace + Duration::from_secs(3), || {
+        link.links()[0]
+            .ended
+            .map(|why| assert_eq!(why, Why::Silent))
+    })
+    .await;
+    assert!(silent.elapsed() > grace - Duration::from_secs(2));
+}
+
 /// More than the window, while the program at the other end takes nothing for a while: the sender
 /// waits, and all of it arrives
 #[tokio::test]

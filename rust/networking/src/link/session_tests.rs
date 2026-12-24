@@ -993,6 +993,25 @@ fn a_path_for_small_packets_only_is_none() {
     }
 }
 
+/// The two can't talk any more, though what the leading side says still arrives: both give up, and
+/// the other one isn't told of a new session that its answer would never reach
+#[test]
+fn nobody_is_in_a_session_alone() {
+    let mut pair = Pair::new();
+    let one_way = pair.connect(0);
+    pair.run(millis(2_600));
+    // The last that arrives is no answer to anything
+    pair.open(1, 1_000);
+    pair.step();
+    pair.wires.get_mut(&one_way).expect("it").stalled = [false, true];
+    pair.run(GRACE + seconds(10));
+    for side in 0..2 {
+        assert!(!pair.nodes[side].session.is_live(), "side {side}");
+        let ups = |change: &&Change| matches!(change, Change::Up);
+        assert_eq!(pair.changes(side).iter().filter(ups).count(), 1);
+    }
+}
+
 /// One side is certain that the other has stopped, and is wrong: the connections had only been
 /// silent for a moment, and carry again
 #[test]
