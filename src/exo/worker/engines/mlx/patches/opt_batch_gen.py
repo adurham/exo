@@ -5,6 +5,8 @@ from typing import cast
 import mlx.core as mx
 from mlx_lm.generate import GenerationBatch, PromptProcessingBatch, generation_stream
 
+from exo.worker.engines.mlx.generator.turns import gives_way
+
 _PRECOMPUTE_TOP_K = 20
 
 
@@ -158,20 +160,18 @@ def _patched_step(self: GenerationBatch) -> tuple[list[int], list[mx.array]]:
             values=pending_values,
             selected=pending_selected,
         )
-        mx.async_eval(
+        begun = [
             self._next_tokens,
             self._next_logprobs,
             pending_indices,
             pending_values,
             pending_selected,
-            *_lazy_cache_metadata(self.prompt_cache),
-        )
+        ]
     else:
-        mx.async_eval(
-            self._next_tokens,
-            self._next_logprobs,
-            *_lazy_cache_metadata(self.prompt_cache),
-        )
+        begun = [self._next_tokens, self._next_logprobs]
+    if gives_way(self):
+        begun = []
+    mx.async_eval(*begun, *_lazy_cache_metadata(self.prompt_cache))
 
     if _gpu_probe:
         _t_post_async_eval = _time.perf_counter()

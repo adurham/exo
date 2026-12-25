@@ -34,7 +34,11 @@ from exo.worker.engines.mlx.models.deepseek_v4.cache import copy_deepseek_v4_cac
 from exo.worker.engines.mlx.models.deepseek_v4.model import DeepseekV4Cache
 from exo.worker.engines.mlx.phase_marks import runner_phase_marks
 from exo.worker.engines.mlx.types import KVCacheType, Model, SnapshotCache
-from exo.worker.engines.mlx.utils_mlx import get_coord_group, mx_all_same_int
+from exo.worker.engines.mlx.utils_mlx import (
+    get_coord_group,
+    mx_all_same_int,
+    mx_any,
+)
 from exo.worker.runner.bootstrap import logger
 
 if TYPE_CHECKING:
@@ -2439,6 +2443,11 @@ class KVPrefixCache:
         )
         return True
 
+    def _is_over_bytes(self, most: int) -> bool:
+        """On any rank: a model split by layers has other caches on each, and all have to drop the
+        same prompts (adurham fork)"""
+        return mx_any(self._total_bytes() > most, get_coord_group(self._group))
+
     def _evict_if_needed(self, *, reserve_slot: bool = True) -> None:
         """Evict LRU leaves until caps are satisfied.
 
@@ -2509,7 +2518,7 @@ class KVPrefixCache:
                         ctx.evictions += 1
                     evicted_any = True
             if self._max_bytes is not None:
-                while self._leaves and self._total_bytes() > self._max_bytes:
+                while self._leaves and self._is_over_bytes(self._max_bytes):
                     if not self._evict_lru_once(f"byte cap {self._max_bytes}"):
                         break
                     if ctx is not None:

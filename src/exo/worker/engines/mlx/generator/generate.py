@@ -62,6 +62,7 @@ from exo.worker.engines.mlx.generator.remote_prefill import (
     remote_prefill,
     should_use_remote_prefill,
 )
+from exo.worker.engines.mlx.generator.turns import split_by_layers
 from exo.worker.engines.mlx.model_layout import text_transformer
 from exo.worker.engines.mlx.models.deepseek_v4.model import DeepseekV4Cache
 from exo.worker.engines.mlx.models.registry import keeps_think_tags, model_type_of
@@ -1328,6 +1329,14 @@ class LocalChunkedPrefill:
     are not supported here (caller gates on ``vision is None``).  Tensor
     parallel ranks have to make the same calls in the same order: the caller
     sees to that, too.
+
+    With a model split by layers (turns.SplitByLayers; adurham fork) the second
+    node is one chunk behind: it takes what the first one hands it, meets that one
+    at the end of the chunk, and computes its own part only when the next chunk
+    begins. So both compute at the same time, though they agree after each chunk.
+    (To start the work and not wait for it isn't enough: MLX lets nobody go on who
+    has given the GPU more than a few command buffers.) After the last one they
+    meet again: a sum gives up 15 s after the first of them has come to it.
     """
 
     def __init__(
@@ -1367,6 +1376,8 @@ class LocalChunkedPrefill:
             os.environ.get("EXO_PREFILL_CLEAR_CACHE_INTERVAL", "1")
         )
         self._result: tuple[float, int, list[CacheSnapshot]] | None = None
+        self._split = split_by_layers(model)
+        self._is_behind = False
         # Mirror prefill()'s outer setup for the non-pipeline branch. Both are
         # no-ops on a single-rank model without pipeline layers.
         set_pipeline_prefill(self.model, is_prefill=True)
@@ -1398,7 +1409,14 @@ class LocalChunkedPrefill:
         if self.on_prefill_progress is not None:
             self.on_prefill_progress(processed, total)
 
+    def _catch_up(self) -> None:
+        if self._is_behind:
+            with mx.stream(_mlx_lm_generation_stream):
+                mx.eval([c.state for c in self.cache])
+            self._is_behind = False
+
     def _forward(self, tokens: mx.array) -> None:
+        self._catch_up()
         if self.group is not None and self.group.size() > 1:
             # As in prefill(): the batch's next decode step may still be running. Its
             # collectives have to be over before those of this chunk begin
@@ -1406,7 +1424,9 @@ class LocalChunkedPrefill:
         with mx.stream(_mlx_lm_generation_stream):
             self.model(tokens[None], cache=self.cache)
             maybe_quantize_kv_cache(self.cache, 0, KV_GROUP_SIZE, KV_BITS)
-            mx.eval([c.state for c in self.cache])
+            self._is_behind = True
+            if self._split is None or self._split.is_first:
+                self._catch_up()
         self.processed += int(tokens.size)
         self._progress(self.processed, self.num_tokens)
         self._chunk_idx += 1
@@ -1451,6 +1471,9 @@ class LocalChunkedPrefill:
         return True
 
     def _finish(self) -> None:
+        self._catch_up()
+        if self._split is not None:
+            mx_barrier(get_coord_group(self.group))
         # Same tail as prefill()'s single-rank branch: non-trimmable entries
         # (ArraysCache / RotatingKVCache) roll back to the pre-trim snapshot
         # (snapshots[-2]); everything else trims the one extra token we folded

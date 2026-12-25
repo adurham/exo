@@ -74,6 +74,7 @@ from exo.worker.engines.mlx.generator.remote_prefill import (
     remote_prefill,
     should_use_remote_prefill,
 )
+from exo.worker.engines.mlx.generator.turns import Turns, groups_of
 from exo.worker.engines.mlx.model_layout import text_transformer
 from exo.worker.engines.mlx.models.registry import keeps_think_tags, model_type_of
 from exo.worker.engines.mlx.phase_marks import runner_phase_marks
@@ -1085,6 +1086,16 @@ class ExoBatchGenerator:
                 stop_tokens=stop_tokens_seq,
                 prefill_step_size=prefill_step_size,
             )
+
+        # adurham fork: the replies of a model split by layers in groups that take turns
+        groups = groups_of(self.model)
+        if groups > 1 and type(self._mlx_gen) is MlxBatchGenerator:
+            self._mlx_gen._generation_batch = Turns(
+                self.model,
+                self._mlx_gen.sampler,  # pyright: ignore[reportAttributeAccessIssue, reportUnknownMemberType]
+                groups,
+            )
+            logger.info(f"replies are written in {groups} groups that take turns")
 
         self._mlx_gen._needs_topk = False  # pyright: ignore[reportAttributeAccessIssue]
         self._pp_spec_eos = set(eos_ids_from_tokenizer(self.tokenizer))
