@@ -10,6 +10,7 @@ from exo.master.placement_utils import (
     get_shard_assignments_for_pipeline_parallel,
     get_smallest_cycles,
     is_link_local_ipv4,
+    weight_share_per_node,
 )
 from exo.master.tests.conftest import (
     create_node_memory,
@@ -1465,3 +1466,45 @@ def test_coord_from_ifaces_finds_an_address_with_no_socket_edge(monkeypatch):
     assert _coordinators(node0, node1)[node1] == "192.168.86.27:5000"  # edges only: no match, default
     monkeypatch.setenv("EXO_JACCL_COORD_FROM_IFACES", "1")
     assert _coordinators(node0, node1)[node1] == "192.168.201.2:5000"
+
+
+@pytest.mark.parametrize(
+    ("model_type", "layers"),
+    [("qwen4_moe", [20, 20]), ("llama", [30, 10]), (None, [30, 10])],
+)
+def test_a_family_can_ask_for_equal_parts_in_a_pipeline(
+    model_type: str | None, layers: list[int]
+) -> None:
+    """adurham fork: Qwen4's two nodes work at the same time, so neither may have more to do"""
+    first, second = NodeId(), NodeId()
+    topology = Topology()
+    for node in (first, second):
+        topology.add_node(node)
+    for number, (source, sink) in enumerate(((first, second), (second, first)), 1):
+        edge = create_socket_connection(number)
+        topology.add_connection(Connection(source=source, sink=sink, edge=edge))
+    (cycle,) = (it for it in topology.get_cycles() if len(it) == 2)
+    memory = {
+        node: create_node_memory(free * 1024)
+        for node, free in zip(cycle.node_ids, (3000, 1000), strict=True)
+    }
+    model = ModelCard(
+        model_id=ModelId("some-model"),
+        n_layers=40,
+        storage_size=Memory.from_kb(1000),
+        hidden_size=1,
+        supports_tensor=True,
+        model_type=model_type,
+        tasks=[ModelTask.TextGeneration],
+        backends=[Backend.MlxMetal],
+    )
+    assignments = get_shard_assignments_for_pipeline_parallel(model, cycle, memory)
+    shards = [
+        assignments.runner_to_shard[assignments.node_to_runner[node]]
+        for node in cycle.node_ids
+    ]
+    assert [it.end_layer - it.start_layer for it in shards] == layers
+    share = weight_share_per_node(model, cycle, memory, Sharding.Pipeline)
+    assert [share[node].in_kb for node in cycle.node_ids] == [
+        1000 * count // 40 for count in layers
+    ]

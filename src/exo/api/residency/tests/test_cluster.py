@@ -70,6 +70,7 @@ HOME_SPLIT = ManagedModel(
     min_free_gib=62,
     coordinator_prefix=CABLE,
 )
+HOME_IN_LAYERS = HOME_SPLIT.model_copy(update={"sharding": Sharding.Pipeline})
 GUEST = ManagedModel(
     model_id=DEEPSEEK,
     sharding=Sharding.Tensor,
@@ -250,6 +251,28 @@ async def test_a_model_is_split_over_both_with_its_control_channel_on_the_cable(
     assert instance.settings == model.settings
 
 
+@pytest.mark.parametrize("free_gib", [122, 45])
+async def test_the_home_model_split_by_layers_has_half_of_them_on_each(
+    free_gib: float,
+) -> None:
+    """However much is free on each: right after another model was unloaded that differs a lot"""
+    state = studios()
+    memory = dict(state.node_memory)
+    memory[ONE] = memory[ONE].model_copy(
+        update={"ram_available": Memory.from_bytes(int(free_gib * GIB))}
+    )
+    state = state.model_copy(update={"node_memory": memory})
+    instance = await cluster(state).plan(HOME_IN_LAYERS, None, as_if_empty=False)
+    assert isinstance(instance, MlxJacclInstance)
+    assignments = instance.shard_assignments
+    for node, rank, layers in ((ONE, 0, (0, 20)), (TWO, 1, (20, 40))):
+        shard = assignments.runner_to_shard[assignments.node_to_runner[node]]
+        assert isinstance(shard, PipelineShardMetadata)
+        assert (shard.device_rank, shard.world_size) == (rank, 2)
+        assert (shard.start_layer, shard.end_layer) == layers
+    assert instance.jaccl_coordinators[TWO].startswith(f"{CABLE}1:")
+
+
 def test_two_devices_of_one_name_are_told_apart() -> None:
     state = studios()
     assert cluster(state).name_of(ONE) == "Studio 1"
@@ -298,7 +321,9 @@ async def test_the_guest_beside_a_loaded_model() -> None:
         ),
     ],
 )
-@pytest.mark.parametrize("model", [HOME_SPLIT, GUEST], ids=["home", "guest"])
+@pytest.mark.parametrize(
+    "model", [HOME_SPLIT, HOME_IN_LAYERS, GUEST], ids=["home", "in-layers", "guest"]
+)
 async def test_what_stands_in_the_way_of_a_split_model(
     state: State, away: set[NodeId], said: str, model: ManagedModel
 ) -> None:

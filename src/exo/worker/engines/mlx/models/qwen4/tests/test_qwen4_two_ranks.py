@@ -1,10 +1,11 @@
-"""Qwen4 split over two nodes, served by exo's engine: every answer is the one an instance alone
-gives, whatever reaches the two ranks at different moments. (See ranks.py. The environment is what
-homelab's role gives the split model's runners.)"""
+"""Qwen4 split over two nodes, each layer or by layers, served by exo's engine: every answer is the
+one an instance alone gives, whatever reaches the two ranks at different moments. (See ranks.py.
+The environment is what homelab's role gives the split model's runners.)"""
 
 import random
-from collections.abc import Iterator
+from collections.abc import Callable, Iterator
 from dataclasses import replace
+from typing import cast
 
 import pytest
 
@@ -35,9 +36,27 @@ ENVIRONMENT = {
 }
 
 
+# None: each layer is split. Else the first layer of the second rank, of 4, and in how many
+# groups the replies take turns on the two ranks
+KINDS = {"tensor": None, "layers": (2, 1), "layers-in-turns": (2, 2)}
+
+
+@pytest.fixture(scope="module", params=KINDS)
+def split_up(request: pytest.FixtureRequest) -> Callable[..., Ranks]:
+    """Makes a pair of ranks of the one kind"""
+    kind = cast(str, request.param)
+    cut, groups = KINDS[kind] or (None, 1)
+    environment = ENVIRONMENT | {"EXO_PP_GROUPS": str(groups)}
+
+    def make(**more: str) -> Ranks:
+        return Ranks(2, environment | more, cut)
+
+    return make
+
+
 @pytest.fixture(scope="module")
-def pair() -> Iterator[Ranks]:
-    with Ranks(2, ENVIRONMENT) as ranks:
+def pair(split_up: Callable[..., Ranks]) -> Iterator[Ranks]:
+    with split_up() as ranks:
         yield ranks
 
 
@@ -206,6 +225,18 @@ def test_a_prompt_only_one_rank_has_cached_is_read_again(
     assert after.answers == whole.answers
 
 
+@pytest.mark.parametrize("cache_bytes", range(1_500_000, 1_580_001, 10_000))
+def test_ranks_whose_caches_differ_in_size_drop_the_same_prompts(
+    pair: Ranks, cache_bytes: int
+) -> None:
+    """Split by layers, each has other ones: two prompts take 1.52 MB on one, 1.56 on the other"""
+    asks = [Ask(name, _tokens(300, seed), 4) for seed, name in enumerate("abc")]
+    limited = Script(asks, cache_bytes=cache_bytes)
+    assert _in_step(pair.run(limited)).forgot == 0
+    again = _in_step(pair.run(replace(limited, keep_cache=True)))
+    assert again.forgot == 0
+
+
 def test_a_place_only_one_rank_would_mark_is_marked_by_none(
     pair: Ranks, alone: Ranks
 ) -> None:
@@ -229,17 +260,19 @@ def test_a_place_only_one_rank_would_mark_is_marked_by_none(
     assert after.answers == whole.answers
 
 
-def test_ranks_that_write_different_words_stop() -> None:
+def test_ranks_that_write_different_words_stop(
+    split_up: Callable[..., Ranks],
+) -> None:
     """Nobody would notice: the client gets the first one's, and from there on they mean nothing.
     A sampled word too, whose random numbers each rank draws for itself"""
     chat = Ask("chat", _tokens(30, 1), 40, temperature=0.8, seed=3)
     beside = Ask("beside", _tokens(50, 2), 40)
-    with Ranks(2, ENVIRONMENT) as ranks:
+    with split_up() as ranks:
         _in_step(ranks.run(Script([chat, beside])))
         with pytest.raises(AssertionError, match="have written different tokens"):
             ranks.run(Script([chat, beside], slips=[Slip(1, 12)]))
         # They can be told not to compare
-    with Ranks(2, {**ENVIRONMENT, "EXO_TP_COMPARE_TOKENS": "0"}) as ranks:
+    with split_up(EXO_TP_COMPARE_TOKENS="0") as ranks:
         first, second = ranks.run(Script([chat, beside], slips=[Slip(1, 12)]))
         assert first.answers != second.answers
 

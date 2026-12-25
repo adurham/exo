@@ -47,6 +47,10 @@ class PlacementRules:
     multi_node_pipeline_error: str | None = None
     # Checkpoints that can't run pipeline-parallel at all: (model id, error message).
     pipeline_unsupported_model_ids: tuple[tuple[str, str], ...] = ()
+    # Pipeline parallelism gives each node as many layers as the others, and not by how much
+    # memory is free on it at the moment: for a model whose nodes work at the same time, so
+    # that the one with the most to do sets the pace. (adurham fork)
+    pipeline_even_layers: bool = False
 
 
 @final

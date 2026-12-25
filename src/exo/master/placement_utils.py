@@ -19,6 +19,7 @@ from exo.shared.types.worker.shards import (
     ShardMetadata,
     TensorShardMetadata,
 )
+from exo.worker.engines.mlx.models.spec_registry import placement_rules_for_model_type
 
 
 class InsufficientMemoryError(ValueError):
@@ -182,9 +183,9 @@ def weight_share_per_node(
 
     layer_allocations = allocate_layers_proportionally(
         total_layers=model_card.n_layers,
-        memory_fractions=[
-            node_memory[node_id].ram_available / total_memory for node_id in node_ids
-        ],
+        memory_fractions=_shares_of_layers(
+            node_ids, node_memory, total_memory, model_card
+        ),
     )
     return {
         node_id: (total_storage * layer_allocations[i]) // model_card.n_layers
@@ -325,6 +326,19 @@ def _compute_total_memory(
     return total_memory
 
 
+def _shares_of_layers(
+    node_ids: list[NodeId],
+    node_memory: Mapping[NodeId, MemoryUsage],
+    total_memory: Memory,
+    model_card: ModelCard,
+) -> list[float]:
+    """What part of a model's layers each node gets in a pipeline: by the memory it has free, or
+    the same for all where the family's rules say so (pipeline_even_layers; adurham fork)."""
+    if placement_rules_for_model_type(model_card.model_type).pipeline_even_layers:
+        return [1 / len(node_ids)] * len(node_ids)
+    return [node_memory[node_id].ram_available / total_memory for node_id in node_ids]
+
+
 def _allocate_and_validate_layers(
     node_ids: list[NodeId],
     node_memory: Mapping[NodeId, MemoryUsage],
@@ -354,10 +368,9 @@ def _allocate_and_validate_layers(
     else:
         layer_allocations = allocate_layers_proportionally(
             total_layers=model_card.n_layers,
-            memory_fractions=[
-                node_memory[node_id].ram_available / total_memory
-                for node_id in node_ids
-            ],
+            memory_fractions=_shares_of_layers(
+                node_ids, node_memory, total_memory, model_card
+            ),
         )
 
     total_storage = model_card.resident_size

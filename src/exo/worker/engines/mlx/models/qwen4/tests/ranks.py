@@ -15,7 +15,7 @@ import socket
 import tempfile
 import time
 import traceback
-from collections.abc import Mapping, Sequence
+from collections.abc import Callable, Mapping, Sequence
 from dataclasses import dataclass, field
 from pathlib import Path
 from types import ModuleType
@@ -23,6 +23,7 @@ from typing import Any, Self, final
 
 import mlx.core as mx
 import mlx.nn as nn
+import numpy as np
 from mlx.utils import tree_flatten
 from mlx_lm.models.qwen4_moe import Model, ModelArgs
 
@@ -96,18 +97,55 @@ def small_qwen4(*, quantized: bool = False, spread: float = 0.1) -> Model:
     return model
 
 
-def split(model: Model, group: mx.distributed.Group) -> tuple[Model, int]:
+def split(
+    model: Model,
+    group: mx.distributed.Group,
+    cut: int | None = None,
+    rank: int | None = None,
+) -> tuple[Model, int]:
     """As exo does it: its registry knows the model, and takes progress from the generator.
-    Returns the model, and for how many of its layers progress was reported."""
-    from exo.worker.engines.mlx.auto_parallel import tensor_auto_parallel
+    By layers if `cut` says which one is the second rank's first, else each layer (tensor
+    parallelism). Returns the model, and for how many of its layers progress was reported."""
+    from exo.worker.engines.mlx import auto_parallel
 
-    loading, layers = tensor_auto_parallel(model, group), 0
+    if cut is None:
+        loading = auto_parallel.tensor_auto_parallel(model, group)
+    else:
+        loading = auto_parallel.pipeline_auto_parallel(
+            model, group, _shard(model, group.rank() if rank is None else rank, cut)
+        )
+    layers = 0
     while True:
         try:
             next(loading)
             layers += 1
         except StopIteration as stop:
             return stop.value, layers
+
+
+def _shard(model: Model, rank: int, cut: int) -> Any:
+    from exo.shared.models.model_cards import ModelCard, ModelId, ModelTask
+    from exo.shared.types.backends import Backend
+    from exo.shared.types.memory import Memory
+    from exo.shared.types.worker.shards import PipelineShardMetadata
+
+    count = len(model.layers)
+    return PipelineShardMetadata(
+        model_card=ModelCard(
+            model_id=ModelId("test/small-qwen4"),
+            storage_size=Memory.from_mb(1),
+            n_layers=count,
+            hidden_size=model.args.hidden_size,
+            supports_tensor=True,
+            tasks=[ModelTask.TextGeneration],
+            backends=[Backend.MlxMetal],
+        ),
+        device_rank=rank,
+        world_size=2,
+        start_layer=0 if rank == 0 else cut,
+        end_layer=cut if rank == 0 else count,
+        n_layers=count,
+    )
 
 
 @dataclass(frozen=True)
@@ -168,6 +206,8 @@ class Script:
     # Set in the engine's modules while the script runs: "module.NAME"
     patches: Mapping[str, object] = field(default_factory=dict)
     keep_cache: bool = False
+    # The most that cached prompts may take (maxPrefixBytes of an instance)
+    cache_bytes: int | None = None
 
 
 @dataclass
@@ -375,6 +415,7 @@ class _Lane:
         self._open = list(script.cancels)
         self._slips, self._misses = script.slips, script.misses
         self._forgot, self._stores = 0, []
+        self.prefix_cache._max_bytes = script.cache_bytes
         if not script.keep_cache:
             self._lose_all()
         modules = {"batch_generate": batch_generate, "generate": generate}
@@ -391,40 +432,99 @@ class _Lane:
         return undo
 
 
-@final
-class _ControlChannel(dict[int, mx.distributed.Group]):
-    """What the ranks agree on goes over a channel of its own on the Studios (TCP, beside RDMA).
-    The ring backend has none: exo uses the group itself then, whose sums of a decode step may
-    still run in the background, and the two get mixed up. Here they wait for them."""
+class _ControlChannel:
+    """What the ranks agree on goes over a connection of its own on the Studios (TCP, beside RDMA),
+    which waits for nothing else. The ring backend has none, so this is one, for two ranks."""
 
-    def get(self, key: int, default: Any = None, /) -> Any:
-        from mlx_lm.generate import generation_stream
+    def __init__(self, rank: int, port: int) -> None:
+        self._rank = rank
+        if rank == 0:
+            with socket.create_server(("127.0.0.1", port)) as server:
+                self._peer, _ = server.accept()
+        else:
+            self._peer = self._reach(port)
+        self._peer.setsockopt(socket.IPPROTO_TCP, socket.TCP_NODELAY, 1)
 
-        mx.synchronize(generation_stream)
-        return super().get(key, default)
+    @staticmethod
+    def _reach(port: int) -> socket.socket:
+        while True:
+            try:
+                return socket.create_connection(("127.0.0.1", port))
+            except ConnectionRefusedError:
+                time.sleep(0.05)
+
+    def rank(self) -> int:
+        return self._rank
+
+    def size(self) -> int:
+        return 2
+
+    def everybodys(self, mine: np.ndarray) -> list[np.ndarray]:
+        """Of each rank, in their order. They have to say the same amount"""
+        self._peer.sendall(mine.tobytes())
+        said = b""
+        while len(said) < mine.nbytes:
+            more = self._peer.recv(mine.nbytes - len(said))
+            if not more:
+                raise ConnectionError("the other rank is gone")
+            said += more
+        other = np.frombuffer(said, mine.dtype).reshape(mine.shape)
+        return [mine, other] if self._rank == 0 else [other, mine]
+
+
+def _as_on_the_studios(control: _ControlChannel) -> None:
+    """JACCL (RDMA) does everything that goes over the model's group in the order in which it was
+    started, on a queue of its own: beside the GPU's work, and beside the control channel."""
+    queue = mx.new_stream(mx.cpu)
+    combine: dict[str, Callable[[list[np.ndarray]], np.ndarray]] = {
+        "all_sum": lambda said: np.sum(said, axis=0),
+        "all_min": lambda said: np.min(said, axis=0),
+        "all_max": lambda said: np.max(said, axis=0),
+        "all_gather": lambda said: np.concatenate([np.atleast_1d(it) for it in said]),
+    }
+
+    def routed(name: str) -> Callable[..., mx.array]:
+        over_the_group = getattr(mx.distributed, name)
+
+        def call(x: mx.array, *, group: Any = None, stream: Any = None) -> mx.array:
+            if group is control:
+                return mx.array(combine[name](control.everybodys(np.array(x))))
+            return over_the_group(x, group=group, stream=queue)
+
+        return call
+
+    for name in combine:
+        setattr(mx.distributed, name, routed(name))
+
+
+def start_rank(rank: int, hostfile: str, control_port: int) -> mx.distributed.Group:
+    """This process as one of two ranks"""
+    from exo.worker.engines.mlx import utils_mlx
+
+    os.environ |= {"MLX_HOSTFILE": hostfile, "MLX_RANK": str(rank)}
+    group = mx.distributed.init(backend="ring", strict=True)
+    control = _ControlChannel(rank, control_port)
+    _as_on_the_studios(control)
+    utils_mlx._COORD_GROUP_CACHE[id(group)] = control
+    return group
 
 
 def _rank(
-    rank: int, hostfile: str | None, environment: dict[str, str], jobs: Any, done: Any
+    rank: int,
+    ring: tuple[str, int] | None,
+    environment: dict[str, str],
+    cut: int | None,
+    jobs: Any,
+    done: Any,
 ) -> None:
     os.environ.update(environment)
-    if hostfile is not None:
-        os.environ |= {"MLX_HOSTFILE": hostfile, "MLX_RANK": str(rank)}
     try:
-        from exo.worker.engines.mlx import utils_mlx
-
         if not hasattr(mx.metal, "gpu_time_ns"):
             mx.metal.gpu_time_ns = lambda: 0
-        group = (
-            None
-            if hostfile is None
-            else mx.distributed.init(backend="ring", strict=True)
-        )
-        if group is not None:
-            utils_mlx._COORD_GROUP_CACHE = _ControlChannel({id(group): group})
+        group = None if ring is None else start_rank(rank, *ring)
         model = small_qwen4()
         if group is not None:
-            model, _ = split(model, group)
+            model, _ = split(model, group, cut)
         lane = _Lane(model, group)
         while (script := jobs.get()) is not None:
             done.put((rank, lane.run(script), None))
@@ -443,20 +543,25 @@ def free_ports(count: int) -> list[int]:
     return ports
 
 
-def write_hostfile(folder: Path, count: int) -> str:
+def write_hostfile(folder: Path) -> tuple[str, int]:
+    """Of a ring of two, and the port for their control channel"""
+    *ring, control = free_ports(3)
     path = folder / "hosts.json"
-    path.write_text(json.dumps([f"127.0.0.1:{port}" for port in free_ports(count)]))
-    return str(path)
+    path.write_text(json.dumps([f"127.0.0.1:{port}" for port in ring]))
+    return str(path), control
 
 
 @final
 class Ranks:
-    """An instance of the small model on `count` ranks. One whose ranks got stuck, or failed, is
-    started again for the next script."""
+    """An instance of the small model on `count` ranks, split by layers with a `cut`. One whose
+    ranks got stuck, or failed, is started again for the next script."""
 
-    def __init__(self, count: int, environment: Mapping[str, str]) -> None:
+    def __init__(
+        self, count: int, environment: Mapping[str, str], cut: int | None = None
+    ) -> None:
         self.count = count
         self.environment = dict(environment)
+        self.cut = cut
         self._processes: list[Any] = []
         self._folder = tempfile.TemporaryDirectory()
         self._jobs: list[Any] = []
@@ -471,16 +576,13 @@ class Ranks:
 
     def _start(self) -> None:
         context = mp.get_context("spawn")
-        hostfile = (
-            write_hostfile(Path(self._folder.name), self.count)
-            if self.count > 1
-            else None
-        )
+        ring = write_hostfile(Path(self._folder.name)) if self.count > 1 else None
         self._done = context.Queue()
         self._jobs = [context.Queue() for _ in range(self.count)]
         self._processes = [
             context.Process(
-                target=_rank, args=(rank, hostfile, self.environment, jobs, self._done)
+                target=_rank,
+                args=(rank, ring, self.environment, self.cut, jobs, self._done),
             )
             for rank, jobs in enumerate(self._jobs)
         ]
