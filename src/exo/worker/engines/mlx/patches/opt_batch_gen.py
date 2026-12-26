@@ -6,7 +6,12 @@ from typing import Protocol, cast, final
 import mlx.core as mx
 from mlx_lm.generate import GenerationBatch, PromptProcessingBatch, generation_stream
 
-from exo.worker.engines.mlx.generator.turns import SplitByLayers, split_by_layers
+from exo.worker.engines.mlx.generator.awake import Awake, keep_busy
+from exo.worker.engines.mlx.generator.turns import (
+    SplitByLayers,
+    is_alone,
+    split_by_layers,
+)
 
 _PRECOMPUTE_TOP_K = 20
 # More operations, and more megabytes, than any step has
@@ -146,7 +151,7 @@ def _uncut_command_buffers() -> Iterator[None]:
     if not hasattr(mx.metal, "set_max_ops_per_buffer"):
         yield  # not the fork's mlx
         return
-    metal = cast(_BufferLimits, mx.metal)
+    metal = cast(_BufferLimits, mx.metal)  # pyright: ignore[reportInvalidCast]
     operations = metal.get_max_ops_per_buffer()
     megabytes = metal.get_max_mb_per_buffer()
     try:
@@ -156,6 +161,14 @@ def _uncut_command_buffers() -> Iterator[None]:
     finally:
         metal.set_max_ops_per_buffer(operations)
         metal.set_max_mb_per_buffer(megabytes)
+
+
+def _awake(batch: GenerationBatch, split: SplitByLayers) -> Awake:
+    awake = cast(Awake | None, getattr(batch, "_awake", None))
+    if awake is None:
+        awake = Awake(is_first=split.is_first)
+        batch._awake = awake  # pyright: ignore[reportAttributeAccessIssue]
+    return awake
 
 
 def _step_of_split(
@@ -177,6 +190,9 @@ def _step_of_split(
     written = cast(list[int], tokens.tolist())
 
     count = len(written)
+    busy_for = _awake(self, split).step(alone=count == 1 and is_alone(self))
+    if not split.is_first:
+        keep_busy(busy_for)
     on_both = any(isinstance(it, ShowsLogprobs) for it in self.samplers or ())
     with _uncut_command_buffers():
         rows = mx.array([[token] for token in written], dtype=tokens.dtype)
@@ -196,6 +212,8 @@ def _step_of_split(
         if isinstance(next_shown, mx.array) and not split.is_first:
             mx.async_eval(next_shown)
         mx.async_eval(*_lazy_cache_metadata(self.prompt_cache))
+    if split.is_first:
+        keep_busy(busy_for)
 
     if isinstance(shown, mx.array):
         mx.eval(shown)

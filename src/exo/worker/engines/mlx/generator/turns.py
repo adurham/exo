@@ -68,6 +68,11 @@ def groups_of(model: nn.Module) -> int:
     return 1 if split_by_layers(model) is None else groups_of_split()
 
 
+def is_alone(batch: GenerationBatch) -> bool:
+    """Whether no other group takes turns with this one"""
+    return not getattr(batch, "has_company", False)
+
+
 @final
 class Turns(GenerationBatch):
     """The groups, as the one batch of all replies that mlx-lm's BatchGenerator takes them for. A
@@ -116,8 +121,10 @@ class Turns(GenerationBatch):
 
     def next(self) -> list[GenerationBatch.Response]:
         """One more token of every reply"""
+        busy = [group for group in self.groups if len(group)]
         responses: list[GenerationBatch.Response] = []
-        for group in self.groups:
+        for group in busy:
+            group.has_company = len(busy) > 1  # pyright: ignore[reportAttributeAccessIssue]
             responses += group.next()
         self._level()
         return responses
@@ -136,6 +143,7 @@ def _take_last(group: GenerationBatch) -> GenerationBatch:
     computed yet: it stays part of that step."""
     last = len(group) - 1
     one = copy.copy(group)
+    one._awake = None  # pyright: ignore[reportAttributeAccessIssue]
     one.prompt_cache = _merge_caches([group.extract_cache(last)])
     for name in _OF_EACH:
         setattr(one, name, [getattr(group, name)[last]])
