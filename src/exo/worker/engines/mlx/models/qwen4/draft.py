@@ -29,8 +29,11 @@ from mlx_lm.models.qwen4_exp_mtp import (  # pyright: ignore[reportMissingImport
     Qwen4ExpMTPDraftModel,
 )
 from mlx_lm.models.qwen4_moe import Model as Qwen4MoeModel
-from mlx_lm.models.qwen4_moe import Qwen4GatedResidual, _inject
-from mlx_lm.models.qwen4_qsa import QSAKVCache  # pyright: ignore[reportMissingImports]
+from mlx_lm.models.qwen4_moe import Qwen4GatedResidual, _gated_output, _inject
+from mlx_lm.models.qwen4_qsa import (  # pyright: ignore[reportMissingImports]
+    QSAKVCache,
+    select_rows,
+)
 
 from exo.worker.engines.mlx.models.qwen4 import rows
 from exo.worker.engines.mlx.models.qwen4.rows import Layout
@@ -140,6 +143,10 @@ class News:
     tokens: Sequence[int]
 
 
+# Keys and values of one reply, [1, heads, rows, size]
+type _KeysAndValues = tuple[mx.array, mx.array]
+
+
 @final
 class DraftHead:
     def __init__(self, head: Qwen4ExpMTPDraftModel, model: Qwen4MoeModel) -> None:
@@ -204,34 +211,107 @@ class DraftHead:
         hidden = mx.concatenate([it.hidden for it in news], axis=1)
         chosen: list[mx.array] = []
         likely: list[mx.array] = []
+        # Of each reply the rows of the guesses in this round
+        own: list[_KeysAndValues | None] = [None] * len(caches)
         for n in range(count):
-            hidden = self._layer(self._fuse(tokens, hidden), layout, caches)
+            fused = self._fuse(tokens, hidden)
+            hidden = self._layer(fused, caches, own if n else layout)
             best, chance = self._choose(hidden)
             if n + 1 < count:
                 # The GPU makes this one while Python builds the next
                 mx.async_eval(best, chance, hidden)
             chosen.append(best)
             likely.append(chance)
-            tokens, layout = best[None], Layout((1,) * len(caches))
-        for cache in caches:
-            # Its own guesses, behind its own hidden states
-            cache.trim(count - 1)
+            tokens = best[None]
         return mx.stack(chosen, axis=1), mx.stack(likely, axis=1)
 
     def _layer(
-        self, x: mx.array, layout: Layout, caches: Sequence[DraftRows]
+        self,
+        x: mx.array,
+        caches: Sequence[DraftRows],
+        what: Layout | list[_KeysAndValues | None],
     ) -> mx.array:
-        """The hidden state [1, replies, size] at the last row of each reply"""
+        """The hidden state [1, replies, size] at the last row of each reply. `what`: which rows are
+        whose, of those that stay; or the rows of the guesses before this one"""
         layer = self._head.layers[0]
         mixed, streams, gates = rows.mix(layer.attn_hyper_connection, x)
-        branch = rows.attention(layer.self_attn, mixed, layout, caches, only_lasts=True)
-        if layout.rows > len(caches):
-            lasts = mx.array(layout.lasts())
-            streams, gates = streams[:, lasts], gates[:, lasts]
+        if isinstance(what, Layout):
+            branch = rows.attention(
+                layer.self_attn, mixed, what, caches, only_lasts=True
+            )
+            if what.rows > len(caches):
+                lasts = mx.array(what.lasts())
+                streams, gates = streams[:, lasts], gates[:, lasts]
+        else:
+            branch = self._attend_beside(mixed, caches, what)
         mixed, streams, gates = rows.mix(
             layer.mlp_hyper_connection, streams, (branch, gates)
         )
         return _inject(streams, rows.experts(layer.mlp, mixed), gates)
+
+    def _attend_beside(
+        self,
+        x: mx.array,
+        caches: Sequence[DraftRows],
+        own: list[_KeysAndValues | None],
+    ) -> mx.array:
+        """The attention for a further guess of each reply, [1, replies, size]: it reads what is in
+        `caches`, and the guesses before it, which it joins (`own`).
+
+        These rows are thrown away after the round. In the cache they would cost a copy of all its
+        rows each time: MLX writes into a buffer in place only if no work on the GPU still reads it,
+        and the guess before does. At 200,000 tokens that was 0.9 GB and 4 ms a round."""
+        net = self._head.layers[0].self_attn
+        indexer, count = net.indexer, len(caches)
+        heads, kv_heads = net.num_attention_heads, net.num_key_value_heads
+        before = 0 if own[0] is None else own[0][0].shape[2]
+        places = [cache.offset + before for cache in caches]
+        at = places[0] if count == 1 else mx.array(places, dtype=mx.int32)
+
+        def rotated(parts: mx.array) -> mx.array:
+            """[1, replies, heads, size] as [replies, heads, 1, size]"""
+            return net.rotary_emb.rotate(parts.transpose(1, 2, 0, 3), at)
+
+        queries, gate = mx.split(
+            rows.project(net.q_proj, x).reshape(1, count, heads, -1), 2, axis=-1
+        )
+        queries = rotated(net.q_norm(queries))
+        keys = rows.project(net.k_proj, x).reshape(1, count, kv_heads, -1)
+        keys = rotated(net.k_norm(keys))
+        values = rows.project(net.v_proj, x).reshape(1, count, kv_heads, -1)
+        values = values.transpose(1, 2, 0, 3)
+        asked = rows.project(indexer.index_qk_proj, x).reshape(
+            1, count, indexer.n_heads + indexer.kv_heads, indexer.head_dim
+        )[:, :, : indexer.n_heads]
+        asked = rotated(indexer.q_layernorm(asked))
+
+        outs: list[mx.array] = []
+        for n, cache in enumerate(caches):
+            one = slice(n, n + 1)
+            mine = (keys[one], values[one])
+            if (known := own[n]) is not None:
+                mine = _joined(known, mine)
+            own[n] = mine
+            # The rows of a block that isn't complete yet are always among these
+            found = select_rows(
+                asked[one],
+                cache.history.pooled,
+                cache.offset - 1,
+                ratio=indexer.compress_ratio,
+                topk=indexer.block_topk,
+            )
+            theirs = (
+                cache.keys_and_values() if found is None else cache.take(found.rows)
+            )
+            outs.append(
+                mx.fast.scaled_dot_product_attention(
+                    queries[one], *_joined(theirs, mine), scale=net.scale
+                )
+            )
+        out = outs[0] if count == 1 else mx.concatenate(outs, axis=0)
+        out = out.transpose(2, 0, 1, 3).reshape(1, count, -1)
+        out = _gated_output(out, gate.reshape(1, count, -1))
+        return rows.project(net.o_proj, out)
 
     def _choose(self, hidden: mx.array) -> tuple[mx.array, mx.array]:
         final = rows.mix_down(self._head.hyper_connection_mixer, hidden)
@@ -247,6 +327,13 @@ class DraftHead:
             (_, common), (marks, _) = self._places
             best = mx.where(best < common, best, best + (marks - common))
         return best, chance
+
+
+def _joined(some: _KeysAndValues, more: _KeysAndValues) -> _KeysAndValues:
+    return (
+        mx.concatenate([some[0], more[0]], axis=2),
+        mx.concatenate([some[1], more[1]], axis=2),
+    )
 
 
 def _input_of(site: Qwen4GatedResidual, streams: mx.array) -> mx.array:

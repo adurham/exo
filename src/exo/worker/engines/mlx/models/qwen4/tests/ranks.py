@@ -244,6 +244,8 @@ class Record:
     rows: list[int] = field(default_factory=list)
     # Of all replies the steps, the drafted tokens that were checked, and the right ones
     drafts: tuple[int, int, int] = (0, 0, 0)
+    # What the client is told of its reply: tokens, and the drafted ones that it has and hasn't
+    usage: dict[str, tuple[int, int, int]] = field(default_factory=dict)
 
 
 def _tokenizer() -> Any:
@@ -423,6 +425,13 @@ class _Lane:
                         continue
                     assert hasattr(result, "token_id"), f"{name}: {result}"
                     record.answers.setdefault(name, []).append(result.token_id)
+                    if (usage := result.usage) is not None:
+                        more = usage.completion_tokens_details
+                        record.usage[name] = (
+                            usage.completion_tokens,
+                            more.accepted_prediction_tokens,
+                            more.rejected_prediction_tokens,
+                        )
                     if isinstance(result, TokenChunk) and result.logprob is not None:
                         likeliest = [it.logprob for it in result.top_logprobs or ()]
                         record.logprobs.setdefault(name, []).append(
@@ -614,20 +623,28 @@ def _with_drafts(wrong: int) -> None:
         def _append(self, cache: Any, fused: mx.array) -> None:
             cache.append(fused[:, None], fused[:, None, :, :1])
 
-        def _layer(self, x: mx.array, layout: Any, caches: Any) -> mx.array:
-            is_own = x.shape[-1] == 2
+        def _layer(self, x: mx.array, caches: Any, what: Any) -> mx.array:
+            # `what`: whose the rows are; or for each reply the guesses before this one
+            is_own = isinstance(what, list)
+            spans = [(n, n + 1) for n in range(len(caches))]
             self._history, said = [], []
-            for cache, (start, stop) in zip(caches, layout.spans(), strict=True):
+            for n, (cache, (start, stop)) in enumerate(
+                zip(caches, spans if is_own else what.spans(), strict=True)
+            ):
+                guessed = mx.zeros((1, 0))
                 if is_own:
-                    size = cache.history.kv[0].shape[-1]
-                    x_ = mx.concatenate(
-                        [x[:, start:stop, :1], mx.zeros((1, 1, size - 1))], axis=-1
-                    )
+                    token = x[:, start:stop, 0]
+                    before = guessed if what[n] is None else what[n][0]
+                    guessed = mx.concatenate([before, token], axis=1)
+                    what[n] = (guessed, guessed)
                 else:
-                    x_ = x[:, start:stop]
-                self._append(cache, x_)
+                    self._append(cache, x[:, start:stop])
                 rows = np.array(cache.keys_and_values()[0][0, 0])
-                tokens = (cache.first, *(int(it) for it in rows[:, 0]))
+                tokens = (
+                    cache.first,
+                    *(int(it) for it in rows[:, 0]),
+                    *(int(it) for it in np.array(guessed)[0]),
+                )
                 if not is_own:
                     # The last one's is the one before `tokens[-1]`
                     right = self.after(tokens[:-1])[1]
