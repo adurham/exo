@@ -3,6 +3,8 @@ import json
 import os
 import time
 import uuid
+from collections import Counter
+from collections.abc import Iterable
 from dataclasses import dataclass, field
 from typing import TYPE_CHECKING, Any, Callable, Generator, Literal, cast
 
@@ -750,6 +752,14 @@ class _PendingInterleavedPrefill:
         return int(total) - int(getattr(self.driver, "processed", 0))
 
 
+def _tokens_each(uids: Iterable[int]) -> float:
+    """How many tokens a reply has got in this step, on average (adurham fork). `uids`: whose each
+    token is. Between two chunks of a new prompt the others get as many tokens with drafts as
+    without: in half the steps where the guesses are good, and in more where they aren't."""
+    counts = Counter(uids)
+    return max(1.0, counts.total() / len(counts)) if counts else 1.0
+
+
 @dataclass
 class _EngineTask:
     uid: int
@@ -930,8 +940,9 @@ class ExoBatchGenerator:
         init=False, default_factory=list
     )
     # Decode steps since the last prefill chunk was advanced (the
-    # decode_steps_per_chunk budget in request_priority.choose_chunk_budget).
-    _interleave_decode_steps: int = field(init=False, default=0)
+    # decode_steps_per_chunk budget in request_priority.choose_chunk_budget). A step with
+    # drafts counts as one for each token that a reply has got in it (_tokens_each)
+    _interleave_decode_steps: float = field(init=False, default=0)
 
     def __post_init__(self) -> None:
         use_speculative = os.environ.get("EXO_SPECULATIVE", "0") == "1"
@@ -2548,7 +2559,7 @@ class ExoBatchGenerator:
             request_class_of(state.task_params) for state in self._active_tasks.values()
         ]
 
-    def _advance_interleaved_prefill(self) -> None:
+    def _advance_interleaved_prefill(self, tokens_each: float = 1) -> None:
         """Advance one chunk of the highest-priority pending prefill when its
         decode budget is due.  Called once per ExoBatchGenerator.step() after
         the decode step: every ``EXO_DECODE_PER_PREFILL`` decode steps (or
@@ -2568,7 +2579,7 @@ class ExoBatchGenerator:
             active_decoders=len(decoder_classes),
             protect_decode=protect_decode_for(decoder_classes),
         )
-        self._interleave_decode_steps += 1
+        self._interleave_decode_steps += tokens_each
         if self._interleave_decode_steps < decode_steps:
             return
         idx = pick_pending_prefill(self._pending_prefills, time.monotonic())
@@ -5476,7 +5487,9 @@ class ExoBatchGenerator:
         # fork's MLX_VLM_DECODE_PER_PREFILL=16 / PREFILL_CAP_ACTIVE=512
         # pattern), keeping live streams' inter-token gap well under 1 s.
         if getattr(self, "_pending_prefills", None):
-            self._advance_interleaved_prefill()
+            self._advance_interleaved_prefill(
+                1 if self._drafted is None else _tokens_each(uid for uid, _ in results)
+            )
 
         return results
 

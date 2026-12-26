@@ -20,6 +20,7 @@ import pytest
 from exo.worker.engines.mlx.generator.batch_generate import (
     ExoBatchGenerator,
     _PendingInterleavedPrefill,
+    _tokens_each,
 )
 from exo.worker.engines.mlx.generator.generate import PrefillCancelled
 
@@ -122,6 +123,26 @@ def test_interactive_decoder_gets_16_decodes_per_512_chunk() -> None:
     assert driver.calls == [512, 512]
     assert finalized == [(42.0, 7, [])]
     assert gen._pending_prefills == []
+
+
+def test_a_step_with_drafts_counts_for_the_tokens_it_brings() -> None:
+    """16 tokens for those who are written, however many steps they take (adurham fork)"""
+    gen = _bare_generator()
+    gen._active_tasks = {1: _task("interactive", True)}
+    driver = _FakeDriver(finish_after=9)
+    gen._pending_prefills = [_entry(7, driver)[0]]
+
+    for uids in ([1, 1, 1], [1, 1, 1, 1], [1], [1, 1, 1, 1], [1, 1, 1]):
+        gen._advance_interleaved_prefill(_tokens_each(uids))
+    assert driver.calls == []
+    gen._advance_interleaved_prefill(_tokens_each([1]))
+    assert driver.calls == [512]
+
+
+def test_what_a_step_brought_is_counted_for_each_reply() -> None:
+    assert _tokens_each([]) == 1
+    assert _tokens_each([3, 5]) == 1
+    assert _tokens_each([3, 3, 3, 5]) == 2
 
 
 def test_background_only_decoders_get_4_decodes_and_full_chunk() -> None:
