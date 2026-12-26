@@ -18,22 +18,26 @@ from mlx_lm.models.qwen4_moe import Model as Qwen4MoeModel
 from mlx_lm.models.qwen4_moe import Qwen4GatedResidual, Qwen4Model, Qwen4TextModel
 
 from exo.worker.engines.mlx.generator.awake import Awake, keep_busy
-from exo.worker.engines.mlx.generator.drafting import News, Writer, Written
+from exo.worker.engines.mlx.generator.drafting import News, Unread, Writer, Written
 from exo.worker.engines.mlx.generator.turns import split_by_layers
 from exo.worker.engines.mlx.models.qwen4 import draft, rows
-from exo.worker.engines.mlx.models.qwen4.draft import DraftHead, LastCache
+from exo.worker.engines.mlx.models.qwen4.draft import (
+    DraftHead,
+    DraftRows,
+    LastCache,
+)
 from exo.worker.engines.mlx.models.qwen4.exchanges import What
 from exo.worker.engines.mlx.models.qwen4.pipeline import Stage, StagedTextModel
 from exo.worker.engines.mlx.patches.opt_batch_gen import uncut_command_buffers
 
-# How many tokens it may guess for each reply and step, 0 to 3. 0: replies are written one token a
-# step, but still so that nobody's depend on who is written beside him
+# How many tokens the head may guess for each reply and step: 1 to 3. 0, or not set: none of this is
+# used. (EXO_SPECULATIVE, for the drafts of other models, says nothing about these)
 DRAFTS: Final = "EXO_QWEN4_DRAFTS"
 MOST: Final = 3
 
 
 def drafts() -> int:
-    return min(MOST, max(0, int(os.environ.get(DRAFTS, str(MOST)))))
+    return min(MOST, max(0, int(os.environ.get(DRAFTS, "0"))))
 
 
 # --- Prompts, which the head reads, too
@@ -48,6 +52,12 @@ def head_rows(cache: Sequence[Any] | None) -> LastCache | None:
     return None
 
 
+def _tie(last: LastCache) -> None:
+    """Whoever has the model's rows computed gets the head's, too"""
+    kv = cast(list[mx.array], last.history.kv)
+    kv[0] = mx.depends(kv[0], last.draft.arrays())
+
+
 def read_prompt(
     head: DraftHead, hidden: mx.array, tokens: mx.array, cache: Sequence[Any] | None
 ) -> None:
@@ -56,9 +66,7 @@ def read_prompt(
     if last is None:
         return
     head.read(last.draft, hidden, tokens)
-    # Whoever has the model's rows computed gets the head's, too
-    kv = cast(list[mx.array], last.history.kv)
-    kv[0] = mx.depends(kv[0], last.draft.arrays())
+    _tie(last)
 
 
 def _with_last(caches: list[Any]) -> list[Any]:
@@ -110,28 +118,56 @@ class _Model(Qwen4Model):
 # --- Writing
 
 
+def _marks(layers: int, first: int) -> list[int]:
+    """Behind which layers the GPU gets what there is. The very first one alone: it has something to
+    do then while the host looks up the n-grams for the layer `first`"""
+    every = qwen4_moe._EVAL_EVERY
+    return sorted({0, *range(first, layers, every)}) if every else []
+
+
 def _start(inner: Qwen4Model, tokens: Sequence[Sequence[int]]) -> mx.array:
     flat = mx.array([[token for own in tokens for token in own]], dtype=mx.int32)
     return mx.tile(inner.embed_tokens(flat), (1, 1, inner.args.hc_count))
 
 
-def _guess(head: DraftHead, news: Sequence[News], count: int) -> tuple[mx.array, mx.array]:
+def _pairs(own: DraftRows, parts: Sequence[Unread]) -> tuple[mx.array | None, list[int]]:
+    """Hidden states of the model, and the token behind each"""
+    known = [
+        (there, tokens)
+        for hidden, tokens in parts
+        if (there := own.open if hidden is None else hidden) is not None
+    ]
+    if not known:
+        return None, []
+    return (
+        mx.concatenate([hidden for hidden, _ in known], axis=1),
+        [token for _, tokens in known for token in tokens],
+    )
+
+
+def _guess(
+    head: DraftHead, news: Sequence[News], count: int
+) -> tuple[mx.array, mx.array]:
     found: list[draft.News] = []
     for it in news:
         own = cast(LastCache, it.cache[-1]).draft
-        parts = [
-            (own.open if hidden is None else hidden, tokens)
-            for hidden, tokens in it.parts
-        ]
-        known = [(hidden, tokens) for hidden, tokens in parts if hidden is not None]
-        found.append(
-            draft.News(
-                own,
-                mx.concatenate([hidden for hidden, _ in known], axis=1),
-                [token for _, tokens in known for token in tokens],
-            )
-        )
+        hidden, tokens = _pairs(own, it.parts)
+        assert hidden is not None, "a guess needs a token that the model has read"
+        found.append(draft.News(own, hidden, tokens))
     return head.guess(found, count)
+
+
+def _complete(
+    head: DraftHead | None, cache: list[Any], parts: Sequence[Unread], last: mx.array
+) -> None:
+    there = head_rows(cache)
+    if head is None or there is None:
+        return
+    hidden, tokens = _pairs(there.draft, parts)
+    if hidden is None:
+        hidden = last[:, :0]
+    head.complete(there.draft, hidden, mx.array([tokens], dtype=mx.int32), last)
+    _tie(there)
 
 
 @final
@@ -144,8 +180,15 @@ class WholeWriter:
         self._inner = cast(Qwen4Model, model.model)
         self._lm_head = cast(nn.Module, model.language_model.lm_head)
         self._head = head
-        first, every = self._inner.ple_idx, qwen4_moe._EVAL_EVERY
-        self._marks = range(first, len(self._inner.layers), every) if every else ()
+        self._marks = _marks(len(self._inner.layers), self._inner.ple_idx)
+
+    def start(self) -> None:
+        if self._head is None:
+            return
+        self.model.language_model.__class__ = _TextModel
+        self._inner.__class__ = _Model
+        cast(_Model, self._inner).head = self._head
+        self._inner.hyper_connection_mixer.__class__ = _Mixer
 
     def write(
         self, tokens: Sequence[Sequence[int]], caches: list[Any], *, on_both: bool
@@ -163,6 +206,11 @@ class WholeWriter:
     def tell(self, words: list[int] | None, count: int) -> list[int]:
         assert words is not None and len(words) == count
         return words
+
+    def complete(
+        self, cache: list[Any], parts: Sequence[Unread], last: mx.array
+    ) -> None:
+        _complete(self._head, cache, parts, last)
 
     def guess(self, news: Sequence[News], count: int) -> tuple[mx.array, mx.array]:
         assert self._head is not None
@@ -187,13 +235,15 @@ class HalfWriter:
         self._lm_head = cast(nn.Module, model.language_model.lm_head)
         self._head = head
         self.chooses = not self._stage.is_first
-        layers, every = len(self._stage.layers), qwen4_moe._EVAL_EVERY
-        # On the first node the GPU gets the very first layer alone, while the host looks up the
-        # n-grams for the second
         first = self._stage.ple_idx if self._stage.is_first else 0
-        self._marks = {0, *range(first, layers, every)} if every else set[int]()
+        self._marks = _marks(len(self._stage.layers), first)
         self._awake = Awake(is_first=self._stage.is_first)
         self._about = 0
+
+    def start(self) -> None:
+        if (head := self._head) is not None:
+            self.model.language_model.__class__ = _StagedTextModel
+            self._stage.reads = lambda *it: read_prompt(head, *it)
 
     def write(
         self, tokens: Sequence[Sequence[int]], caches: list[Any], *, on_both: bool
@@ -210,7 +260,7 @@ class HalfWriter:
                 _start(stage, tokens),
                 tokens,
                 caches,
-                marks=sorted(self._marks),
+                marks=self._marks,
             )
             exchanges.on_both(What.CUT, hidden, at_cut, stage.cut_dtype, self._about)
             if not on_both:
@@ -223,7 +273,7 @@ class HalfWriter:
             What.CUT, None, at_cut, stage.cut_dtype, self._about
         )
         hidden, went, parts = rows.run_layers(
-            stage.layers, came, tokens, caches, marks=sorted(self._marks), waits=True
+            stage.layers, came, tokens, caches, marks=self._marks, waits=True
         )
         final = rows.mix_down(stage.hyper_connection_mixer, hidden)
         if on_both:
@@ -247,6 +297,11 @@ class HalfWriter:
         exchanges.check(exchanges.count)
         return cast(list[int], both.tolist())
 
+    def complete(
+        self, cache: list[Any], parts: Sequence[Unread], last: mx.array
+    ) -> None:
+        _complete(self._head, cache, parts, last)
+
     def guess(self, news: Sequence[News], count: int) -> tuple[mx.array, mx.array]:
         assert self._head is not None
         return _guess(self._head, news, count)
@@ -264,25 +319,16 @@ class HalfWriter:
 # --- Which one
 
 
-def writer_for(model: nn.Module, directory: Path, count: int) -> tuple[Writer, bool]:
-    """How this Qwen4 writes replies, and whether this node has a head to guess with, if it needs
-    one. From now on its prompts are read for the head, too."""
+def writer_for(model: nn.Module, directory: Path) -> Writer | None:
+    """How this Qwen4 writes replies with drafts. None: this node has to guess, and there is no
+    head in the model's directory."""
     assert isinstance(model, Qwen4MoeModel)
     is_split = split_by_layers(model) is not None
-    needs_head = count > 0 and not (is_split and cast(Stage, model.model).is_first)
-    head = draft.load(directory, model) if needs_head else None
-    if head is not None:
-        mx.eval(head.parameters())
-        inner, text = model.model, model.language_model
-        if is_split:
-            text.__class__ = _StagedTextModel
-            cast(Stage, inner).reads = lambda *it: read_prompt(head, *it)
-        else:
-            text.__class__ = _TextModel
-            inner.__class__ = _Model
-            cast(_Model, inner).head = head
-            inner.hyper_connection_mixer.__class__ = _Mixer
-        size = sum(it.nbytes for it in head.parameters()) / 2**30
-        logger.info(f"Qwen4's draft head is loaded ({size:.1f} GiB)")
-    kind = HalfWriter if is_split else WholeWriter
-    return kind(model, head), head is not None or not needs_head
+    if is_split and cast(Stage, model.model).is_first:
+        return HalfWriter(model, None)
+    if (head := draft.load(directory, model)) is None:
+        return None
+    mx.eval(head.parameters())
+    size = sum(it.nbytes for it in head.parameters()) / 2**30
+    logger.info(f"Qwen4's draft head is loaded ({size:.1f} GiB)")
+    return HalfWriter(model, head) if is_split else WholeWriter(model, head)

@@ -242,10 +242,13 @@ def project(linear: nn.Module, x: mx.array) -> mx.array:
         return cast(mx.array, linear(x))
     if _has_kernel(linear, x):
         return _project_quantized(cast(nn.QuantizedLinear, linear), x)
-    if not isinstance(linear, nn.QuantizedLinear) and _on_gpu():
-        # With a gap between the rows: of rows that lie one behind the other MLX makes a matrix
+    if type(linear) is nn.Linear and "bias" not in linear and _on_gpu():
+        # As products of one row each, which takes a gap between the rows and weights with a batch
+        # dimension, too. Else MLX makes one matrix of the rows, and has another kernel for that:
+        # one in ten thousand of its results is another one in bfloat16
+        weight = linear.weight
         apart = mx.pad(x[0], [(0, 0), (0, 64)])[:, None, :size]
-        y = cast(mx.array, linear(apart))
+        y = apart @ mx.broadcast_to(weight.T, (rows, size, weight.shape[0]))
         return y.reshape(1, rows, -1)
     return mx.concatenate(
         [cast(mx.array, linear(x[:, r : r + 1])) for r in range(rows)], axis=1

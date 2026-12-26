@@ -348,8 +348,9 @@ def _allocate_and_validate_layers(
     # EXO_PP_LAYER_SPLIT overrides proportional allocation.
     # Format: "33,27" for a 2-node split giving R0=33 layers, R1=27 layers.
     # Use this to balance pipeline stages when one rank is consistently faster.
+    # adurham fork: a model that comes to a single node instead has nothing to split
     layer_split_override = os.environ.get("EXO_PP_LAYER_SPLIT", "")
-    if layer_split_override:
+    if layer_split_override and len(node_ids) > 1:
         layer_allocations = [int(x) for x in layer_split_override.split(",")]
         if len(layer_allocations) != len(node_ids):
             raise ValueError(

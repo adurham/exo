@@ -47,6 +47,11 @@ type Unread = tuple[mx.array | None, list[int]]
 _WORDS: Final = 3
 # As ExoBatchGenerator has it for a request without one
 _NO_SEED: Final = 42
+# What a row costs in a group that has fewer than the other one, and in one that has more
+_WITH_THE_OTHER: Final = 0.5
+_ALONE: Final = 1.5
+# So many parts of a step keep the GPU busy until the host has told the other node what it knows
+_FOR_NOW: Final = 3
 
 
 class Went(Protocol):
@@ -92,6 +97,10 @@ class Writer(Protocol):
     # Whether there is another node
     is_split: bool
 
+    def start(self) -> None:
+        """From now on prompts are read for the head, too"""
+        ...
+
     def write(
         self, tokens: Sequence[Sequence[int]], caches: list[Any], *, on_both: bool
     ) -> Written: ...
@@ -103,6 +112,13 @@ class Writer(Protocol):
     def guess(self, news: Sequence[News], count: int) -> tuple[mx.array, mx.array]:
         """The next `count` tokens of each reply [replies, count], and how likely the head finds
         each. Only on the node that chooses."""
+        ...
+
+    def complete(
+        self, cache: list[Any], parts: Sequence[Unread], last: mx.array
+    ) -> None:
+        """A reply is over. What the head hasn't seen of it, for the caches that it leaves, and
+        what it needs of the last token. Only on the node that chooses."""
         ...
 
     def scope(self) -> AbstractContextManager[object]:
@@ -223,31 +239,41 @@ class Costs:
 
     # A step with one row, and each more
     first: float = 13.0
-    row: float = 2.7
+    row: float = 2.8
     # Guessing, for one reply, and for each more
     guess: float = 3.0
-    guess_more: float = 0.85
+    guess_more: float = 0.6
 
-    def worth(self, chances: Sequence[Sequence[float]]) -> list[int]:
+    def worth(
+        self, chances: Sequence[Sequence[float]], beside: int | None = None
+    ) -> list[int]:
         """How many guesses of each reply to check, for the most tokens in a ms. `chances`: how
         likely each is right if those before it are. The likeliest first, for as long as one more
-        brings more tokens for the time of its row than the step does on average."""
+        brings more tokens for the time of its row than the step does on average.
+
+        `beside`: so many rows has the step of the other group, which the other node computes at the
+        same time. The one with fewer rows waits for the one with more, so up to there a row costs
+        less, and beyond it more: both groups get about as many. (Not nothing and twice as much, or
+        they follow each other wherever one of them goes. Tried out with 900 real guesses.)"""
         found: list[tuple[float, int, int]] = []
         for reply, own in enumerate(chances):
             chance = 1.0
             for n, it in enumerate(own):
                 chance *= it
                 found.append((chance, n, reply))
+        # Of one reply each comes behind those that it needs
         found.sort(key=lambda it: (-it[0], it[1]))
         checked = [0] * len(chances)
-        tokens, more = float(len(chances)), len(chances) - 1
-        took = self.first + self.guess + more * (self.row + self.guess_more)
-        for chance, n, reply in found:
-            if chance * took <= self.row * tokens:
+        tokens, rows = float(len(chances)), len(chances)
+        took = self.first + self.guess + (rows - 1) * (self.row + self.guess_more)
+        for chance, _, reply in found:
+            price = self.row
+            if beside is not None:
+                price *= _WITH_THE_OTHER if rows < beside else _ALONE
+            if chance * took <= price * tokens:
                 break
-            if n == checked[reply]:
-                tokens, took = tokens + chance, took + self.row
-                checked[reply] += 1
+            tokens, took, rows = tokens + chance, took + self.row, rows + 1
+            checked[reply] += 1
         return checked
 
 
@@ -276,7 +302,7 @@ class _Flight:
     written: Written
     chosen: mx.array | None = None
     logprobs: mx.array | None = None
-    is_launched: bool = False
+    launched: int = 0
 
     def spans(self) -> list[tuple[int, int]]:
         spans: list[tuple[int, int]] = []
@@ -286,14 +312,14 @@ class _Flight:
             at += len(own)
         return spans
 
-    def launch(self) -> None:
-        if self.is_launched:
-            return
-        self.is_launched = True
-        for part in self.written.parts:
+    def launch(self, parts: int | None = None) -> None:
+        """Gives it to the GPU, or only its first parts: that alone takes the host some ms"""
+        last = [it for it in (self.chosen, self.written.hidden) if it is not None]
+        every = [*self.written.parts, last]
+        stop = len(every) if parts is None else min(parts, len(every) - 1)
+        for part in every[self.launched : stop]:
             mx.async_eval(part)
-        rest = (self.chosen, self.written.hidden)
-        mx.async_eval([it for it in rest if it is not None])
+        self.launched = max(self.launched, stop)
 
 
 @final
@@ -370,6 +396,8 @@ class Group:
                 other.launch()
             return
         news, plans = self._news(flight, alive, others)
+        for other in others:
+            other.launch()
         spans, taken = flight.spans(), [1] * len(flight.replies)
         over: dict[int, GenerationBatch.Response] = {}
         for n, tokens, guesses in zip(alive, news, plans, strict=True):
@@ -405,6 +433,16 @@ class Group:
         flight.written.went.settle(taken)
         for n, response in over.items():
             response.prompt_cache = [cache.extract(n) for cache in self.caches]
+            if flight.written.hidden is not None:
+                # Its last token was a guess, and there may have been others behind it
+                *before, (hidden, tokens) = flight.replies[n].unread
+                assert hidden is not None
+                count, stop = taken[n] - 1, spans[n][0] + taken[n]
+                self._writer.complete(
+                    response.prompt_cache,
+                    [*before, (hidden[:, :count], tokens[:count])],
+                    flight.written.hidden[:, stop - 1 : stop],
+                )
         stay = [n for n in alive if n not in over]
         self.replies = [flight.replies[n] for n in stay]
         if len(stay) < len(flight.replies):
@@ -459,13 +497,11 @@ class Group:
                     own = [it.rows[n] for it in self.caches if hasattr(it, "rows")]
                     batch.append(News(own, reply.unread))
         if not asked:
-            for other in others:
-                other.launch()
             return guesses
         best, likely = self._writer.guess(batch, self._most)
         mx.async_eval(best, likely)
         for other in others:
-            other.launch()
+            other.launch(_FOR_NOW)
         mx.eval(best, likely)
         chances = [
             own[: reply.max_tokens - reply.count - len(news[at]) - 1]
@@ -473,7 +509,8 @@ class Group:
                 asked, cast(list[list[float]], likely.tolist()), strict=True
             )
         ]
-        counts = self._costs.worth(chances)
+        beside = max((it.rows() for it in others), default=0)
+        counts = self._costs.worth(chances, beside or None)
         for (at, reply), own, count in zip(
             asked, cast(list[list[int]], best.tolist()), counts, strict=True
         ):
@@ -483,9 +520,13 @@ class Group:
 
     # --- The start of the next one
 
-    def launch(self) -> None:
+    def launch(self, parts: int | None = None) -> None:
         if self.flight is not None:
-            self.flight.launch()
+            self.flight.launch(parts)
+
+    def rows(self) -> int:
+        """Of the step that is on its way"""
+        return 0 if self.flight is None else sum(map(len, self.flight.tokens))
 
     def take_off(self, *, waits: bool = False) -> list[GenerationBatch.Response]:
         """Starts the next step. Returns the responses to the last one. `waits`: it is launched only
@@ -514,9 +555,15 @@ class Group:
         self.flight = flight
         if on_both or not waits:
             flight.launch()
-        for n, reply in enumerate(replies):
-            if reply.ends is not None:
-                reply.ends.prompt_cache = written.went.extract(n, 1)
+        for n, (start, _) in enumerate(flight.spans()):
+            if (response := replies[n].ends) is not None:
+                response.prompt_cache = written.went.extract(n, 1)
+                if written.hidden is not None:
+                    self._writer.complete(
+                        response.prompt_cache,
+                        replies[n].unread,
+                        written.hidden[:, start : start + 1],
+                    )
         self.replies = [it for it in replies if it.ends is None]
         return responses
 

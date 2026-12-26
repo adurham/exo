@@ -13,6 +13,7 @@ from exo.worker.engines.mlx.models.qwen4.tests.ranks import (
     THINK,
     THOUGHT,
     VOCAB,
+    WRONG,
     Ask,
     Cancel,
     Forget,
@@ -37,16 +38,27 @@ ENVIRONMENT = {
 
 
 # None: each layer is split. Else the first layer of the second rank, of 4, and in how many
-# groups the replies take turns on the two ranks
-KINDS = {"tensor": None, "layers": (2, 1), "layers-in-turns": (2, 2)}
+# groups the replies take turns on the two ranks. With drafts: how many are wrong, in percent
+KINDS = {
+    "tensor": (None, 1, None),
+    "layers": (2, 1, None),
+    "layers-in-turns": (2, 2, None),
+    "layers-with-drafts": (2, 1, 25),
+    "layers-in-turns-with-drafts": (2, 2, 25),
+}
+
+
+def _drafts(wrong: int) -> dict[str, str]:
+    return {"EXO_QWEN4_DRAFTS": "3", WRONG: str(wrong)}
 
 
 @pytest.fixture(scope="module", params=KINDS)
 def split_up(request: pytest.FixtureRequest) -> Callable[..., Ranks]:
     """Makes a pair of ranks of the one kind"""
-    kind = cast(str, request.param)
-    cut, groups = KINDS[kind] or (None, 1)
+    cut, groups, wrong = KINDS[cast(str, request.param)]
     environment = ENVIRONMENT | {"EXO_PP_GROUPS": str(groups)}
+    if wrong is not None:
+        environment |= _drafts(wrong)
 
     def make(**more: str) -> Ranks:
         return Ranks(2, environment | more, cut)
@@ -163,9 +175,10 @@ def test_others_go_on_while_a_long_prompt_is_read(pair: Ranks, alone: Ranks) -> 
     split = _in_step(pair.run(script))
     (whole,) = alone.run(script)
     assert split.answers == whole.answers
-    # An answer has a token in every step, and a short prompt doesn't wait for the long one
+    # An answer has a token in every step, or some, and a short prompt doesn't wait for the long one
     chat = len(split.answers["chat"])
-    assert split.last_step["chat"] - split.first_step["chat"] == chat - 1 > 50
+    steps = split.last_step["chat"] - split.first_step["chat"]
+    assert 50 < chat - 1 == steps + split.drafts[2] if not split.drafts[0] else steps < chat
     assert split.first_step["short"] < split.first_step["long"]
 
 

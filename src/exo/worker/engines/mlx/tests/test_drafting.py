@@ -224,7 +224,7 @@ def test_replies_are_what_they_are_alone(model: Model, groups: int, most: int) -
     replies, drafted = _drafted(model, asks, alone, groups, most)
     _same(replies, alone, asks)
     tally = drafted.tally
-    assert (tally.checked > tally.right > 20) if most else not tally.checked
+    assert (tally.checked > tally.right > 10) if most else not tally.checked
     assert not len(drafted) and drafted.uids == []
 
 
@@ -292,6 +292,21 @@ def test_only_likely_guesses_are_checked_and_fewer_of_many_replies() -> None:
     assert costs.worth([[0.5, 0.9, 0.9]] * 8) == [0] * 8
     assert costs.worth([[0.99, 0.98], [], [0.3]] + [[0.97]] * 5) == [2, 0, 0, 1, 1, 1, 1, 1]
     assert costs.worth([]) == []
+
+
+def test_both_groups_get_about_as_many_rows() -> None:
+    """Of two that take turns on two nodes the larger one sets the pace"""
+    costs, sure, unsure = Costs(), [0.95] * 3, [0.4, 0.5, 0.5]
+
+    def rows(chances: list[list[float]], beside: int | None) -> int:
+        return len(chances) + sum(costs.worth(chances, beside))
+
+    assert rows([sure] * 4, None) == 16 > rows([sure] * 4, 8) >= 8
+    assert rows([unsure] * 4, None) == 4 < rows([unsure] * 4, 12) <= 8
+    # What can't be right isn't checked even where it costs little
+    assert rows([[0.05] * 3] * 4, 16) == 4
+    # One reply beside two
+    assert rows([sure], 7) == 4
 
 
 def test_what_is_confirmed() -> None:

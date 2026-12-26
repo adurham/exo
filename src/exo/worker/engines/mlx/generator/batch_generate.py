@@ -82,7 +82,7 @@ from exo.worker.engines.mlx.models.registry import keeps_think_tags, model_type_
 from exo.worker.engines.mlx.patches.opt_batch_gen import WRITES_DRAFTED, ShowsLogprobs
 from exo.worker.engines.mlx.phase_marks import runner_phase_marks
 from exo.worker.engines.mlx.sampling import card_sampling_values, resolve_sampling
-
+from exo.worker.engines.mlx.speculative.qwen4_mtp import is_qwen4_moe_model
 from exo.worker.engines.mlx.types import KVCacheType, Model
 from exo.worker.engines.mlx.utils_mlx import (
     detect_thinking_prompt_suffix,
@@ -1003,15 +1003,37 @@ class ExoBatchGenerator:
                         stop_tokens=stop_tokens_seq,
                         prefill_step_size=prefill_step_size,
                     )
-                elif isinstance(self.model, Qwen4MoeModel):
-                    # adurham fork: with the draft head in its own checkpoint, whole or
-                    # split by layers (generator/drafting.py)
-                    self._mlx_gen = MlxBatchGenerator(
-                        model=self.model,
-                        stop_tokens=stop_tokens_seq,
-                        prefill_step_size=prefill_step_size,
+                elif is_qwen4_moe_model(self.model):
+                    # Qwen4-MoE native hyper-connection MTP drafter. The
+                    # drafter weights live in a separate extracted folder
+                    # (EXO_QWEN4_DRAFT_MODEL); EXO_SPECULATIVE stays the master
+                    # switch, and group.size() > 1 falls back to plain decode.
+                    from exo.worker.engines.mlx.speculative.qwen4_mtp import (
+                        build_qwen4_mtp_generator,
                     )
-                    self._write_drafted()
+
+                    qwen4_gen = None
+                    try:
+                        qwen4_gen = build_qwen4_mtp_generator(
+                            self.model,
+                            model_id=getattr(self, "model_id", None),
+                            group=getattr(self, "group", None),
+                            stop_tokens=stop_tokens_seq,
+                            prefill_step_size=prefill_step_size,
+                        )
+                    except Exception as e:
+                        logger.warning(
+                            f"Failed to init Qwen4 MTP speculative: {e}. Falling back."
+                        )
+                    self._mlx_gen = (
+                        qwen4_gen
+                        if qwen4_gen is not None
+                        else MlxBatchGenerator(
+                            model=self.model,
+                            stop_tokens=stop_tokens_seq,
+                            prefill_step_size=prefill_step_size,
+                        )
+                    )
                 else:
                     # Qwen3.5-style path: separate MTP weights file.
                     from exo.worker.engines.mlx.speculative.mtp_batch_generator import (
@@ -1070,6 +1092,8 @@ class ExoBatchGenerator:
                 prefill_step_size=prefill_step_size,
             )
 
+        if isinstance(self.model, Qwen4MoeModel):
+            self._write_drafted(stop_tokens_seq, prefill_step_size)
         # adurham fork: the replies of a model split by layers in groups that take turns
         groups = groups_of(self.model)
         if self._drafted is not None:
@@ -1773,34 +1797,47 @@ class ExoBatchGenerator:
             pass
         return None
 
-    def _write_drafted(self) -> None:
-        """adurham fork: Qwen4's replies with the guesses of its own draft head. Both nodes of a
-        model that is split by layers do that, or neither. Tensor parallel ranks don't."""
+    def _write_drafted(
+        self, stop_tokens: list[list[int]] | None, prefill_step_size: int
+    ) -> None:
+        """adurham fork: Qwen4's replies with the guesses of its own draft head, if
+        EXO_QWEN4_DRAFTS says so. Both nodes of a model that is split by layers do that, or
+        neither. Tensor parallel ranks don't."""
         from exo.download.download_utils import build_model_path
         from exo.shared.types.common import ModelId
         from exo.worker.engines.mlx.models.qwen4.writer import drafts, writer_for
+        from exo.worker.engines.mlx.patches.opt_batch_gen import apply_batch_gen_patch
 
+        most = drafts()
+        if not most:
+            return
         is_split = split_by_layers(self.model) is not None
         if not is_split and self.group is not None and self.group.size() > 1:
-            logger.info("no drafts: Qwen4's layers are split over ranks one by one")
+            logger.warning("no drafts: every layer of this Qwen4 is split over the nodes")
             return
         writer: Writer | None = None
         try:
-            directory = build_model_path(ModelId(self.model_id))
-            found, has_head = writer_for(self.model, directory, drafts())
-            writer = found if has_head else None
+            writer = writer_for(self.model, build_model_path(ModelId(self.model_id)))
         except Exception as error:  # noqa: BLE001
             logger.opt(exception=error).warning("Qwen4's draft head can't be used")
         if mx_any(writer is None, get_coord_group(self.group) if is_split else None):
             logger.warning("Qwen4's replies are written without drafts")
             return
         assert writer is not None
+        # With EXO_SPECULATIVE=1, which is for the drafts of other models, they aren't there yet
+        apply_batch_gen_patch()
+        writer.start()
         groups = groups_of(self.model)
-        self._drafted = Drafted(writer, groups, drafts())
+        self._drafted = Drafted(writer, groups, most)
         setattr(self.model, WRITES_DRAFTED, True)
+        self._mlx_gen = MlxBatchGenerator(
+            model=self.model,
+            stop_tokens=stop_tokens,
+            prefill_step_size=prefill_step_size,
+        )
         self._mlx_gen._generation_batch = self._drafted
         logger.info(
-            f"replies are written with up to {drafts()} drafted tokens a step"
+            f"replies are written with up to {most} drafted tokens a step"
             + (f", in {groups} groups that take turns" if groups > 1 else "")
         )
 
@@ -2675,7 +2712,7 @@ class ExoBatchGenerator:
                 top_k=_resolved["top_k"],
                 min_p=_resolved["min_p"],
             )
-            if task_params.seed is not None:
+            if self._drafted is not None and task_params.seed is not None:
                 sampler = Seeded(sampler, task_params.seed)
             if task_params.logprobs:
                 sampler = ShowsLogprobs(sampler)
@@ -3581,7 +3618,7 @@ class ExoBatchGenerator:
                 top_k=_resolved["top_k"],
                 min_p=_resolved["min_p"],
             )
-            if task_params.seed is not None:
+            if self._drafted is not None and task_params.seed is not None:
                 sampler = Seeded(sampler, task_params.seed)
             if task_params.logprobs:
                 sampler = ShowsLogprobs(sampler)

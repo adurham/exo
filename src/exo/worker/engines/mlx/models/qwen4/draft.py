@@ -46,20 +46,37 @@ _MARKS: Final = 512
 
 @final
 class DraftRows(QSAKVCache):
-    """The rows of the draft head's attention, for one reply"""
+    """The rows of the draft head's attention, for one reply: of each token but the first one"""
 
     def __init__(self) -> None:
         super().__init__()
-        # The model's hidden state [1, 1, size] at its last token, if the next one wasn't known
-        self.open: mx.array | None = None
+        # The model's hidden state [1, 1, size] at the last token of each part of the prompt, and
+        # how many rows there were then. The next token makes a row of it. Prompts are cut where a
+        # part ended (what the linear attention had there is kept), and go on from there
+        self.ends: tuple[tuple[int, mx.array], ...] = ()
+
+    @property
+    def open(self) -> mx.array | None:
+        """The hidden state at the last token, whose row waits for the next one"""
+        return next((it for rows, it in self.ends if rows == self.offset), None)
+
+    def end(self, hidden: mx.array) -> None:
+        """All tokens but the last one have a row. `hidden`: of that one"""
+        before = (it for it in self.ends if it[0] < self.offset)
+        self.ends = (*before, (self.offset, mx.contiguous(hidden)))
 
     def trim(self, n: int) -> int:
-        if n > 0:
-            self.open = None
-        return super().trim(n)
+        n = super().trim(n)
+        self.ends = tuple(it for it in self.ends if it[0] <= self.offset)
+        return n
 
     def arrays(self) -> list[mx.array]:
-        return self.history.arrays() + ([] if self.open is None else [self.open])
+        """What has been written last hangs on these"""
+        return self.history.arrays() + [it for _, it in self.ends[-1:]]
+
+    @property
+    def nbytes(self) -> int:
+        return super().nbytes + sum(it.nbytes for _, it in self.ends)
 
 
 @final
@@ -80,8 +97,12 @@ class LastCache(QSAKVCache):
         self.draft = cast(DraftRows, cast(LastCache, other).draft.share())
 
     def trim(self, n: int) -> int:
-        self.draft.trim(min(n, self.draft.offset))
-        return super().trim(n)
+        n = super().trim(n)
+        if self.offset:
+            self.draft.trim(n)
+        else:
+            self.draft = DraftRows()
+        return n
 
     @property
     def nbytes(self) -> int:
@@ -143,11 +164,20 @@ class DraftHead:
     def read(self, cache: DraftRows, hidden: mx.array, tokens: mx.array) -> None:
         """A part of a prompt: the model's hidden states [1, rows, size] at `tokens` [1, rows]"""
         behind, before = tokens[:, 1:], hidden[:, :-1]
-        if cache.open is not None:
-            behind, before = tokens, mx.concatenate([cache.open, before], axis=1)
+        if (known := cache.open) is not None:
+            behind, before = tokens, mx.concatenate([known, before], axis=1)
         if behind.shape[1]:
             self._append(cache, self._fuse(behind, before))
-        cache.open = mx.contiguous(hidden[:, -1:])
+        cache.end(hidden[:, -1:])
+
+    def complete(
+        self, cache: DraftRows, hidden: mx.array, tokens: mx.array, last: mx.array
+    ) -> None:
+        """A reply is over: the pairs of `hidden` and `tokens` that nobody has guessed from, and
+        the hidden state at the last token"""
+        if tokens.shape[1]:
+            self._append(cache, self._fuse(tokens, hidden))
+        cache.end(last)
 
     def _append(self, cache: DraftRows, fused: mx.array) -> None:
         """Pairs that nobody guesses from: only the rows of the attention are made of them"""
@@ -170,15 +200,16 @@ class DraftHead:
         each of them"""
         layout = Layout(tuple(len(it.tokens) for it in news))
         caches = [it.cache for it in news]
-        for cache in caches:
-            cache.open = None
         tokens = mx.array([[token for it in news for token in it.tokens]])
         hidden = mx.concatenate([it.hidden for it in news], axis=1)
         chosen: list[mx.array] = []
         likely: list[mx.array] = []
-        for _ in range(count):
+        for n in range(count):
             hidden = self._layer(self._fuse(tokens, hidden), layout, caches)
             best, chance = self._choose(hidden)
+            if n + 1 < count:
+                # The GPU makes this one while Python builds the next
+                mx.async_eval(best, chance, hidden)
             chosen.append(best)
             likely.append(chance)
             tokens, layout = best[None], Layout((1,) * len(caches))

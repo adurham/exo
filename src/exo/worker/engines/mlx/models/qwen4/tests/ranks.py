@@ -15,6 +15,7 @@ import socket
 import tempfile
 import time
 import traceback
+import zlib
 from collections.abc import Callable, Mapping, Sequence
 from dataclasses import dataclass, field
 from pathlib import Path
@@ -239,6 +240,8 @@ class Record:
     forgot: int = 0
     # The rows in each step's batch: with different ones the ranks' sums can't match
     rows: list[int] = field(default_factory=list)
+    # Of all replies the steps, the drafted tokens that were checked, and the right ones
+    drafts: tuple[int, int, int] = (0, 0, 0)
 
 
 def _tokenizer() -> Any:
@@ -434,6 +437,10 @@ class _Lane:
             for module, name, value in undo:
                 setattr(module, name, value)
         record.steps, record.forgot, record.stores = step, self._forgot, self._stores
+        if (drafted := self.engine._gen._drafted) is not None:
+            tally = drafted.tally
+            record.drafts = tally.steps, tally.checked, tally.right
+            tally.steps = tally.checked = tally.right = 0
         return record
 
     def _prepare(self, script: Script) -> list[tuple[ModuleType, str, object]]:
@@ -542,6 +549,113 @@ def start_rank(rank: int, hostfile: str, control_port: int) -> mx.distributed.Gr
     return group
 
 
+# How often the head of `_with_drafts` is wrong, in percent. Not set: there is no head
+WRONG = "EXO_TEST_WRONG_DRAFTS"
+
+
+def _with_drafts(wrong: int) -> None:
+    """The small model gets a draft head that knows what the model says next, and is wrong now and
+    then. For that it needs all tokens of a reply and of its prompt, from wherever these come: so it
+    keeps them in the rows that a cached prompt brings along. It also looks whether the hidden
+    states that it gets are those of the tokens that it gets with them."""
+    from exo.download import download_utils
+    from exo.worker.engines.mlx.models.qwen4 import draft, writer
+
+    @final
+    class Knowing(draft.DraftHead):
+        def __init__(self) -> None:
+            self._model = small_qwen4()
+            self._model.model.hyper_connection_mixer.__class__ = writer._Mixer
+            # After some tokens: the caches, what the last layer made of the last one, and the next
+            self._known: dict[tuple[int, ...], tuple[Any, np.ndarray, int]] = {}
+            self._history: list[tuple[int, ...]] = []
+
+        def parameters(self) -> list[mx.array]:
+            return []
+
+        def after(self, tokens: tuple[int, ...]) -> tuple[Any, np.ndarray, int]:
+            if tokens in self._known:
+                return self._known[tokens]
+            start = len(tokens) - 1
+            while start and tokens[:start] not in self._known:
+                start -= 1
+            cache = self._model.make_cache()
+            if start:
+                there = self._known[tokens[:start]][0]
+                cache = [
+                    it.share() if hasattr(it, "history") else it.extract(0)
+                    for it in there
+                ]
+            while start < len(tokens):
+                stop = min(len(tokens), start + 256)
+                logits = self._model(mx.array([tokens[start:stop]]), cache=cache)
+                start = stop
+            mixer = self._model.model.hyper_connection_mixer
+            hidden = np.array(mixer.__dict__.pop("seen")[0, -1].astype(mx.float32))
+            found = cache, hidden, int(mx.argmax(logits[0, -1]).item())
+            self._known[tokens] = found
+            while len(self._known) > 200:
+                del self._known[next(iter(self._known))]
+            return found
+
+        def read(self, cache: Any, hidden: mx.array, tokens: mx.array) -> None:
+            if cache.offset == 0 and cache.open is None:
+                # Nothing comes before it, so it has no row
+                cache.first = int(tokens[0, 0].item())
+            super().read(cache, hidden, tokens)
+
+        def _fuse(self, tokens: mx.array, hidden: mx.array) -> mx.array:
+            behind = tokens[..., None].astype(mx.float32)
+            return mx.concatenate([behind, hidden.astype(mx.float32)], axis=-1)
+
+        def _append(self, cache: Any, fused: mx.array) -> None:
+            cache.append(fused[:, None], fused[:, None, :, :1])
+
+        def _layer(self, x: mx.array, layout: Any, caches: Any) -> mx.array:
+            is_own = x.shape[-1] == 2
+            self._history, said = [], []
+            for cache, (start, stop) in zip(caches, layout.spans(), strict=True):
+                if is_own:
+                    size = cache.history.kv[0].shape[-1]
+                    x_ = mx.concatenate(
+                        [x[:, start:stop, :1], mx.zeros((1, 1, size - 1))], axis=-1
+                    )
+                else:
+                    x_ = x[:, start:stop]
+                self._append(cache, x_)
+                rows = np.array(cache.keys_and_values()[0][0, 0])
+                tokens = (cache.first, *(int(it) for it in rows[:, 0]))
+                if not is_own:
+                    # The last one's is the one before `tokens[-1]`
+                    right = self.after(tokens[:-1])[1]
+                    if not np.allclose(rows[-1, 1:], right, rtol=2e-2, atol=2e-2):
+                        near = [
+                            float(np.abs(rows[n, 1:] - self.after(tokens[: n + 1])[1]).max())
+                            for n in range(len(rows))
+                        ]
+                        raise AssertionError(
+                            f"this hidden state is another token's: {len(tokens)=} {start=} {stop=} "
+                            f"rows={len(rows)} first={cache.first} last tokens={tokens[-6:]} "
+                            f"differences={[round(it, 3) for it in near[:8]]} .. {[round(it, 3) for it in near[-8:]]}"
+                        )
+                self._history.append(tokens)
+                said.append(0.0)
+            return mx.array([said])[..., None]
+
+        def _choose(self, hidden: mx.array) -> tuple[mx.array, mx.array]:
+            best: list[int] = []
+            chances: list[float] = []
+            for tokens in self._history:
+                luck = zlib.crc32(repr(tokens).encode())
+                bad = luck % 100 < wrong
+                best.append((self.after(tokens)[2] + bad) % VOCAB)
+                chances.append((0.2, 0.6, 0.95, 0.99)[luck // 100 % 4])
+            return mx.array(best, dtype=mx.uint32), mx.array(chances)
+
+    draft.load = lambda _directory, _model: Knowing()
+    download_utils.build_model_path = lambda _model_id: Path("/nowhere")
+
+
 def _rank(
     rank: int,
     ring: tuple[str, int] | None,
@@ -562,6 +676,8 @@ def _rank(
         model = small_qwen4()
         if group is not None:
             model, _ = split(model, group, cut)
+        if WRONG in environment:
+            _with_drafts(int(environment[WRONG]))
         lane = _Lane(model, group)
         while (script := jobs.get()) is not None:
             done.put((rank, lane.run(script), None))
