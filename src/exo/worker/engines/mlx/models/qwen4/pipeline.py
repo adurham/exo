@@ -39,7 +39,7 @@ reads them, and what they are made of stays on the second node.
 
 import os
 import zlib
-from collections.abc import Generator, Iterable
+from collections.abc import Callable, Generator, Iterable
 from importlib import metadata
 from pathlib import Path
 from typing import Any, Final, cast
@@ -73,6 +73,8 @@ _SETTINGS: Final = (
     "EXO_MAX_CONCURRENT_REQUESTS",
     "EXO_PREFILL_CAP_ACTIVE",
     "EXO_PRIORITY_QUEUE",
+    "EXO_QWEN4_DRAFTS",
+    "EXO_SPECULATIVE",
     "EXO_TP_INTERLEAVED_PREFILL",
     "MLX_LM_QWEN4_EVAL_EVERY",
 )
@@ -116,6 +118,9 @@ class Stage(Qwen4Model):
     in_a_row: bool
     # Whether the final hidden state goes to the first node, and with it the logits
     comes_back: bool
+    # On the second node, if there is a draft head: it gets what the last layer has made of a prompt's
+    # tokens (hidden state, tokens, cache)
+    reads: Callable[[mx.array, mx.array, list[Any]], None] | None = None
 
     def write(
         self, model: nn.Module, rows: mx.array, cache: list[Any], *, on_both: bool
@@ -231,6 +236,8 @@ class Stage(Qwen4Model):
                 What.CUT, hidden, hidden.shape, self.cut_dtype, self.about
             )
             return embeds
+        if self.reads is not None:
+            self.reads(hidden, inputs, cache)
         return cast(mx.array, self.hyper_connection_mixer(hidden))
 
 

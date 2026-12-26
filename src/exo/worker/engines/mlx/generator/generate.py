@@ -2473,6 +2473,7 @@ def make_reasoning_budget_limiter(
 
     _start_wall: list[float] = []  # single-element mutable cell (closure)
     seen = 0  # history tokens that are already scanned
+    newest = -1  # the last of these
     last_start = last_end = -1  # where the last delimiters are
 
     def proc(history: mx.array, logits: mx.array) -> mx.array:
@@ -2485,9 +2486,11 @@ def make_reasoning_budget_limiter(
         # This runs for every token, so it scans only the new ones. And it reads
         # the array directly: it is on the host already, while any MLX op on it,
         # even a reshape, waits for all the work that the GPU has queued.
-        nonlocal seen, last_start, last_end
+        nonlocal seen, newest, last_start, last_end
         ids = np.asarray(history).reshape(-1)
-        if len(ids) < seen:
+        # Drafted tokens (drafting.py) that weren't right are gone again. The first wrong one has
+        # another in its place, or nothing
+        if len(ids) < seen or (seen and int(ids[seen - 1]) != newest):
             seen, last_start, last_end = 0, -1, -1
         new = ids[seen:]
         starts = np.flatnonzero(new == think_start_id)
@@ -2497,6 +2500,7 @@ def make_reasoning_budget_limiter(
         if ends.size:
             last_end = seen + int(ends[-1])
         seen = len(ids)
+        newest = int(ids[-1]) if seen else -1
         start_idx = last_start
         if start_idx < 0:
             if not starts_in_thinking:

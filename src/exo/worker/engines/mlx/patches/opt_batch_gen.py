@@ -1,17 +1,20 @@
+import copy
 from collections.abc import Callable
 from contextlib import AbstractContextManager, nullcontext
 from dataclasses import dataclass, field
-from typing import Any, cast, final
+from typing import Any, ClassVar, Final, cast, final
 
 import mlx.core as mx
 from mlx_lm.generate import (
     BatchGenerator,
     GenerationBatch,
     PromptProcessingBatch,
+    _merge_caches,
     generation_stream,
 )
 
 from exo.worker.engines.mlx.generator.awake import Awake, keep_busy
+from exo.worker.engines.mlx.generator.drafting import Boarding
 from exo.worker.engines.mlx.generator.turns import (
     SplitByLayers,
     is_alone,
@@ -132,12 +135,13 @@ class ShowsLogprobs:
     model split by layers only the node that chooses the tokens has them, unless one asks."""
 
     sampler: Callable[[mx.array], mx.array]
+    shows: ClassVar[bool] = True
 
     def __call__(self, logprobs: mx.array) -> mx.array:
         return self.sampler(logprobs)
 
 
-def _uncut_command_buffers() -> AbstractContextManager[object]:
+def uncut_command_buffers() -> AbstractContextManager[object]:
     """MLX gives the GPU what it has collected for it whenever that is more than some operations
     or megabytes, and lets nobody go on who has given it more than EXO_MAX_ACTIVE_TASKS of such
     pieces. For a step of a model split by layers that is a trap: none of the second node's ends
@@ -191,7 +195,7 @@ def _step_of_split(
         keep_busy(awake.busy_for)
     # All of it, and what is made here and computed in a later step, such as the first node's
     # log-probabilities, too
-    with _uncut_command_buffers():
+    with uncut_command_buffers():
         mx.eval(tokens)
         # What came with them, and before them, was meant for this step?
         split.check(_exchange_of_tokens(self))
@@ -439,7 +443,50 @@ def _prompt_after_decode_step(
     waiting for the communication stream, which is still waiting for the step's GPU work."""
     if tokens:
         mx.synchronize(generation_stream)
+    if len(tokens) > 1 and _writes_drafted(self):
+        # In one batch each would get a little of the others' rounding, and whether two prompts end
+        # in the same step is a matter of chance
+        apart = [_only(self, n) for n in range(len(tokens))]
+        for one, own in zip(apart, tokens, strict=True):
+            _original_prompt(one, [own])
+        for index, entry in enumerate(self.prompt_cache):
+            self.prompt_cache[index] = entry.merge(
+                [one.prompt_cache[index].extract(0) for one in apart]
+            )
+        return
     _original_prompt(self, tokens)
+
+
+def _writes_drafted(batch: PromptProcessingBatch) -> bool:
+    """Whether its replies go on in generator/drafting.py"""
+    return bool(getattr(batch.model, WRITES_DRAFTED, False))
+
+
+# On a model whose replies are written by drafting.Drafted
+WRITES_DRAFTED: Final = "_writes_drafted"
+
+
+def _only(batch: PromptProcessingBatch, index: int) -> PromptProcessingBatch:
+    """One of its prompts, with the same list of tokens"""
+    one = copy.copy(batch)
+    one.uids = [batch.uids[index]]
+    one.tokens = [batch.tokens[index]]
+    one.prompt_cache = _merge_caches([batch.extract_cache(index)])
+    return one
+
+
+_original_generate = cast(
+    Callable[[PromptProcessingBatch, list[list[int]]], Any],
+    PromptProcessingBatch.generate,
+)
+
+
+def _generate_or_board(self: PromptProcessingBatch, tokens: list[list[int]]) -> Any:
+    if not _writes_drafted(self):
+        return _original_generate(self, tokens)
+    if any(len(own) > 1 for own in tokens):
+        self.prompt([own[:-1] for own in tokens])
+    return Boarding(self, tokens)
 
 
 _original_remove = cast(
@@ -466,3 +513,4 @@ def apply_batch_gen_patch() -> None:
     GenerationBatch._step = _patched_step  # pyright: ignore[reportAttributeAccessIssue]
     GenerationBatch.extend = _extend_with_array_logprobs
     PromptProcessingBatch.prompt = _prompt_after_decode_step
+    PromptProcessingBatch.generate = _generate_or_board
