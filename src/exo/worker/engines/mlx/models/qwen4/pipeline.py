@@ -140,10 +140,6 @@ class Stage(Qwen4Model):
         """As turns.SplitByLayers has it"""
         self.exchanges.check(exchange)
 
-    def start_over(self) -> None:
-        """As turns.SplitByLayers has it"""
-        self.exchanges.start_over()
-
     def __call__(
         self,
         inputs: mx.array,

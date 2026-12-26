@@ -9,8 +9,8 @@ one up with zeros, and both nodes go on with numbers that mean nothing.
 So each exchange starts with a tag of either node: how many there have been, what this one is, and a
 checksum of all of them so far, with their shapes and the tokens that they are about. The nodes
 compare them as soon as the host waits for something that came after. If they differ, both end, and
-the model is loaded again (OutOfStepError). If the other node says nothing at all, the sum gives up after
-15 s (JACCL), which ends in an error, too.
+the model is loaded again (OutOfStepError). If the other node says nothing at all, the sum gives up
+after 15 s (JACCL), and that ends both, too: runner.py doesn't mend the link under a split model.
 
 (The control channel, TCP, compares such tags itself: coord_group.h of JACCL.)"""
 
@@ -38,8 +38,8 @@ class What(IntEnum):
 
 class OutOfStepError(RuntimeError):
     """The two nodes don't do the same thing any more: what they have can't be used, so the model
-    has to be loaded again. (Not to be taken for a fault of the link, which the runner knows by
-    words such as the transport's name. It would mend the link and go on.)"""
+    has to be loaded again. (Not a fault of the link: the runner knows those by words such as the
+    transport's name, which this has none of.)"""
 
 
 @lru_cache(maxsize=64)
@@ -58,10 +58,6 @@ class Exchanges:
     def __init__(self, group: mx.distributed.Group, *, is_first: bool) -> None:
         self._group = group
         self._is_first = is_first
-        self.start_over()
-
-    def start_over(self) -> None:
-        """Both nodes count from here on: at the start, and when the link has been mended"""
         self.count = 0
         self._digest = 0
         # The number of each exchange whose tags haven't been compared, this node's, and both

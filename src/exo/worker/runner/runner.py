@@ -113,6 +113,16 @@ class ExitCode(str, Enum):
     Shutdown = "Shutdown"
 
 
+def _can_mend_link(generator: object) -> bool:
+    """Whether the link between the nodes can be mended under the loaded model (adurham fork).
+
+    Not if it is split by layers. Its nodes don't wait for each other: when the link breaks, each
+    has sums under way that the other one hasn't come to yet, and not as many as that one. Those
+    would go over the mended link, and take the place of what the nodes say next: on the Studios
+    it broke again at once. So both runners end, and the model is loaded again."""
+    return getattr(generator, "is_split_by_layers", False) is not True
+
+
 class Runner:
     def __init__(
         self,
@@ -658,6 +668,7 @@ class Runner:
                 recoverable = (
                     group is not None
                     and attempt < attempts
+                    and _can_mend_link(self.generator)
                     and any(
                         marker in message
                         for marker in (
@@ -926,14 +937,18 @@ class Runner:
                 # driver rejects RESET) propagates and the instance re-places.
                 grp = getattr(self.generator, "group", None)
                 _msg = str(step_err)
-                _recoverable = grp is not None and any(
-                    marker in _msg
-                    for marker in (
-                        "STALLED",
-                        "[Event::wait] Timed out",
-                        "drain_acks",
-                        "all_reduce",
-                        "[jaccl]",
+                _recoverable = (
+                    grp is not None
+                    and _can_mend_link(self.generator)
+                    and any(
+                        marker in _msg
+                        for marker in (
+                            "STALLED",
+                            "[Event::wait] Timed out",
+                            "drain_acks",
+                            "all_reduce",
+                            "[jaccl]",
+                        )
                     )
                 )
                 if not _recoverable:

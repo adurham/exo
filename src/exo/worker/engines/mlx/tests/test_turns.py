@@ -184,8 +184,6 @@ class _Half:
         self._theirs = mx.argmax(logits[:, -1, :], axis=-1).astype(mx.uint32)
         return logits if on_both or not self.is_first else None
 
-    def start_over(self) -> None: ...
-
     def check(self, exchange: int) -> None:
         """Only of what is there: a later one may be the other group's, which isn't waited for"""
         assert exchange <= len(self._names)
@@ -318,7 +316,7 @@ def test_only_a_split_model_has_groups(
     model: Model, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     assert turns.groups_of(model) == 1
-    for name in ("is_first", "write", "from_the_second", "check", "start_over"):
+    for name in ("is_first", "write", "from_the_second", "check"):
         monkeypatch.setattr(model.model, name, True, raising=False)
     assert turns.groups_of(model) == 2
     monkeypatch.setenv(turns.GROUPS, "1")

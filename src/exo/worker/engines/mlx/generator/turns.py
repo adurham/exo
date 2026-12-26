@@ -61,10 +61,6 @@ class SplitByLayers(Protocol):
         this one, for which it waits"""
         ...
 
-    def start_over(self) -> None:
-        """Whatever was under way between the nodes is lost, and both know it"""
-        ...
-
 
 def split_by_layers(model: nn.Module) -> SplitByLayers | None:
     inner = text_transformer(model)

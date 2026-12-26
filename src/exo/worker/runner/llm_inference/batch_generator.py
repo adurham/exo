@@ -160,11 +160,11 @@ class SequentialGenerator(Engine):
         | None
     ) = field(default=None, init=False)
 
+    @property
+    def is_split_by_layers(self) -> bool:
+        return split_by_layers(self.model) is not None
+
     def warmup(self):
-        # It is tried again once the link has been mended (runner.py), and by then one node may
-        # have been further than the other (adurham fork)
-        if (split := split_by_layers(self.model)) is not None:
-            split.start_over()
         self.check_for_cancel_every = warmup_inference(
             model=self.model,
             tokenizer=self.tokenizer,
@@ -562,11 +562,11 @@ class BatchGenerator(Engine):
         pays to wait for them. Not on one rank, see ``ExoBatchGenerator.submit_batched``."""
         return EXO_DSV4_BATCHED_PREFILL and not self._gen.interleaves_prefill
 
+    @property
+    def is_split_by_layers(self) -> bool:
+        return split_by_layers(self.model) is not None
+
     def warmup(self):
-        # It is tried again once the link has been mended (runner.py), and by then one node may
-        # have been further than the other (adurham fork)
-        if (split := split_by_layers(self.model)) is not None:
-            split.start_over()
         self.check_for_cancel_every = warmup_inference(
             model=self.model,
             tokenizer=self.tokenizer,

@@ -185,30 +185,6 @@ def test_its_error_is_no_fault_of_the_link(monkeypatch: pytest.MonkeyPatch) -> N
         assert word not in str(error.value)
 
 
-def test_both_count_anew_once_the_link_is_mended(
-    monkeypatch: pytest.MonkeyPatch,
-) -> None:
-    """One of them may have been further when it broke"""
-    first, second = _step()
-
-    def anew(node: Exchanges) -> mx.array:
-        node.start_over()
-        return mx.array(0)
-
-    ones, twos = [first[0], anew, *first], [*second, second[0], anew, *second]
-
-    def alone(part: mx.array, **_: object) -> mx.array:
-        return part
-
-    monkeypatch.setattr(mx.distributed, "all_sum", alone)
-    nodes = [Exchanges(cast(Any, None), is_first=it) for it in (True, False)]
-    for node, sides in zip(nodes, (ones, twos), strict=True):
-        for side in sides:
-            side(node)
-    assert [node.count for node in nodes] == [2, 2]
-    assert nodes[0]._digest == nodes[1]._digest
-
-
 def test_what_one_node_has_must_be_what_the_other_waits_for() -> None:
     node = Exchanges(cast(Any, None), is_first=True)
     with pytest.raises(TypeError, match="float32.*waits for.*bfloat16"):

@@ -74,11 +74,7 @@ from exo.worker.engines.mlx.generator.remote_prefill import (
     remote_prefill,
     should_use_remote_prefill,
 )
-from exo.worker.engines.mlx.generator.turns import (
-    Turns,
-    groups_of,
-    split_by_layers,
-)
+from exo.worker.engines.mlx.generator.turns import Turns, groups_of
 from exo.worker.engines.mlx.model_layout import text_transformer
 from exo.worker.engines.mlx.models.registry import keeps_think_tags, model_type_of
 from exo.worker.engines.mlx.patches.opt_batch_gen import ShowsLogprobs
@@ -5746,11 +5742,6 @@ class ExoBatchGenerator:
         silently assumed clean.
         """
         uids = list(self._active_tasks.keys())
-        # What was under way between the nodes of a split model is lost, and one of them may
-        # have been further than the other (adurham fork)
-        if (split := split_by_layers(self.model)) is not None:
-            split.start_over()
-
         # Pending decode-during-prefill drivers hold pre-reconnect MLX arrays
         # too; drop them (their reserved uids are reported as dropped).
         pending_uids = [p.uid for p in getattr(self, "_pending_prefills", ())]

@@ -7,6 +7,7 @@ import pytest
 from exo.shared.types.events import TaskStatusUpdated
 from exo.shared.types.tasks import TaskStatus
 from exo.shared.types.worker.runner_response import GenerationResponse
+from exo.worker.runner.llm_inference import batch_generator
 
 from . import test_concurrency_admission_gate as gate
 
@@ -60,6 +61,17 @@ def test_the_runner_reconnects_and_serves_the_next_request(
     }
     assert ended[gate.CHAT_TASK_A.task_id] == TaskStatus.Failed
     assert ended[gate.CHAT_TASK_B.task_id] == TaskStatus.Complete
+
+
+def test_the_link_is_not_mended_under_a_model_that_is_split_by_layers(
+    link: _Link, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """What its nodes had under way would go over the mended link, and break it again: on the
+    Studios it did. The runner ends, on both nodes, and the model is loaded anew."""
+    monkeypatch.setattr(batch_generator, "split_by_layers", lambda _: object())
+    with pytest.raises(RuntimeError, match="STALLED"):
+        gate._run_with_gate(monkeypatch, max_concurrent=1)  # pyright: ignore[reportPrivateUsage]
+    assert link.reconnects == 0
 
 
 def test_a_runner_told_to_stop_does_not_reconnect(
