@@ -43,6 +43,11 @@ lane behaves the same out of the box; set the fork-stock values to disable):
                                   row is decoding.
   EXO_BG_DECODE_PER_PREFILL=4     decode steps per prefill chunk while only
                                   background rows are decoding.
+  EXO_EQUALS_SHARE=0              1: that is so only while a prompt waits that is
+                                  more urgent than all of these rows. Beside a
+                                  prompt of their own kind they decode at the
+                                  share of an interactive row. Has to be the same
+                                  on every node.
   EXO_TP_INTERLEAVED_PREFILL=0    1: decode-during-prefill for a model that is
                                   split over nodes (tensor parallel), too.
                                   Has to be the same on every node.
@@ -66,6 +71,8 @@ T = TypeVar("T")
 
 VALID_CLASSES: tuple[str, ...] = ("interactive", "normal", "background")
 CLASS_HEADER = "x-mlx-class"
+# The first one is the most urgent
+_URGENCY = {cls: n for n, cls in enumerate(VALID_CLASSES)}
 
 # Rank constants matching the mlx-vlm fork's PriorityRequestQueue: a pop at
 # ``max_rank`` may return interactive rows (0), interactive + short background
@@ -135,6 +142,10 @@ def tp_compare_tokens() -> bool:
 
 def bg_decode_per_prefill() -> int:
     return max(1, _env_int("EXO_BG_DECODE_PER_PREFILL", 4))
+
+
+def equals_share() -> bool:
+    return _env_truthy("EXO_EQUALS_SHARE", False)
 
 
 def unlabeled_class() -> str:
@@ -466,7 +477,8 @@ def choose_chunk_budget(
       prefills (and the new prompt's TTFT only stretches modestly).
     * Only background rows are decoding: full chunk and fewer decode steps
       (``EXO_BG_DECODE_PER_PREFILL``) so an interactive request's cold prefill
-      gets most of the GPU.
+      gets most of the GPU. (With EXO_EQUALS_SHARE only for such a request, see
+      ``protect_decode_for``.)
     """
     step = max(1, int(prefill_step_size))
     if active_decoders <= 0:
@@ -476,7 +488,19 @@ def choose_chunk_budget(
     return step, bg_decode_per_prefill()
 
 
-def protect_decode_for(decoder_classes: Iterable[str]) -> bool:
+def protect_decode_for(
+    decoder_classes: Iterable[str], waiting: Iterable[str] = ()
+) -> bool:
     """Whether decoding rows need decode-speed protection: any interactive
-    row among them (fork: ``protect_decode``)."""
-    return any(cls == "interactive" for cls in decoder_classes)
+    row among them (fork: ``protect_decode``).
+
+    With EXO_EQUALS_SHARE (adurham fork) also any other, unless one of the prompts
+    that wait to be read (``waiting``: their classes) is more urgent than all of
+    them. Else a background reply came nearly to a stop, 16 tok/s in place of 88,
+    for a prompt that nobody waited for either."""
+    decoders, prompts = list(decoder_classes), list(waiting)
+    if "interactive" in decoders:
+        return True
+    if not decoders or not prompts or not equals_share():
+        return False
+    return min(_URGENCY[it] for it in prompts) >= min(_URGENCY[it] for it in decoders)

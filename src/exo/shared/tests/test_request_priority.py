@@ -374,3 +374,20 @@ class TestChunkBudget:
         assert rp.protect_decode_for(["background", "interactive"]) is True
         assert rp.protect_decode_for(["background", "normal"]) is False
         assert rp.protect_decode_for([]) is False
+        assert rp.protect_decode_for(["background"], ["background"]) is False
+
+    def test_a_prompt_goes_first_only_if_it_is_more_urgent(
+        self, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        monkeypatch.setenv("EXO_EQUALS_SHARE", "1")
+        keeps = rp.protect_decode_for
+        assert keeps(["background"], ["background"]) is True
+        assert keeps(["normal", "background"], ["normal"]) is True
+        assert keeps(["interactive"], ["interactive"]) is True
+        # One of those that wait is enough
+        assert keeps(["background"], ["background", "interactive"]) is False
+        assert keeps(["background"], ["normal"]) is False
+        assert keeps(["normal", "background"], ["interactive"]) is False
+        # Nobody is written, or nobody waits
+        assert keeps([], ["background"]) is False
+        assert keeps(["background"], []) is False

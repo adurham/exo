@@ -28,6 +28,7 @@ _ENV_KNOBS = (
     "EXO_DECODE_PER_PREFILL",
     "EXO_PREFILL_CAP_ACTIVE",
     "EXO_BG_DECODE_PER_PREFILL",
+    "EXO_EQUALS_SHARE",
     "EXO_PRIORITY_QUEUE",
     "EXO_BG_MAX_WAIT_S",
     "EXO_INTERACTIVE_RESERVE",
@@ -158,6 +159,30 @@ def test_background_only_decoders_get_4_decodes_and_full_chunk() -> None:
     gen._advance_interleaved_prefill()
     assert driver.calls == [4096]
     assert finalized == [(42.0, 7, [])]
+
+
+def test_background_decoders_keep_going_beside_a_background_prompt(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Until a prompt comes that is more urgent (adurham fork)"""
+    monkeypatch.setenv("EXO_EQUALS_SHARE", "1")
+    gen = _bare_generator()
+    gen._active_tasks = {1: _task("background", False)}
+    driver, user_driver = _FakeDriver(finish_after=9), _FakeDriver(finish_after=2)
+    gen._pending_prefills = [_entry(8, driver)[0]]
+
+    for _ in range(32):
+        gen._advance_interleaved_prefill()
+    assert driver.calls == [512, 512]
+
+    gen._pending_prefills.append(_entry(9, user_driver, request_class="interactive")[0])
+    for _ in range(8):
+        gen._advance_interleaved_prefill()
+    assert user_driver.calls == [4096, 4096]
+    # It has been read: both are of the same kind again
+    for _ in range(16):
+        gen._advance_interleaved_prefill()
+    assert driver.calls == [512, 512, 512]
 
 
 def test_no_decoders_advances_every_step_with_full_chunk() -> None:

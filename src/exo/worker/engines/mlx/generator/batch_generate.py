@@ -2582,7 +2582,9 @@ class ExoBatchGenerator:
         budget, decode_steps = choose_chunk_budget(
             step_size,
             active_decoders=len(decoder_classes),
-            protect_decode=protect_decode_for(decoder_classes),
+            protect_decode=protect_decode_for(
+                decoder_classes, [it.request_class for it in self._pending_prefills]
+            ),
         )
         self._interleave_decode_steps += tokens_each
         if self._interleave_decode_steps < decode_steps:
