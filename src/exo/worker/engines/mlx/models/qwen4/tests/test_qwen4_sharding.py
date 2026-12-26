@@ -1,15 +1,22 @@
 # pyright: reportAny=false, reportUnknownVariableType=false, reportUnknownMemberType=false
 # pyright: reportUnknownArgumentType=false, reportArgumentType=false
 """Qwen4 split over two ranks on one machine (ring backend) with exo's tensor parallelism: the
-answers are one device's, and what each rank holds is what the memory plan of the split home
-model is made with (see docs in exo.shared.residency_config)."""
+answers are one device's to the last bit, and what each rank holds is what the memory plan of the
+split home model is made with (homelab's role studio_llm).
+
+On 2026-12-25 the split that adds up parts of products across the ranks (mlx-lm's Model.shard)
+gave other answers than one device to 8 of 10 prompts on the real pair, with log-probabilities up
+to 0.69 apart. With float32 weights nothing of that shows; with the real checkpoint's types and
+the GPU's rounding it does (test_parts_of_products_added_up_give_other_answers)."""
 
 import json
 import multiprocessing as mp
 import os
 import socket
+from collections.abc import Callable
+from functools import wraps
 from pathlib import Path
-from typing import Any
+from typing import Any, Literal
 
 import mlx.core as mx
 import mlx.nn as nn
@@ -24,16 +31,39 @@ VOCAB = 96
 SPLITS = (150, 210)
 LENGTH = 224
 
+Weights = Literal["float32", "checkpoint"]
+Plan = Literal["exo", "sums"]
 
-def _model(*, quantized: bool, vocab: int = VOCAB) -> Model:
-    """The same random weights on every call and every rank. Quantized as the real checkpoint is:
-    8 bits, and the n-gram table in groups of 32."""
+
+def _as_the_checkpoint(path: str, module: nn.Module) -> bool | dict[str, Any]:
+    """How the tensors of mlx-community/Huihui-Qwen4-35B-A3B-abliterated-oQ8e-mtp are quantized,
+    by its config.json and the headers of its files: 8 bits in groups of 64, but for these. The
+    router isn't quantized, and all that isn't is bfloat16, like the scales and biases."""
+    if not hasattr(module, "to_quantized") or path.endswith("mlp.gate"):
+        return False
+    groups = {
+        ".ngram_embedding.shards.": 32,
+        ".shared_expert.": 128,
+        ".linear_attn.out_proj": 128,
+        ".linear_attn.in_proj_z": 128,
+        ".linear_attn.in_proj_a": 128,
+        ".linear_attn.in_proj_b": 128,
+        # In 9 layers of 30
+        ".layers.0.linear_attn.in_proj_qkv": 128,
+        "lm_head": 128,
+    }
+    size = next((size for part, size in groups.items() if part in path), 64)
+    return {"group_size": size, "bits": 8, "mode": "affine"}
+
+
+def _model(weights: Weights, *, vocab: int = VOCAB, layers: int = 4) -> Model:
+    """The same random weights on every call and every rank"""
     mx.random.seed(11)
     model = Model(
         ModelArgs(
             model_type="qwen4_moe",
             hidden_size=128,
-            num_hidden_layers=4,
+            num_hidden_layers=layers,
             num_attention_heads=4,
             num_key_value_heads=2,
             head_dim=64,
@@ -43,7 +73,7 @@ def _model(*, quantized: bool, vocab: int = VOCAB) -> Model:
             linear_value_head_dim=64,
             num_experts=8,
             num_experts_per_tok=2,
-            shared_expert_intermediate_size=128,
+            shared_expert_intermediate_size=256,
             moe_intermediate_size=128,
             vocab_size=vocab,
             hc_lowrank=64,
@@ -70,21 +100,47 @@ def _model(*, quantized: bool, vocab: int = VOCAB) -> Model:
     params: list[tuple[str, mx.array]] = tree_flatten(model.parameters())
     model.load_weights(
         [
-            (name, mx.random.normal(value.shape) * 0.1)
+            # With these sizes, 40 layers make as much of a rounding as the real model's do
+            (name, mx.random.normal(value.shape) * (0.3 if "lm_head" in name else 0.05))
             if mx.issubdtype(value.dtype, mx.floating) and value.ndim > 1
             else (name, value)
             for name, value in params
         ]
     )
-    if quantized:
-        predicate = model.quant_predicate
-
-        def how(path: str, module: nn.Module) -> bool | dict[str, Any]:
-            return hasattr(module, "to_quantized") and predicate(path, module)
-
-        nn.quantize(model, group_size=64, bits=8, class_predicate=how)
+    if weights == "checkpoint":
+        nn.quantize(model, class_predicate=_as_the_checkpoint)
+        model.set_dtype(mx.bfloat16)
     mx.eval(model.parameters())
     return model
+
+
+def _round_as_the_gpu() -> None:
+    """mlx's kernels for the CPU add up in the type of the numbers they get. Those for the GPU
+    add up in float32, and round each result once. (In a process of its own: it stays.)"""
+
+    def in_float32(operation: Callable[..., mx.array]) -> Callable[..., mx.array]:
+        def wide(value: object) -> object:
+            half = isinstance(value, mx.array) and value.dtype == mx.bfloat16
+            return value.astype(mx.float32) if half else value
+
+        @wraps(operation)
+        def rounded_once(*args: Any, **kwargs: Any) -> mx.array:
+            halves = [it for it in args if isinstance(it, mx.array)]
+            result = operation(
+                *map(wide, args), **{name: wide(it) for name, it in kwargs.items()}
+            )
+            return result.astype(halves[0].dtype)
+
+        return rounded_once
+
+    for where, name in (
+        (mx, "quantized_matmul"),
+        (mx, "gather_qmm"),
+        (mx, "addmm"),
+        (mx, "matmul"),
+        (mx.fast, "scaled_dot_product_attention"),
+    ):
+        setattr(where, name, in_float32(getattr(where, name)))
 
 
 def _logits(model: Model, cache: list[Any]) -> mx.array:
@@ -100,15 +156,17 @@ def _logits(model: Model, cache: list[Any]) -> mx.array:
 
 def _held(model: Model, cache: list[Any]) -> dict[str, int]:
     """Bytes of the parts of the model, and of its state after a prompt"""
-    held = dict.fromkeys(("table", "experts", "rest", "kv", "index", "state"), 0)
+    held = dict.fromkeys(("table", "up", "down", "rest", "kv", "index", "state"), 0)
     params: list[tuple[str, mx.array]] = tree_flatten(model.parameters())
     for name, value in params:
         part = (
             "table"
             if ".ngram_embedding." in name
-            else "experts"
-            if ".switch_mlp." in name
             else "rest"
+            if ".switch_mlp." not in name
+            else "down"
+            if ".down_proj." in name
+            else "up"
         )
         held[part] += value.nbytes
     for entry in cache:
@@ -140,15 +198,29 @@ def _loaded(model: Model, group: mx.distributed.Group) -> tuple[Model, int]:
             return stop.value, layers
 
 
-def _rank(rank: int, hostfile: str, quantized: bool, results: Any) -> None:
-    os.environ["MLX_HOSTFILE"] = hostfile
-    os.environ["MLX_RANK"] = str(rank)
+def _rank(
+    rank: int | None,
+    hostfile: str,
+    weights: Weights,
+    plan: Plan,
+    layers: int,
+    results: Any,
+) -> None:
+    """One of the ranks, or one device with all of the model (None)"""
     try:
-        group = mx.distributed.init(backend="ring", strict=True)
-        model, layers = _loaded(_model(quantized=quantized), group)
+        _round_as_the_gpu()
+        model, reported = _model(weights, layers=layers), 0
+        if rank is not None:
+            os.environ["MLX_HOSTFILE"] = hostfile
+            os.environ["MLX_RANK"] = str(rank)
+            group = mx.distributed.init(backend="ring", strict=True)
+            if plan == "exo":
+                model, reported = _loaded(model, group)
+            else:
+                model.shard(group)
         cache = model.make_cache()
         logits = np.array(_logits(model, cache).astype(mx.float32))
-        results.put((rank, None, (logits, layers, _held(model, cache))))
+        results.put((rank, None, (logits, reported, _held(model, cache))))
     except BaseException as error:
         results.put((rank, repr(error), None))
         raise
@@ -164,59 +236,88 @@ def _free_ports(count: int) -> list[int]:
     return ports
 
 
-@pytest.mark.parametrize("quantized", [False, True])
-def test_two_ranks_answer_as_one_device_and_hold_what_the_plan_says(
-    tmp_path: Path, quantized: bool
-) -> None:
-    alone = _model(quantized=quantized)
-    cache: list[Any] = alone.make_cache()
-    expected = np.array(_logits(alone, cache).astype(mx.float32))
-    whole = _held(alone, cache)
-    # Of nothing at all, half is nothing, too
-    assert all(whole.values()), whole
+Outcome = tuple[Any, int, dict[str, int]]
 
+
+def _alone_and_split(
+    tmp_path: Path, weights: Weights, plan: Plan, layers: int = 4
+) -> tuple[Outcome, Outcome, Outcome]:
+    """What one device computes, and each of two ranks"""
     hostfile = tmp_path / "hosts.json"
     hostfile.write_text(json.dumps([f"127.0.0.1:{port}" for port in _free_ports(2)]))
     context = mp.get_context("spawn")
     results: Any = context.Queue()
-    ranks = [
-        context.Process(target=_rank, args=(rank, str(hostfile), quantized, results))
-        for rank in range(2)
+    processes = [
+        context.Process(
+            target=_rank, args=(rank, str(hostfile), weights, plan, layers, results)
+        )
+        for rank in (None, 0, 1)
     ]
-    for it in ranks:
+    for it in processes:
         it.start()
-    outcomes: dict[int, tuple[Any, int, dict[str, int]]] = {}
+    outcomes: dict[int | None, Outcome] = {}
     try:
-        for _ in ranks:
+        for _ in processes:
             rank, error, outcome = results.get(timeout=180)
             assert error is None, f"rank {rank}: {error}"
             outcomes[rank] = outcome
     finally:
-        for it in ranks:
+        for it in processes:
             it.join(timeout=20)
             it.kill()
-
-    # Both compute the same numbers to the last bit, or they would choose different tokens
+    # The ranks compute the same numbers to the last bit, or they would choose different tokens
     np.testing.assert_array_equal(outcomes[0][0], outcomes[1][0])
-    np.testing.assert_allclose(outcomes[0][0], expected, rtol=2e-3, atol=2e-3)
-    for _, layers, held in outcomes.values():
-        assert layers == len(alone.layers)  # the watchdog of a load hears of each
-        # Half of the experts and of the conversations' keys and values
-        assert held["experts"] * 2 == whole["experts"]
-        assert held["kv"] * 2 == whole["kv"]
-        # The n-gram table and the sparse attention's index are on every rank
-        assert held["table"] == whole["table"]
-        assert held["index"] == whole["index"]
-        # Of the state a conversation has whatever its length, all but the n-gram layer's window
-        assert held["state"] < 0.6 * whole["state"]
-        assert held["rest"] < whole["rest"]
+    return outcomes[None], outcomes[0], outcomes[1]
+
+
+@pytest.mark.parametrize("weights", ["float32", "checkpoint"])
+def test_two_ranks_answer_as_one_device_and_hold_what_the_plan_says(
+    tmp_path: Path, weights: Weights
+) -> None:
+    (expected, _, whole), *ranks = _alone_and_split(tmp_path, weights, "exo")
+    # Of nothing at all, half is nothing, too
+    assert all(whole.values()), whole
+    for logits, reported, held in ranks:
+        np.testing.assert_array_equal(logits, expected)
+        assert reported == 4  # the watchdog of a load hears of each layer
+        # Half of what two of the experts' three projections are. All else is on every rank, a
+        # conversation's keys and values, too
+        assert held.pop("up") * 2 == whole["up"]
+        assert held == {part: size for part, size in whole.items() if part != "up"}
+
+
+def _log_probabilities(logits: Any) -> Any:
+    wide = logits.astype(np.float64)
+    wide -= wide.max(axis=-1, keepdims=True)
+    return wide - np.log(np.exp(wide).sum(axis=-1, keepdims=True))
+
+
+def test_parts_of_products_added_up_give_other_answers(tmp_path: Path) -> None:
+    """Why exo has a plan of its own: with mlx-lm's, as many layers as the real model has and the
+    checkpoint's types, two ranks are as far from one device as the real pair was on 2026-12-25
+    (0.69 apart, and other words where one device was up to 1.5 surer of its own). With exo's
+    nothing is left of that."""
+    apart: dict[Plan, float] = {}
+    surer: dict[Plan, float] = {}
+    for plan in ("sums", "exo"):
+        alone, split, _ = _alone_and_split(tmp_path, "checkpoint", plan, layers=40)
+        assert np.array_equal(alone[0], split[0]) == (plan == "exo")
+        one, two = _log_probabilities(alone[0][0]), _log_probabilities(split[0][0])
+        rows, first, second = np.arange(len(one)), one.argmax(-1), two.argmax(-1)
+        # Of one device's word, and how much likelier it was to it than the one the ranks take
+        apart[plan] = float(np.abs(one[rows, first] - two[rows, first]).max())
+        surer[plan] = float((one[rows, first] - one[rows, second]).max())
+    print(f"log-probabilities apart: {apart}; surer of its own word: {surer}")
+    # A split goes live with less than 0.25 of either
+    assert apart["sums"] > 0.5 and surer["sums"] > 0.5
+    assert apart["exo"] == surer["exo"] == 0
 
 
 def test_reading_a_prompt_computes_no_logits() -> None:
     """Nobody reads those of a prompt, and they are large: 2 GB for a chunk of 4,096 tokens of the
-    real model, half of which each rank would send to the other one"""
+    real model"""
     words, chunk = 100_000, 256
-    model, _ = _loaded(_model(quantized=False, vocab=words), mx.distributed.init())
+    model, _ = _loaded(_model("float32", vocab=words), mx.distributed.init())
     cache: list[Any] = model.make_cache()
     prompt = mx.array(np.random.default_rng(5).integers(1, VOCAB, size=(1, 2 * chunk)))
     model(prompt[:, :chunk], cache=cache)
