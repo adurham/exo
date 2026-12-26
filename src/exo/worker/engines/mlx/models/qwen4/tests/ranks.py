@@ -19,7 +19,7 @@ from collections.abc import Callable, Mapping, Sequence
 from dataclasses import dataclass, field
 from pathlib import Path
 from types import ModuleType
-from typing import Any, Self, final
+from typing import Any, Self, cast, final
 
 import mlx.core as mx
 import mlx.nn as nn
@@ -210,6 +210,9 @@ class Script:
     keep_cache: bool = False
     # The most that cached prompts may take (maxPrefixBytes of an instance)
     cache_bytes: int | None = None
+    # An answer: if the first of two ranks guesses tokens, then along this one, a third of them
+    # wrong. (What the small model writes is as good as random. A real guess is never right)
+    guesses: Sequence[int] = ()
 
 
 @dataclass
@@ -233,6 +236,8 @@ class Record:
     forgot: int = 0
     # The rows in each step's batch: with different ones the ranks' sums can't match
     rows: list[int] = field(default_factory=list)
+    # How many tokens the first of two nodes has guessed right, and wrong
+    guessed: tuple[int, int] = field(default=(0, 0), compare=False)
 
 
 def _tokenizer() -> Any:
@@ -246,6 +251,22 @@ def _tokenizer() -> Any:
     tokenizer.pre_tokenizer = pre_tokenizers.WhitespaceSplit()
     fast = PreTrainedTokenizerFast(tokenizer_object=tokenizer, eos_token=f"t{END}")
     return TokenizerWrapper(fast)
+
+
+def _guesses_along(answer: Sequence[int]) -> Callable[[Any], int | None]:
+    places: dict[Any, int] = {}
+
+    def guess(guesser: Any) -> int | None:
+        at = places.get(guesser, 0)
+        # It isn't asked while another reply is written beside this one
+        while 0 < at < len(answer) and answer[at - 1] != guesser._one:
+            at += 1
+        places[guesser] = at + 1
+        if at >= len(answer):
+            return None
+        return answer[at] if at % 3 else (answer[at] + 1) % VOCAB
+
+    return guess
 
 
 def _word(token: int) -> str:
@@ -381,9 +402,11 @@ class _Lane:
             CancelledResponse,
             FinishedResponse,
         )
+        from exo.worker.engines.mlx.generator.ahead import TALLY
 
         undo = self._prepare(script)
         record, step = Record(), 0
+        right, wrong = TALLY.right, TALLY.wrong
         try:
             while len(record.ended) < len(script.asks):
                 self.now = float(step)
@@ -418,10 +441,11 @@ class _Lane:
             for module, name, value in undo:
                 setattr(module, name, value)
         record.steps, record.forgot, record.stores = step, self._forgot, self._stores
+        record.guessed = (TALLY.right - right, TALLY.wrong - wrong)
         return record
 
     def _prepare(self, script: Script) -> list[tuple[ModuleType, str, object]]:
-        from exo.worker.engines.mlx.generator import batch_generate, generate
+        from exo.worker.engines.mlx.generator import ahead, batch_generate, generate
 
         self._names = [ask.name for ask in script.asks]
         self._open = list(script.cancels)
@@ -438,6 +462,9 @@ class _Lane:
         if script.seconds_per_step is not None:
             clock = _Clock(self, script.seconds_per_step, script.clock_rates[self.rank])
             patches += [(module, "time", clock) for module in modules.values()]
+        if script.guesses:
+            guess = _guesses_along(script.guesses)
+            patches.append((cast(Any, ahead.Guesser), "guess", guess))
         undo = [(module, name, getattr(module, name)) for module, name, _ in patches]
         for module, name, value in patches:
             setattr(module, name, value)
@@ -531,6 +558,10 @@ def _rank(
 ) -> None:
     os.environ.update(environment)
     try:
+        # As a runner does before anything else: without them mlx-lm's own step runs
+        from exo.worker.engines.mlx.patches import apply_mlx_patches
+
+        apply_mlx_patches()
         if not hasattr(mx.metal, "gpu_time_ns"):
             mx.metal.gpu_time_ns = lambda: 0
         group = None if ring is None else start_rank(rank, *ring)

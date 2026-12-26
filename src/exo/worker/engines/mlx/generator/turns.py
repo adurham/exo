@@ -53,6 +53,19 @@ class SplitByLayers(Protocol):
         """`count` tokens that the second node has chosen, on both. The first one has none."""
         ...
 
+    def half_ahead(self, rows: mx.array, cache: list[Any]) -> mx.array:
+        """On the first node: its half of a step for tokens that may turn out to be others. Like
+        `write`, but the second node gets nothing of it"""
+        ...
+
+    def hand_over(self, half: mx.array) -> None:
+        """On the first node, in place of `write`: gives the second one what `half_ahead` made"""
+        ...
+
+    def wait_for_own_half(self) -> None:
+        """Until the first node's GPU has done its last half, `ahead` or not"""
+        ...
+
 
 def split_by_layers(model: nn.Module) -> SplitByLayers | None:
     inner = text_transformer(model)

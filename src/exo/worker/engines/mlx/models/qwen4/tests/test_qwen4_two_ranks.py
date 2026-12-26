@@ -36,17 +36,25 @@ ENVIRONMENT = {
 }
 
 
-# None: each layer is split. Else the first layer of the second rank, of 4, and in how many
-# groups the replies take turns on the two ranks
-KINDS = {"tensor": None, "layers": (2, 1), "layers-in-turns": (2, 2)}
+# None: each layer is split. Else the first layer of the second rank, of 4, in how many groups
+# the replies take turns on the two ranks, and whether the first one guesses the next token
+KINDS = {
+    "tensor": None,
+    "layers": (2, 1, 0),
+    "layers-in-turns": (2, 2, 0),
+    "layers-in-turns-guessing": (2, 2, 1),
+}
 
 
 @pytest.fixture(scope="module", params=KINDS)
 def split_up(request: pytest.FixtureRequest) -> Callable[..., Ranks]:
     """Makes a pair of ranks of the one kind"""
     kind = cast(str, request.param)
-    cut, groups = KINDS[kind] or (None, 1)
-    environment = ENVIRONMENT | {"EXO_PP_GROUPS": str(groups)}
+    cut, groups, guesses = KINDS[kind] or (None, 1, 0)
+    environment = ENVIRONMENT | {
+        "EXO_PP_GROUPS": str(groups),
+        "EXO_PP_GUESS": str(guesses),
+    }
 
     def make(**more: str) -> Ranks:
         return Ranks(2, environment | more, cut)
@@ -94,6 +102,31 @@ def test_answers_are_those_of_an_instance_alone(pair: Ranks, alone: Ranks) -> No
     # and that on who else's prompt is read when. The ranks draw the same ones (_in_step)
     assert len(split.answers.pop("warm")) == len(whole.answers.pop("warm"))
     assert split.answers == whole.answers
+
+
+def test_what_the_first_rank_guesses_changes_no_answer(
+    pair: Ranks, alone: Ranks
+) -> None:
+    """Right or wrong, beside another reply that comes and goes, and in the next turn, which
+    starts from what is cached of this one"""
+    chat = Ask("chat", _tokens(40, 2), 150)
+    script = Script([chat, Ask("side", _tokens(30, 12), 9, (70, 70))])
+    (whole,) = alone.run(script)
+    answer = whole.answers["chat"]
+    records = pair.run(replace(script, guesses=answer))
+    assert _in_step(records).answers == whole.answers
+    right, wrong = records[0].guessed
+    if pair.environment["EXO_PP_GUESS"] == "1":
+        assert right > 60 and wrong > 30
+    else:
+        assert (right, wrong) == (0, 0)
+    assert records[1].guessed == (0, 0), "the second node knows nothing of it"
+
+    turn = Ask("turn", [*chat.prompt, *answer, *_tokens(20, 13)], 40)
+    (whole,) = alone.run(Script([turn], keep_cache=True))
+    after = replace(Script([turn], keep_cache=True), guesses=whole.answers["turn"])
+    split = _in_step(pair.run(after))
+    assert split.answers == whole.answers and split.cached == whole.cached
 
 
 def test_a_client_that_wants_log_probabilities_gets_them(
@@ -232,7 +265,8 @@ def test_two_clocks_that_differ_end_no_thought(pair: Ranks) -> None:
         patches={"batch_generate._REASONING_BUDGET_MAX_SECONDS": 10.0},
     )
     answer = _in_step(pair.run(script)).answers["thinker"]
-    assert answer.index(THOUGHT) == 30  # three quarters of its 40 tokens
+    # Three quarters of its 40 tokens. (exo's step shows the limit an answer a token late)
+    assert answer.index(THOUGHT) == 31
 
 
 def test_a_prompt_only_one_rank_has_cached_is_read_again(

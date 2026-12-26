@@ -1,3 +1,4 @@
+# pyright: reportAny=false
 """Keeps the GPUs of a model split by layers awake while one reply has them to itself (adurham
 fork).
 
@@ -42,7 +43,9 @@ def longest_nap() -> float:
 
 @final
 class Awake:
-    """For one group of replies. `step` is called when the tokens of a step are there."""
+    """For one group of replies. `step` is called when the tokens of a step are there, and says how
+    long the GPU has to be kept busy, in ms: `busy_for`, from when it has done its half (the first
+    node), or from now on (the second one)."""
 
     def __init__(self, *, is_first: bool) -> None:
         self._nap = longest_nap() if mx.metal.is_available() else 0.0
@@ -51,10 +54,13 @@ class Awake:
         # Of the last steps, in ms. The shortest one counts: a prompt that is read in between
         # makes a step long, and a loop that is too long would delay the next one
         self._steps: deque[float] = deque(maxlen=8)
+        self.busy_for = 0.0
 
     def step(self, *, alone: bool) -> float:
-        """For how many ms the GPU has to be kept busy, from when it has done its half (the first
-        node), or from now on (the second one)"""
+        self.busy_for = self._step(alone=alone)
+        return self.busy_for
+
+    def _step(self, *, alone: bool) -> float:
         now = time.perf_counter()
         last, self._last = self._last, now if alone else None
         if not alone or self._nap <= 0.0:

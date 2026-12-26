@@ -108,6 +108,9 @@ class Stage(Qwen4Model):
     in_a_row: bool
     # Whether the final hidden state goes to the first node, and with it the logits
     comes_back: bool
+    # On the first node: whether it keeps its half for itself, and the last one that it has made
+    keeps_half: bool
+    last_half: mx.array | None
 
     def write(
         self, model: nn.Module, rows: mx.array, cache: list[Any], *, on_both: bool
@@ -122,6 +125,28 @@ class Stage(Qwen4Model):
     def from_the_second(self, tokens: mx.array | None, count: int) -> mx.array:
         """As turns.SplitByLayers has it"""
         return self._on_both(tokens, (count,), mx.uint32)
+
+    def half_ahead(self, rows: mx.array, cache: list[Any]) -> mx.array:
+        """As turns.SplitByLayers has it"""
+        assert self.is_first
+        self.keeps_half = True
+        try:
+            half = self._run(rows, self.embed_tokens(rows), None, cache, None)
+        finally:
+            self.keeps_half = False
+        mx.async_eval(half)
+        self.last_half = half
+        return half
+
+    def hand_over(self, half: mx.array) -> None:
+        """As turns.SplitByLayers has it"""
+        self._on_both(half, half.shape, self.cut_dtype)
+        self.last_half = half
+
+    def wait_for_own_half(self) -> None:
+        """As turns.SplitByLayers has it"""
+        if self.last_half is not None:
+            mx.eval(self.last_half)
 
     def __call__(
         self,
@@ -201,7 +226,9 @@ class Stage(Qwen4Model):
                 mx.async_eval(hidden)
 
         if self.is_first:
-            self._on_both(hidden, hidden.shape, self.cut_dtype)
+            if self.keeps_half:
+                return hidden
+            self.hand_over(hidden)
             return embeds
         return cast(mx.array, self.hyper_connection_mixer(hidden))
 
@@ -309,6 +336,7 @@ def pipeline_parallel(
     stage.is_first = model_shard_meta.device_rank == 0
     stage.cut_dtype, stage.final_dtype = cut_dtype, final_dtype
     stage.in_a_row, stage.comes_back = False, True
+    stage.keeps_half, stage.last_half = False, None
     stage.fa_idx = _position(layers, linear=False)
     stage.ssm_idx = _position(layers, linear=True)
     stage.ple_idx = next((i for i, layer in enumerate(layers) if "ple" in layer), 0)

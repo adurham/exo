@@ -1,11 +1,20 @@
-from collections.abc import Callable, Iterator
-from contextlib import contextmanager
+from collections.abc import Callable
+from contextlib import AbstractContextManager, nullcontext
 from dataclasses import dataclass, field
-from typing import Protocol, cast, final
+from typing import Any, cast, final
 
 import mlx.core as mx
+from loguru import logger
 from mlx_lm.generate import GenerationBatch, PromptProcessingBatch, generation_stream
 
+from exo.worker.engines.mlx.generator.ahead import (
+    TALLY,
+    Ahead,
+    Guesser,
+    copies,
+    guesser_of,
+    guesses,
+)
 from exo.worker.engines.mlx.generator.awake import Awake, keep_busy
 from exo.worker.engines.mlx.generator.turns import (
     SplitByLayers,
@@ -121,46 +130,74 @@ def _choose(self: GenerationBatch, logprobs: mx.array) -> mx.array:
 
 
 @final
-@dataclass(frozen=True)
-class ShowsLogprobs:
-    """The sampler of a request whose client wants to see log-probabilities (adurham fork). In a
-    model split by layers only the node that chooses the tokens has them, unless one asks."""
+@dataclass(frozen=True, eq=False)
+class OfSplit:
+    """The sampler of a request, with what the steps of a model split by layers have to know about
+    it (adurham fork): so it goes wherever the reply goes, from one group to another."""
 
     sampler: Callable[[mx.array], mx.array]
+    # Whether its client wants to see log-probabilities. Only the node that chooses the tokens
+    # has them, unless one asks
+    shows_logprobs: bool
+    prompt: mx.array
 
     def __call__(self, logprobs: mx.array) -> mx.array:
         return self.sampler(logprobs)
 
 
-class _BufferLimits(Protocol):
-    """What the fork's mlx.core.metal has, and the stubs lack"""
-
-    def get_max_ops_per_buffer(self) -> int: ...
-    def set_max_ops_per_buffer(self, value: int) -> None: ...
-    def get_max_mb_per_buffer(self) -> int: ...
-    def set_max_mb_per_buffer(self, value: int) -> None: ...
-
-
-@contextmanager
-def _uncut_command_buffers() -> Iterator[None]:
+def _uncut_command_buffers() -> AbstractContextManager[object]:
     """MLX gives the GPU what it has collected for it whenever that is more than some operations
     or megabytes, and lets nobody go on who has given it more than EXO_MAX_ACTIVE_TASKS of such
     pieces. For a step of a model split by layers that is a trap: none of the second node's ends
     before the first one's half is there. Here only an evaluation ends a piece, which isn't
     counted. (A prompt's passes need the limit: it is what bounds their memory.)"""
-    if not hasattr(mx.metal, "set_max_ops_per_buffer"):
-        yield  # not the fork's mlx
-        return
-    metal = cast(_BufferLimits, mx.metal)  # pyright: ignore[reportInvalidCast]
-    operations = metal.get_max_ops_per_buffer()
-    megabytes = metal.get_max_mb_per_buffer()
-    try:
-        metal.set_max_ops_per_buffer(_UNCUT)
-        metal.set_max_mb_per_buffer(_UNCUT)
-        yield
-    finally:
-        metal.set_max_ops_per_buffer(operations)
-        metal.set_max_mb_per_buffer(megabytes)
+    config = cast(Any, getattr(mx, "config", None))
+    if config is None:
+        return nullcontext()  # an mlx from before that, such as the tests' one
+    return cast(
+        AbstractContextManager[object],
+        config.scoped_update(
+            MLX_MAX_OPS_PER_BUFFER=_UNCUT, MLX_MAX_MB_PER_BUFFER=_UNCUT
+        ),
+    )
+
+
+@final
+@dataclass
+class _Alone:
+    """What the first node does while a single reply is written, until its next token is there"""
+
+    uid: int
+    guesser: Guesser
+    # So many of the reply's tokens the guesser has read
+    read: int = 0
+
+
+def _half_ahead(self: GenerationBatch, split: SplitByLayers) -> Ahead | None:
+    """The first node's half of the next step, for the token that will probably be chosen"""
+    sampler = (self.samplers or [None])[0]
+    if not (guesses() and isinstance(sampler, OfSplit)) or sampler.shows_logprobs:
+        return None
+    alone = cast(_Alone | None, getattr(self, "_alone", None))
+    if alone is None or alone.uid != self.uids[0]:
+        logger.info(
+            f"the first node has guessed {TALLY.right} tokens right, {TALLY.wrong} wrong"
+        )
+        alone = _Alone(self.uids[0], guesser_of(sampler.prompt))
+        self._alone = alone  # pyright: ignore[reportAttributeAccessIssue]
+    count = self._num_tokens[0]
+    alone.guesser.read(self.tokens[0][len(self.tokens[0]) - count + alone.read :])
+    alone.read = count
+    token = alone.guesser.guess()
+    if token is None:
+        return None
+    # MLX writes keys and values in place only when the GPU has done with the step before
+    split.wait_for_own_half()
+    cache = copies(self.prompt_cache)
+    with _uncut_command_buffers():
+        half = split.half_ahead(mx.array([[token]], dtype=mx.uint32), cache)
+        mx.async_eval(*_lazy_cache_metadata(cache))
+    return Ahead(token, half, cache)
 
 
 def _awake(batch: GenerationBatch, split: SplitByLayers) -> Awake:
@@ -185,18 +222,41 @@ def _step_of_split(
     reshape: that would be new work for the GPU, and end after everything the GPU was given
     before. On the second node this is the other group's step, which waits for the first node."""
     tokens, shown = cast(mx.array, self._next_tokens), self._next_logprobs
+    # In the first step they are a prompt's last ones
+    are_chosen = self._current_tokens is not None
     self._current_tokens, self._current_logprobs = tokens, shown
+    count = len(self.uids)
+    alone, awake = count == 1 and is_alone(self), _awake(self, split)
+    ahead: Ahead | None = None
+    if split.is_first and alone and are_chosen:
+        # Its GPU has done its half, or is about to, and the token takes as long again
+        ahead = _half_ahead(self, split)
+        if ahead is None:
+            keep_busy(awake.busy_for)
     mx.eval(tokens)
     written = cast(list[int], tokens.tolist())
 
-    count = len(written)
-    busy_for = _awake(self, split).step(alone=count == 1 and is_alone(self))
+    awake.step(alone=alone)
     if not split.is_first:
-        keep_busy(busy_for)
-    on_both = any(isinstance(it, ShowsLogprobs) for it in self.samplers or ())
+        keep_busy(awake.busy_for)
+    on_both = any(
+        isinstance(it, OfSplit) and it.shows_logprobs for it in self.samplers or ()
+    )
+    if ahead is not None and [ahead.token] != written:
+        # It has to be over, and forgotten, before the reply's own keys and values are written
+        # where it has written its own
+        split.wait_for_own_half()
+        ahead = None
+        TALLY.wrong += 1
     with _uncut_command_buffers():
-        rows = mx.array([[token] for token in written], dtype=tokens.dtype)
-        logits = split.write(self.model, rows, self.prompt_cache, on_both=on_both)
+        if ahead is not None:
+            self.prompt_cache = ahead.cache
+            split.hand_over(ahead.half)
+            logits = None
+            TALLY.right += 1
+        else:
+            rows = mx.array([[token] for token in written], dtype=mx.uint32)
+            logits = split.write(self.model, rows, self.prompt_cache, on_both=on_both)
         chosen: mx.array | None = None
         next_shown: mx.array | list[None] = [None] * count
         if logits is not None:
@@ -212,8 +272,6 @@ def _step_of_split(
         if isinstance(next_shown, mx.array) and not split.is_first:
             mx.async_eval(next_shown)
         mx.async_eval(*_lazy_cache_metadata(self.prompt_cache))
-    if split.is_first:
-        keep_busy(busy_for)
 
     if isinstance(shown, mx.array):
         mx.eval(shown)
