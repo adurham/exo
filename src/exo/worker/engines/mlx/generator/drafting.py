@@ -47,6 +47,12 @@ type Unread = tuple[mx.array | None, list[int]]
 _WORDS: Final = 3
 # As ExoBatchGenerator has it for a request without one
 _NO_SEED: Final = 42
+# How many guesses say whether they pay for a reply, how much less each older one counts, and for how
+# many steps the head isn't asked if they don't
+_TRIES: Final = 12
+_FORGETS: Final = 0.95
+_FIRST_REST: Final = 16
+_LONGEST_REST: Final = 64
 # What a row costs in a group that has fewer than the other one, and in one that has more
 _WITH_THE_OTHER: Final = 0.5
 _ALONE: Final = 1.5
@@ -125,9 +131,49 @@ class Writer(Protocol):
         """What everything is computed in"""
         ...
 
-    def rest(self, *, alone: bool) -> None:
-        """A step's end, before anybody waits for the next one"""
+    def between(self, *, rows: int, then: int, alone: bool) -> None:
+        """A step with so many rows is over, and the next one of these replies has `then`"""
         ...
+
+    def rest(self) -> None:
+        """This node has started all that it can, before it waits for the other one"""
+        ...
+
+
+@final
+class Luck:
+    """Whether guessing pays for a reply that has its steps to itself. It costs time, right or wrong,
+    and there are texts that the head can't guess. Then it stops for some steps, and tries again.
+    (Beside others the head is asked anyway, and what is checked is what is likely enough)"""
+
+    def __init__(self) -> None:
+        # Of the last guesses, the older ones for less: how often, how many were checked, and right
+        self._rounds = self._checked = self._right = 0.0
+        self._since, self._rests, self._next_rest = 0, 0, _FIRST_REST
+
+    def saw(self, checked: int, right: int) -> None:
+        self._rounds = self._rounds * _FORGETS + 1
+        self._checked = self._checked * _FORGETS + checked
+        self._right = self._right * _FORGETS + right
+        self._since += 1
+
+    def rests(self, costs: "Costs", replies: int) -> bool:
+        """Whether there is no guess for it now. `replies`: that are written in the same steps"""
+        if replies > 1:
+            return False
+        if self._rests:
+            self._rests -= 1
+            return True
+        if self._since < _TRIES:
+            return False
+        checked, right = self._checked / self._rounds, self._right / self._rounds
+        if costs.pays(checked, right):
+            self._next_rest = _FIRST_REST
+            return False
+        # After it, a few tries say whether that has changed
+        self._rests, self._since = self._next_rest - 1, _TRIES - 3
+        self._next_rest = min(_LONGEST_REST, 2 * self._next_rest)
+        return True
 
 
 @final
@@ -156,6 +202,9 @@ class _Reply:
         self.matcher = self.stops.matcher()
         # What the head hasn't seen yet
         self.unread: list[Unread] = [(None, [self.next])]
+        self.luck = Luck()
+        # Whether `guesses` is what the head thinks, and not nothing because it wasn't asked
+        self.was_asked = False
 
     def takes(self, token: int) -> str | None:
         """One more token of its answer. Why it is the last one, if it is"""
@@ -241,8 +290,13 @@ class Costs:
     first: float = 13.0
     row: float = 2.8
     # Guessing, for one reply, and for each more
-    guess: float = 3.0
+    guess: float = 3.5
     guess_more: float = 0.6
+
+    def pays(self, checked: float, right: float) -> bool:
+        """Whether so many right guesses a step of one reply bring what so many checked ones cost,
+        or nearly"""
+        return right * self.first > 0.85 * (self.guess + checked * self.row)
 
     def worth(
         self, chances: Sequence[Sequence[float]], beside: int | None = None
@@ -396,15 +450,20 @@ class Group:
                 other.launch()
             return
         news, plans = self._news(flight, alive, others)
+        self._writer.between(
+            rows=sum(map(len, flight.tokens)),
+            then=len(plans) + sum(map(len, plans)),
+            alone=len(self) == 1 and not any(map(len, others)),
+        )
         for other in others:
             other.launch()
         spans, taken = flight.spans(), [1] * len(flight.replies)
         over: dict[int, GenerationBatch.Response] = {}
         for n, tokens, guesses in zip(alive, news, plans, strict=True):
             reply, right = flight.replies[n], len(tokens) - 1
-            self._tally.count(len(flight.tokens[n]) - 1, right)
             taken[n] = right + 1
             reply.guesses = guesses
+            m = 0
             for m, token in enumerate(tokens):
                 reason = reply.takes(token)
                 reply.tokens.append(token)
@@ -429,6 +488,7 @@ class Group:
                 else:
                     reply.ends = response
                 break
+            self._tally.count(len(flight.tokens[n]) - 1, m)
             reply.next = tokens[-1]
         flight.written.went.settle(taken)
         for n, response in over.items():
@@ -461,6 +521,9 @@ class Group:
             news = [
                 _confirmed(flight.tokens[n], chosen[slice(*spans[n])]) for n in alive
             ]
+            for n, tokens in zip(alive, news, strict=True):
+                if (reply := flight.replies[n]).was_asked:
+                    reply.luck.saw(len(flight.tokens[n]) - 1, len(tokens) - 1)
             words = []
             guessed = self._guessed(flight, alive, news, others)
             for tokens, own in zip(news, guessed, strict=True):
@@ -492,7 +555,10 @@ class Group:
                 reply, start = flight.replies[n], spans[n][0]
                 reply.unread.append((hidden[:, start : start + len(tokens)], tokens))
                 # The next step brings one token in any case
-                if not reply.is_over_with([*tokens, -1]):
+                reply.was_asked = not reply.is_over_with(
+                    [*tokens, -1]
+                ) and not reply.luck.rests(self._costs, len(alive))
+                if reply.was_asked:
                     asked.append((at, reply))
                     own = [it.rows[n] for it in self.caches if hasattr(it, "rows")]
                     batch.append(News(own, reply.unread))
@@ -503,19 +569,18 @@ class Group:
         for other in others:
             other.launch(_FOR_NOW)
         mx.eval(best, likely)
-        chances = [
-            own[: reply.max_tokens - reply.count - len(news[at]) - 1]
-            for (at, reply), own in zip(
-                asked, cast(list[list[float]], likely.tolist()), strict=True
-            )
-        ]
-        beside = max((it.rows() for it in others), default=0)
-        counts = self._costs.worth(chances, beside or None)
-        for (at, reply), own, count in zip(
-            asked, cast(list[list[int]], best.tolist()), counts, strict=True
+        chances: list[list[float]] = [[] for _ in alive]
+        for (at, reply), own in zip(
+            asked, cast(list[list[float]], likely.tolist()), strict=True
         ):
             reply.unread = []
-            guesses[at] = own[:count]
+            chances[at] = own[: reply.max_tokens - reply.count - len(news[at]) - 1]
+        beside = max((it.rows() for it in others), default=0)
+        counts = self._costs.worth(chances, beside or None)
+        for (at, _), own in zip(
+            asked, cast(list[list[int]], best.tolist()), strict=True
+        ):
+            guesses[at] = own[: counts[at]]
         return guesses
 
     # --- The start of the next one
@@ -690,5 +755,5 @@ class Drafted(GenerationBatch):
                 responses += group.take_off(
                     waits=others_fly and self._writer.chooses and self._writer.is_split
                 )
-            self._writer.rest(alone=len(self) == 1)
+            self._writer.rest()
         return responses

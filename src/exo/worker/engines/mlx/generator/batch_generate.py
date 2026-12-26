@@ -1813,7 +1813,9 @@ class ExoBatchGenerator:
             return
         is_split = split_by_layers(self.model) is not None
         if not is_split and self.group is not None and self.group.size() > 1:
-            logger.warning("no drafts: every layer of this Qwen4 is split over the nodes")
+            logger.warning(
+                "no drafts: every layer of this Qwen4 is split over the nodes"
+            )
             return
         writer: Writer | None = None
         try:

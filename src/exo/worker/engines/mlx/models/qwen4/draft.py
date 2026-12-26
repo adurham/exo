@@ -272,14 +272,18 @@ def load(directory: Path, model: Qwen4MoeModel) -> DraftHead | None:
     return DraftHead(_built(config, weights), model)
 
 
-def _built(config: dict[str, Any], weights: dict[str, mx.array]) -> Qwen4ExpMTPDraftModel:
+def _built(
+    config: dict[str, Any], weights: dict[str, mx.array]
+) -> Qwen4ExpMTPDraftModel:
     head = Qwen4ExpMTPDraftModel(ModelArgs.from_dict(config))
     weights = head.sanitize(weights)
     how = cast(
         dict[str, Any], config.get("quantization") or config.get("quantization_config")
     )
     if how:
-        common = {name: how[name] for name in ("group_size", "bits", "mode") if name in how}
+        common = {
+            name: how[name] for name in ("group_size", "bits", "mode") if name in how
+        }
 
         def quantized(path: str, module: nn.Module) -> bool | dict[str, Any]:
             if not hasattr(module, "to_quantized") or f"{path}.scales" not in weights:

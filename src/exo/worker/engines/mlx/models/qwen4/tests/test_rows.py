@@ -95,7 +95,16 @@ def test_every_row_is_what_it_is_alone(
         contents.append([])
         for token in own:
             logits[-1] += _bits([model(mx.array([[token]]), cache=cache)[0, -1]])
-            contents[-1].append(_bits(_content([it.extract(0) if not hasattr(it, "history") else it.share() for it in cache])))
+            contents[-1].append(
+                _bits(
+                    _content(
+                        [
+                            it.extract(0) if not hasattr(it, "history") else it.share()
+                            for it in cache
+                        ]
+                    )
+                )
+            )
 
     caches = _merge_caches([_read(model, prompt) for prompt in prompts])
     done = [0] * len(prompts)

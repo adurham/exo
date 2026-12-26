@@ -18,6 +18,7 @@ from mlx_lm.sample_utils import make_sampler
 from exo.worker.engines.mlx.generator.drafting import (
     Costs,
     Drafted,
+    Luck,
     News,
     Seeded,
     _confirmed,
@@ -77,15 +78,28 @@ def _prompt(seed: int, length: int | None = None) -> list[int]:
 def _bits(cache: Sequence[Any]) -> list[bytes]:
     """What is in one reply's caches of the model"""
     parts = [it.state if hasattr(it, "history") else it.cache for it in cache]
-    return [np.array(it).tobytes() for _, it in tree_flatten(parts) if isinstance(it, mx.array)]
+    return [
+        np.array(it).tobytes()
+        for _, it in tree_flatten(parts)
+        if isinstance(it, mx.array)
+    ]
 
 
 def _written(gen: BatchGenerator, asks: Sequence[Ask], model: Model) -> list[Reply]:
     """The replies to `asks`, whose prompts are read but for the last two tokens"""
     replies, uids = [Reply() for _ in asks], dict[int, int]()
     step = 0
-    while step <= max(it.at for it in asks) or len(gen._generation_batch) or gen._unprocessed_sequences or len(gen._prompt_batch):
-        gone = [uid for uid, n in uids.items() if asks[n].leaves == step and replies[n].why is None]
+    while (
+        step <= max(it.at for it in asks)
+        or len(gen._generation_batch)
+        or gen._unprocessed_sequences
+        or len(gen._prompt_batch)
+    ):
+        gone = [
+            uid
+            for uid, n in uids.items()
+            if asks[n].leaves == step and replies[n].why is None
+        ]
         if gone:
             gen.remove(gone)
             for uid in gone:
@@ -127,7 +141,9 @@ def _alone(model: Model, asks: Sequence[Ask]) -> list[Reply]:
     found: list[Reply] = []
     for ask in asks:
         gen = BatchGenerator(model, stop_tokens=STOPS)
-        only = Ask(ask.prompt, ask.limit, sampler=ask.sampler, processors=ask.processors)
+        only = Ask(
+            ask.prompt, ask.limit, sampler=ask.sampler, processors=ask.processors
+        )
         found += _written(gen, [only], model)
     return found
 
@@ -166,7 +182,12 @@ class Oracle:
 
 
 def _drafted(
-    model: Model, asks: Sequence[Ask], known: list[Reply], groups: int, most: int, right: float = 0.7
+    model: Model,
+    asks: Sequence[Ask],
+    known: list[Reply],
+    groups: int,
+    most: int,
+    right: float = 0.7,
 ) -> tuple[list[Reply], Drafted]:
     class Text(type(model.language_model)):
         def make_cache(self) -> list[Any]:
@@ -230,13 +251,18 @@ def test_replies_are_what_they_are_alone(model: Model, groups: int, most: int) -
 
 @pytest.mark.parametrize("right", [0.0, 1.0])
 def test_a_head_that_is_never_or_always_right(model: Model, right: float) -> None:
-    asks = [Ask(_prompt(seed), 30 + seed) for seed in range(20, 24)]
+    asks = [Ask(_prompt(seed), 60 + seed) for seed in range(20, 24)]
+    asks += [Ask(_prompt(8), 120, at=90), Ask(_prompt(7), 120, at=90)]
     alone = _alone(model, asks)
     replies, drafted = _drafted(model, asks, alone, 2, 3, right)
     _same(replies, alone, asks)
     tally = drafted.tally
-    # Behind the end of a reply the head knows nothing
-    assert tally.right > 0.9 * tally.checked if right else tally.right == 0
+    if right:
+        # Behind the end of a reply the head knows nothing
+        assert tally.right > 0.9 * tally.checked
+    else:
+        assert tally.right == 0
+        assert tally.checked
 
 
 @pytest.mark.parametrize("groups", [1, 2])
@@ -271,7 +297,9 @@ def test_a_thought_ends_at_the_same_token(model: Model) -> None:
     """The processor that ends a thought looks at the tokens so far, also at drafted ones"""
 
     def limiter() -> list[Any]:
-        found = make_reasoning_budget_limiter(5, 6, 17, starts_in_thinking=True, prompt_token_count=2)
+        found = make_reasoning_budget_limiter(
+            5, 6, 17, starts_in_thinking=True, prompt_token_count=2
+        )
         assert found is not None
         return [found]
 
@@ -290,8 +318,42 @@ def test_only_likely_guesses_are_checked_and_fewer_of_many_replies() -> None:
     assert costs.worth([[0.99, 0.05, 0.99]]) == [1]
     assert costs.worth([[0.6, 0.9, 0.9]]) == [3]
     assert costs.worth([[0.5, 0.9, 0.9]] * 8) == [0] * 8
-    assert costs.worth([[0.99, 0.98], [], [0.3]] + [[0.97]] * 5) == [2, 0, 0, 1, 1, 1, 1, 1]
+    assert costs.worth([[0.99, 0.98], [], [0.3]] + [[0.97]] * 5) == [
+        2,
+        0,
+        0,
+        1,
+        1,
+        1,
+        1,
+        1,
+    ]
     assert costs.worth([]) == []
+
+
+def test_a_head_that_guesses_badly_gets_some_rest() -> None:
+    costs, luck = Costs(), Luck()
+
+    def asked(steps: int, checked: int, right: Callable[[int], int]) -> list[bool]:
+        found: list[bool] = []
+        for n in range(steps):
+            found.append(not luck.rests(costs, 1))
+            if found[-1]:
+                luck.saw(checked, right(n))
+        return found
+
+    assert all(asked(40, 3, lambda _: 2)), "two of three right pay"
+    bad = asked(200, 2, lambda _: 0)
+    assert all(bad[:3]), "one bad guess says nothing"
+    assert sum(bad) < 50, "but many do, and the rests get longer"
+    assert any(bad[100:]), "it is tried again all the same"
+    # The text changes: from the next try on it guesses again
+    good = asked(200, 3, lambda _: 3)
+    assert sum(good) > 100 and all(good[-80:])
+    assert costs.pays(1.0, 0.7) and not costs.pays(1.0, 0.3)
+    # Beside others the head is asked in any case
+    assert sum(asked(60, 3, lambda _: 0)) < 60
+    assert not luck.rests(costs, 2)
 
 
 def test_both_groups_get_about_as_many_rows() -> None:

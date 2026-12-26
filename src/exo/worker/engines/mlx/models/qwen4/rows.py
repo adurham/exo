@@ -84,9 +84,7 @@ class Layout:
         return min(self.counts) == self.width
 
     def spans(self) -> list[tuple[int, int]]:
-        return [
-            (at, at + n) for at, n in zip(self.starts, self.counts, strict=True)
-        ]
+        return [(at, at + n) for at, n in zip(self.starts, self.counts, strict=True)]
 
     def lasts(self) -> list[int]:
         return [stop - 1 for _, stop in self.spans()]
@@ -850,7 +848,10 @@ def mix(
 
     def some(at: int, step: int) -> tuple[mx.array, mx.array, mx.array]:
         part = streams[:, at : at + step]
-        before = pending and (pending[0][:, at : at + step], pending[1][:, at : at + step])
+        before = pending and (
+            pending[0][:, at : at + step],
+            pending[1][:, at : at + step],
+        )
         if step == 1:
             return site.mix(part, before)
         mixed, kept, gates = hyper_connection.mix(
@@ -1084,7 +1085,12 @@ def _switch(block: Qwen4SparseMoeBlock, x: mx.array) -> tuple[mx.array, mx.array
     if _routes(block, x):
         chosen, scores, shares = _route_kernel()(
             inputs=[gates[0]],
-            template=[("T", x.dtype), ("E", block.num_experts), ("K", k), ("ROWS", rows)],
+            template=[
+                ("T", x.dtype),
+                ("E", block.num_experts),
+                ("K", k),
+                ("ROWS", rows),
+            ],
             grid=(32 * rows, 1, 1),
             threadgroup=(32 * rows, 1, 1),
             output_shapes=[(rows, k), (rows, k), (rows * k, rows + 1)],
@@ -1110,9 +1116,7 @@ def experts(block: Qwen4SparseMoeBlock, x: mx.array) -> mx.array:
         shared.down_proj,
         swiglu(project(shared.gate_proj, x), project(shared.up_proj, x)),
     )
-    shared_y = qwen4_moe._shared_scaled(
-        shared_y, project(block.shared_expert_gate, x)
-    )
+    shared_y = qwen4_moe._shared_scaled(shared_y, project(block.shared_expert_gate, x))
     return mx.addmm(shared_y[..., None, :], scores[..., None, :], y).squeeze(-2)
 
 

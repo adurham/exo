@@ -146,6 +146,42 @@ def test_the_next_turn_starts_from_the_cached_prompt(pair: Ranks, alone: Ranks) 
     assert after.answers == whole.answers
 
 
+@pytest.mark.parametrize("nodes", [1, 2])
+def test_drafts_make_fewer_steps_and_no_other_words(alone: Ranks, nodes: int) -> None:
+    """Also if the head is asked again after a rest, for which it has to know all that was written
+    meanwhile (`_with_drafts` looks at that)"""
+    chats = {"a": _tokens(700, 5), "b": _tokens(500, 6), "c": _tokens(40, 9)}
+    first = Script([Ask(name, chat, 90) for name, chat in chats.items()])
+    (whole,) = alone.run(first)
+    turns = Script(
+        [
+            Ask(name, [*chat, *whole.answers[name], *_tokens(30, 7)], 60)
+            for name, chat in chats.items()
+        ],
+        keep_cache=True,
+    )
+    (next_,) = alone.run(turns)
+    single = Script([Ask("long", _tokens(40, 1), 120)])
+    (by_itself,) = alone.run(single)
+    assert len(by_itself.answers["long"]) > 50
+    for wrong, share in ((25, 0.4), (100, 0.0)):
+        cut = 2 if nodes == 2 else None
+        environment = ENVIRONMENT | {"EXO_PP_GROUPS": "2"} | _drafts(wrong)
+        with Ranks(nodes, environment, cut) as ranks:
+            before, after = ranks.run(first), ranks.run(turns)
+            one = ranks.run(single)[-1]
+        for record, right in ((before[-1], whole), (after[-1], next_)):
+            assert record.answers == right.answers
+            steps, checked, hits = record.drafts
+            assert steps + hits == sum(map(len, right.answers.values()))
+            assert checked and hits >= share * checked
+        assert all(it.answers == after[-1].answers for it in after)
+        assert min(after[-1].cached.values()) > 0
+        assert one.answers == by_itself.answers
+        steps, checked, _ = one.drafts
+        assert (checked < steps) == (wrong == 100), "with bad guesses it rests"
+
+
 @pytest.mark.parametrize("late", range(5))
 @pytest.mark.parametrize("first", [0, 1])
 def test_a_cancellation_that_reaches_one_rank_first(
@@ -178,7 +214,11 @@ def test_others_go_on_while_a_long_prompt_is_read(pair: Ranks, alone: Ranks) -> 
     # An answer has a token in every step, or some, and a short prompt doesn't wait for the long one
     chat = len(split.answers["chat"])
     steps = split.last_step["chat"] - split.first_step["chat"]
-    assert 50 < chat - 1 == steps + split.drafts[2] if not split.drafts[0] else steps < chat
+    assert (
+        50 < chat - 1 == steps + split.drafts[2]
+        if not split.drafts[0]
+        else steps < chat
+    )
     assert split.first_step["short"] < split.first_step["long"]
 
 

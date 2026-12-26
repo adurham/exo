@@ -630,7 +630,11 @@ def _with_drafts(wrong: int) -> None:
                     right = self.after(tokens[:-1])[1]
                     if not np.allclose(rows[-1, 1:], right, rtol=2e-2, atol=2e-2):
                         near = [
-                            float(np.abs(rows[n, 1:] - self.after(tokens[: n + 1])[1]).max())
+                            float(
+                                np.abs(
+                                    rows[n, 1:] - self.after(tokens[: n + 1])[1]
+                                ).max()
+                            )
                             for n in range(len(rows))
                         ]
                         raise AssertionError(

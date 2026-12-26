@@ -109,7 +109,9 @@ class _Model(Qwen4Model):
     ) -> mx.array:
         out = super().__call__(inputs, inputs_embeds, mask, cache, position_ids)
         # A padded batch is read one prompt after the other: those calls have taken it
-        hidden = cast(mx.array | None, self.hyper_connection_mixer.__dict__.pop("seen", None))
+        hidden = cast(
+            mx.array | None, self.hyper_connection_mixer.__dict__.pop("seen", None)
+        )
         if hidden is not None:
             read_prompt(self.head, hidden, inputs, cache)
         return out
@@ -130,7 +132,9 @@ def _start(inner: Qwen4Model, tokens: Sequence[Sequence[int]]) -> mx.array:
     return mx.tile(inner.embed_tokens(flat), (1, 1, inner.args.hc_count))
 
 
-def _pairs(own: DraftRows, parts: Sequence[Unread]) -> tuple[mx.array | None, list[int]]:
+def _pairs(
+    own: DraftRows, parts: Sequence[Unread]
+) -> tuple[mx.array | None, list[int]]:
     """Hidden states of the model, and the token behind each"""
     known = [
         (there, tokens)
@@ -219,7 +223,9 @@ class WholeWriter:
     def scope(self) -> AbstractContextManager[object]:
         return nullcontext()
 
-    def rest(self, *, alone: bool) -> None: ...
+    def between(self, *, rows: int, then: int, alone: bool) -> None: ...
+
+    def rest(self) -> None: ...
 
 
 @final
@@ -269,9 +275,7 @@ class HalfWriter:
                 What.FINAL, None, (1, count, size), stage.final_dtype, self._about
             )
             return Written(went, rows.project(self._lm_head, final)[0], None)
-        came = exchanges.on_both(
-            What.CUT, None, at_cut, stage.cut_dtype, self._about
-        )
+        came = exchanges.on_both(What.CUT, None, at_cut, stage.cut_dtype, self._about)
         hidden, went, parts = rows.run_layers(
             stage.layers, came, tokens, caches, marks=self._marks, waits=True
         )
@@ -290,8 +294,6 @@ class HalfWriter:
         if words is not None:
             # It knows them. What came before has to have been meant for it, though
             exchanges.check(exchanges.count - 1)
-            # Now the first node does its half
-            keep_busy(self._awake.busy_for)
             return words
         mx.eval(both)
         exchanges.check(exchanges.count)
@@ -309,9 +311,17 @@ class HalfWriter:
     def scope(self) -> AbstractContextManager[object]:
         return uncut_command_buffers()
 
-    def rest(self, *, alone: bool) -> None:
-        self._awake.step(alone=alone)
-        if self._stage.is_first:
+    def between(self, *, rows: int, then: int, alone: bool) -> None:
+        # Only between steps of one token, as without drafts. With four the loop would be 10 ms long.
+        # In some texts the GPU had a lower clock then, the loop took twice as long, and the step 34
+        # ms in place of 24 (2026-12-26). Without it these steps are 0.4 ms longer at most
+        self._awake.step(alone=alone and rows == then == 1)
+        if self.chooses:
+            # The first node does its half now
+            keep_busy(self._awake.busy_for)
+
+    def rest(self) -> None:
+        if not self.chooses:
             # Behind its half comes the second node's
             keep_busy(self._awake.busy_for)
 
