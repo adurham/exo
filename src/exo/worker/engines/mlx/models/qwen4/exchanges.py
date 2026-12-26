@@ -27,7 +27,10 @@ import mlx.core as mx
 # message each way (MLX_JACCL_RELIABLE_MAX_SZ=2, MLX_JACCL_RELIABLE_SMALL_CHUNKS)
 AT_ONCE = 3 * (16 * 1024 - 12)
 # All goes over as whole numbers of 32 bits, so nothing is rounded, and a -0 stays one
-_TAG: Final = 3
+# Words of a node's tag, the last one of them empty: what comes behind both tags starts at a
+# multiple of 32 bytes, as every array of the whole model does. MLX chooses kernels by that, too:
+# behind 24 bytes, the LM head had another one from four replies on, with other rounding
+_TAG: Final = 4
 
 
 class What(IntEnum):
@@ -84,7 +87,7 @@ class Exchanges:
         self._digest = zlib.crc32(
             repr((int(what), tuple(shape), about)).encode(), self._digest
         )
-        tag, nothing = [self.count, int(what), self._digest], [0] * _TAG
+        tag, nothing = [self.count, int(what), self._digest, 0], [0] * _TAG
         tags = [*tag, *nothing] if self._is_first else [*nothing, *tag]
         with mx.stream(mx.Device(mx.cpu)):
             flat = None if mine is None else mine.reshape(-1).view(mx.uint32)
@@ -130,6 +133,6 @@ class Exchanges:
 
 
 def _in_words(tag: list[int]) -> str:
-    count, what, digest = tag
+    count, what, digest, _ = tag
     name = What(what).name.lower() if what in set(What) else f"unknown ({what})"
     return f"exchange {count}, {name}, checksum {digest:08x}"

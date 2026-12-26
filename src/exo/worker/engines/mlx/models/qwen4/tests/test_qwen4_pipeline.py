@@ -435,17 +435,17 @@ def test_what_a_node_sends_unheard_is_little_and_started_by_itself(
     # The first time the zeros are made, too
     what_starts(prompt, model.make_cache())
     cache = model.make_cache()
-    # 100 tokens of 4 * 128 float32: 204,800 bytes at the cut, and 24 of the two tags. Then what
+    # 100 tokens of 4 * 128 float32: 204,800 bytes at the cut, and 32 of the two tags. Then what
     # is made of the sums on the CPU, for the GPU
-    parts = [f"sum of {size}" for size in (49_116, 49_116, 49_116, 49_116, 8_360)]
+    parts = [f"sum of {size}" for size in (49_116, 49_116, 49_116, 49_116, 8_368)]
     assert what_starts(prompt, cache) == (
         ["wait", *parts, "start"] if rank == 0 else ["wait", *parts, "start", "wait"]
     )
 
     what_starts([5], cache)
     # The first node's GPU gets the very first layer alone, then those from the n-gram table's on
-    layers, cut = ["start"] * (3 if rank == 0 else 1), ["sum of 2072"]
-    final = ["sum of 536"]
+    layers, cut = ["start"] * (3 if rank == 0 else 1), ["sum of 2080"]
+    final = ["sum of 544"]
     assert what_starts([5], cache) == (
         ["wait", *layers, *cut, *final]
         if rank == 0
@@ -466,7 +466,7 @@ def test_what_a_node_sends_unheard_is_little_and_started_by_itself(
     stage.from_the_second(None if rank == 0 else mx.array([1, 1], mx.uint32), 2)
     sums.log.clear()
     said, number = stage.from_the_second(chosen, 2)
-    assert sums.log == ["sum of 32"] and number == stage.exchanges.count
+    assert sums.log == ["sum of 40"] and number == stage.exchanges.count
     assert rank == 0 or said.tolist() == [7, 9]
     # Whoever else asks the model still gets the logits on both
     assert what_starts([5], cache)[-1:] == final

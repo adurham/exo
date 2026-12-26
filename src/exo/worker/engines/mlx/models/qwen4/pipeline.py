@@ -171,13 +171,15 @@ class Stage(Qwen4Model):
             final = self._run(inputs, embeds, mask, cache, position_ids)
         if not (_is_step(inputs) and self.comes_back):
             return final
-        return self.exchanges.on_both(
+        both = self.exchanges.on_both(
             What.FINAL,
             None if self.is_first else final,
             final.shape,
             self.final_dtype,
             self.about,
         )
+        # The second node doesn't wait for its own to come back
+        return both if self.is_first else final
 
     def _run(
         self,

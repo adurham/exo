@@ -96,6 +96,26 @@ def test_every_bit_arrives(
         node.check(node.count)
 
 
+def test_what_comes_behind_the_tags_lies_as_in_the_whole_model(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """At a multiple of 32 bytes: MLX chooses kernels by that (use_qmv_mma in quantized.cpp)"""
+    sent: list[mx.array] = []
+
+    def keep(part: mx.array, **_: object) -> mx.array:
+        sent.append(part)
+        return part
+
+    monkeypatch.setattr(mx.distributed, "all_sum", keep)
+    state = mx.full((4, 1, 64), 1.5, dtype=mx.bfloat16)
+    node = Exchanges(cast(Any, None), is_first=False)
+    node.on_both(What.FINAL, state, state.shape, state.dtype, 0)
+    (part,) = sent
+    before = part.nbytes - state.nbytes
+    assert before % 32 == 0
+    assert part[before // 4 :].view(mx.bfloat16).tolist() == [1.5] * state.size
+
+
 def _step(
     *, tokens: int = 2, about: int = 1, width: int = 8
 ) -> tuple[list[Side], list[Side]]:
