@@ -4,7 +4,12 @@ from dataclasses import dataclass, field
 from typing import Any, cast, final
 
 import mlx.core as mx
-from mlx_lm.generate import GenerationBatch, PromptProcessingBatch, generation_stream
+from mlx_lm.generate import (
+    BatchGenerator,
+    GenerationBatch,
+    PromptProcessingBatch,
+    generation_stream,
+)
 
 from exo.worker.engines.mlx.generator.awake import Awake, keep_busy
 from exo.worker.engines.mlx.generator.turns import (
@@ -437,7 +442,27 @@ def _prompt_after_decode_step(
     _original_prompt(self, tokens)
 
 
+_original_remove = cast(
+    Callable[[BatchGenerator, list[int], bool], dict[int, object]],
+    BatchGenerator.remove,
+)
+
+
+def _remove_in_its_stream(
+    self: BatchGenerator, uids: list[int], return_prompt_caches: bool = False
+) -> dict[int, object]:
+    """mlx-lm takes replies out (cancelled ones, and those that a stop sequence ends) in whatever
+    stream is the current one, and not in the steps' own. To the GPU that is another queue. In a
+    model split by layers, where a step waits for the other node, the two queues then waited for
+    each other: on the Studios, whenever a group kept some of its replies and lost others."""
+    if split_by_layers(self.model) is None:
+        return _original_remove(self, uids, return_prompt_caches)
+    with mx.stream(self.stream):
+        return _original_remove(self, uids, return_prompt_caches)
+
+
 def apply_batch_gen_patch() -> None:
+    BatchGenerator.remove = _remove_in_its_stream
     GenerationBatch._step = _patched_step  # pyright: ignore[reportAttributeAccessIssue]
     GenerationBatch.extend = _extend_with_array_logprobs
     PromptProcessingBatch.prompt = _prompt_after_decode_step

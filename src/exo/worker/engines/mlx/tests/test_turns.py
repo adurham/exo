@@ -41,6 +41,7 @@ def exos_step(monkeypatch: pytest.MonkeyPatch) -> None:
     cls = opt_batch_gen.GenerationBatch
     for name in ("_step", "extend"):
         monkeypatch.setattr(cls, name, getattr(cls, name))
+    monkeypatch.setattr(BatchGenerator, "remove", BatchGenerator.remove)
     opt_batch_gen.apply_batch_gen_patch()
 
 
@@ -149,6 +150,37 @@ def test_nobody_gets_anything_of_those_who_were_in_a_group_before(
     assert written(2) == expected
     assert left == [{}] * (2 if how == "all of them" else 1)
     assert joined == [(1, 0)], "there is more than the newcomer's own prompt"
+
+
+@pytest.mark.parametrize("groups", [1, 2])
+@pytest.mark.parametrize("is_first", [True, False])
+def test_who_is_cancelled_is_taken_out_in_the_stream_of_the_steps(
+    model: Model, monkeypatch: pytest.MonkeyPatch, is_first: bool, groups: int
+) -> None:
+    """Else the GPU has two queues, which waited for each other on the Studios: nothing here can
+    show that, but where it was computed"""
+    seen: dict[str, list[str]] = {"step": [], "filter": []}
+
+    def noted(name: str, go: Callable[..., Any]) -> Callable[..., Any]:
+        def call(*of: Any) -> Any:
+            seen[name].append(str(mx.default_stream(mx.default_device())))
+            return go(*of)
+
+        return call
+
+    batch = turns.GenerationBatch
+    monkeypatch.setattr(batch, "_step", noted("step", batch._step))
+    monkeypatch.setattr(batch, "filter", noted("filter", batch.filter))
+    _Half(model, monkeypatch, is_first=is_first)
+    generator = _generator(model, groups)
+    uids = generator.insert([_prompt(it) for it in range(6)], [50] * 6)
+    for _ in range(5):
+        generator.next()
+    seen["filter"].clear()  # those of the prompts' batches
+    generator.remove([uids[0], uids[3]])
+    assert seen["filter"] and {*seen["filter"]} == {*seen["step"]}
+    assert seen["step"][0] != str(mx.default_stream(mx.default_device()))
+    assert len(generator.next()[1]) == 4
 
 
 def test_its_groups_look_like_one_batch(model: Model) -> None:
