@@ -55,7 +55,12 @@ from exo.worker.engines.mlx.constants import (
     KV_GROUP_SIZE,
     MAX_TOKENS,
 )
-from exo.worker.engines.mlx.generator.drafting import Drafted, Seeded, Writer
+from exo.worker.engines.mlx.generator.drafting import (
+    Drafted,
+    Seeded,
+    Token,
+    Writer,
+)
 from exo.worker.engines.mlx.generator.generate import (
     ChunkedPrefillDrive,
     LocalChunkedPrefill,
@@ -5279,6 +5284,9 @@ class ExoBatchGenerator:
                     phase_marks_ms=runner_phase_marks.snapshot_and_clear(),
                 )
                 total_prompt_tokens = len(state.all_prompt_tokens)
+                checked_drafts = right_drafts = 0
+                if isinstance(response, Token):
+                    checked_drafts, right_drafts = response.checked, response.right
                 usage = Usage(
                     prompt_tokens=total_prompt_tokens,
                     completion_tokens=state.completion_tokens,
@@ -5287,7 +5295,11 @@ class ExoBatchGenerator:
                         cached_tokens=state.prefix_hit_length
                     ),
                     completion_tokens_details=CompletionTokensDetails(
-                        reasoning_tokens=state.reasoning_tokens
+                        reasoning_tokens=state.reasoning_tokens,
+                        # adurham fork: Qwen4's own drafts. The accepted ones are among the
+                        # completion's tokens, the others are nowhere else (OpenAI bills them)
+                        accepted_prediction_tokens=right_drafts,
+                        rejected_prediction_tokens=checked_drafts - right_drafts,
                     ),
                 )
 

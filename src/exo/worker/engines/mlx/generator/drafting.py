@@ -60,6 +60,15 @@ _ALONE: Final = 1.5
 _FOR_NOW: Final = 3
 
 
+@dataclass
+class Token(GenerationBatch.Response):
+    """One more token of a reply"""
+
+    # Of the reply's guesses so far: how many have been checked, and how many are in its answer
+    checked: int = 0
+    right: int = 0
+
+
 class Went(Protocol):
     """A step whose rows don't all have to stand"""
 
@@ -194,6 +203,9 @@ class _Reply:
     guesses: list[int] = field(default_factory=list)
     # Tokens of its answer
     count: int = 0
+    # Of its guesses: how many have been checked, and how many are among these tokens
+    checked: int = 0
+    right: int = 0
     seed: int = 0
     # The response to `next`, if it is over with that: only its caches still get it
     ends: GenerationBatch.Response | None = None
@@ -463,20 +475,24 @@ class Group:
             reply, right = flight.replies[n], len(tokens) - 1
             taken[n] = right + 1
             reply.guesses = guesses
+            reply.checked += len(flight.tokens[n]) - 1
             m = 0
             for m, token in enumerate(tokens):
                 reason = reply.takes(token)
                 reply.tokens.append(token)
+                reply.right += m < right
                 row = None
                 if flight.logprobs is not None:
                     row = flight.logprobs[spans[n][0] + m]
-                response = GenerationBatch.Response(
+                response = Token(
                     uid=reply.uid,
                     token=token,
                     logprobs=cast(Any, row),
                     finish_reason=reason,
                     prompt_cache=None,
                     all_tokens=None if reason is None else reply.tokens,
+                    checked=reply.checked,
+                    right=reply.right,
                 )
                 self._responses.append(response)
                 if reason is None:

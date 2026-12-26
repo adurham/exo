@@ -175,9 +175,18 @@ def test_drafts_make_fewer_steps_and_no_other_words(alone: Ranks, nodes: int) ->
             steps, checked, hits = record.drafts
             assert steps + hits == sum(map(len, right.answers.values()))
             assert checked and hits >= share * checked
+            # The client is told, too. (The last token of a reply can be a drafted one, for which
+            # there was no step of its own)
+            assert {it: told[0] for it, told in record.usage.items()} == {
+                it: len(tokens) for it, tokens in right.answers.items()
+            }
+            _, accepted, rejected = map(sum, zip(*record.usage.values(), strict=True))
+            assert accepted + rejected == checked
+            assert hits <= accepted <= hits + len(record.usage)
         assert all(it.answers == after[-1].answers for it in after)
         assert min(after[-1].cached.values()) > 0
         assert one.answers == by_itself.answers
+        assert by_itself.usage == {"long": (len(by_itself.answers["long"]), 0, 0)}
         steps, checked, _ = one.drafts
         assert (checked < steps) == (wrong == 100), "with bad guesses it rests"
 
