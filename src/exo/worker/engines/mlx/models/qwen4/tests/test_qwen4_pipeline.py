@@ -438,12 +438,32 @@ def test_what_a_node_sends_unheard_is_little_and_started_by_itself(
     )
 
     what_starts([5], cache)
-    layers, cut, final = ["start"], ["sum of 2048"], ["sum of 512", "start"]
+    # The first node's GPU gets the very first layer alone, then those from the n-gram table's on
+    layers, cut = ["start"] * (3 if rank == 0 else 1), ["sum of 2048"]
+    final = ["sum of 512", "start"]
     assert what_starts([5], cache) == (
-        ["wait", *layers, *layers, *cut, *final]
+        ["wait", *layers, *cut, *final]
         if rank == 0
         else ["wait", *cut, "start", *layers, *final]
     )
+
+    # A step of the replies: the final state stays where it is, and the tokens come back
+    stage = cast(pipeline.Stage, model.model)
+    stage.from_the_second(None if rank == 0 else mx.zeros(1, mx.uint32), 1)
+    sums.log.clear()
+    logits = stage.write(model, mx.array([[5]]), cache, on_both=False)
+    assert (logits is None) == (rank == 0)
+    assert sums.log == (
+        ["wait", *layers, *cut] if rank == 0 else ["wait", *cut, "start", *layers]
+    )
+    sums.log.clear()
+    chosen = None if rank == 0 else mx.array([7, 9], mx.uint32)
+    stage.from_the_second(None if rank == 0 else mx.array([1, 1], mx.uint32), 2)
+    sums.log.clear()
+    said = stage.from_the_second(chosen, 2)
+    assert sums.log == ["sum of 8"] and (rank == 0 or said.tolist() == [7, 9])
+    # Whoever else asks the model still gets the logits on both
+    assert what_starts([5], cache)[-2:] == final
 
 
 @pytest.mark.parametrize(

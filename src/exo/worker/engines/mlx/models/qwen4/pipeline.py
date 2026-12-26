@@ -3,11 +3,14 @@
 """Qwen4 split by layers over two nodes: the first one has the layers up to the cut, the second one
 the rest (pipeline parallelism; adurham fork).
 
-A forward pass has two hand-overs: the hidden state at the cut goes to the second node, and the
-final one, before the LM head, comes back. So both nodes have the same logits, choose the same
-tokens and do everything else in step, as tensor parallel ranks do (`ranks_compute_together`): to
-exo's engine this is one more model whose ranks compute every token together. Only the layers, and
-with them the caches, are different ones on each node.
+A step of the replies has two hand-overs: the hidden state at the cut goes to the second node, and
+the tokens that this one chooses come back (`_step_of_split` in patches/opt_batch_gen.py). So both
+nodes have the same tokens and do everything else in step, as tensor parallel ranks do
+(`ranks_compute_together`): to exo's engine this is one more model whose ranks compute every token
+together. Only the layers, and with them the caches, are different ones on each node.
+
+Whoever else calls the model gets the logits on both nodes, as from any other model: then the final
+hidden state, before the LM head, comes back.
 
 exo's generic split (PipelineFirstLayer and PipelineLastLayer around a node's layers) doesn't fit:
 
@@ -16,7 +19,7 @@ exo's generic split (PipelineFirstLayer and PipelineLastLayer around a node's la
 - It reads a batch of prompts with padding row by row.
 - The generic ranks each go by their own requests, cancellations and cached prompts.
 
-Both hand-overs are sums over the ranks, to which the one that only receives adds zeros. Over RDMA
+Hand-overs are sums over the ranks, to which the one that only receives adds zeros. Over RDMA
 that is what the links are set up, tested and tuned for (MLX_JACCL_SHARDING_MODE=Tensor). But a
 tensor parallel model's ranks come to each sum at the same moment. Here a node waits for as long as
 the other one takes for its layers, up to seconds for a part of a prompt. Therefore:
@@ -86,9 +89,10 @@ class StagedTextModel(Qwen4TextModel):
         mask: mx.array | None = None,
         position_ids: mx.array | None = None,
     ) -> mx.array | None:
-        if _is_step(inputs):
+        stage = cast(Stage, self.model)
+        if _is_step(inputs) and (stage.comes_back or not stage.is_first):
             return super().__call__(inputs, cache, input_embeddings, mask, position_ids)
-        self.model(inputs, input_embeddings, mask, cache, position_ids)
+        stage(inputs, input_embeddings, mask, cache, position_ids)
         return None
 
 
@@ -102,6 +106,22 @@ class Stage(Qwen4Model):
     final_dtype: mx.Dtype
     # While it reads a padded batch, for which it calls itself with each row
     in_a_row: bool
+    # Whether the final hidden state goes to the first node, and with it the logits
+    comes_back: bool
+
+    def write(
+        self, model: nn.Module, rows: mx.array, cache: list[Any], *, on_both: bool
+    ) -> mx.array | None:
+        """As turns.SplitByLayers has it"""
+        self.comes_back = on_both
+        try:
+            return cast(mx.array | None, model(rows, cache=cache))
+        finally:
+            self.comes_back = True
+
+    def from_the_second(self, tokens: mx.array | None, count: int) -> mx.array:
+        """As turns.SplitByLayers has it"""
+        return self._on_both(tokens, (count,), mx.uint32)
 
     def __call__(
         self,
@@ -131,7 +151,7 @@ class Stage(Qwen4Model):
                 self.in_a_row = False
         else:
             final = self._run(inputs, embeds, mask, cache, position_ids)
-        if not _is_step(inputs):
+        if not (_is_step(inputs) and self.comes_back):
             return final
         both = self._on_both(
             None if self.is_first else final, final.shape, self.final_dtype
@@ -162,8 +182,9 @@ class Stage(Qwen4Model):
             # waiting for that long: macOS ends work that seems to hang
             (mx.async_eval if is_step else mx.eval)(hidden)
 
-        # In a step, give the GPU the first layers while Python builds the next ones: from the
-        # n-gram layer on, whose tokens had to be waited for
+        # In a step, give the GPU the first layers while Python builds the next ones. On the
+        # first node it has nothing to do until then, if this is the only group: it gets the
+        # very first one alone, while the host looks up the n-grams for the second
         every = qwen4_moe._EVAL_EVERY if is_step else 0
         begin = self.ple_idx if self.is_first else 0
         for index, layer in enumerate(self.layers):
@@ -174,7 +195,9 @@ class Stage(Qwen4Model):
                 cache=cache[index],
                 position_ids=position_ids,
             )
-            if every and index >= begin and (index - begin) % every == 0:
+            if every and (
+                index == 0 or index >= begin and (index - begin) % every == 0
+            ):
                 mx.async_eval(hidden)
 
         if self.is_first:
@@ -285,7 +308,7 @@ def pipeline_parallel(
     stage.group = group
     stage.is_first = model_shard_meta.device_rank == 0
     stage.cut_dtype, stage.final_dtype = cut_dtype, final_dtype
-    stage.in_a_row = False
+    stage.in_a_row, stage.comes_back = False, True
     stage.fa_idx = _position(layers, linear=False)
     stage.ssm_idx = _position(layers, linear=True)
     stage.ple_idx = next((i for i, layer in enumerate(layers) if "ple" in layer), 0)

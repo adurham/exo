@@ -1,13 +1,16 @@
-from collections.abc import Callable
+from collections.abc import Callable, Iterator
+from contextlib import contextmanager
 from dataclasses import dataclass, field
-from typing import cast
+from typing import Protocol, cast, final
 
 import mlx.core as mx
 from mlx_lm.generate import GenerationBatch, PromptProcessingBatch, generation_stream
 
-from exo.worker.engines.mlx.generator.turns import gives_way
+from exo.worker.engines.mlx.generator.turns import SplitByLayers, split_by_layers
 
 _PRECOMPUTE_TOP_K = 20
+# More operations, and more megabytes, than any step has
+_UNCUT = 1_000_000
 
 
 @dataclass
@@ -83,7 +86,134 @@ def _lazy_cache_metadata(cache: list[object]) -> list[mx.array]:
     return arrays
 
 
-def _patched_step(self: GenerationBatch) -> tuple[list[int], list[mx.array]]:
+def _log_probabilities(self: GenerationBatch, logits: mx.array) -> mx.array:
+    if any(self.logits_processors or ()):
+        processed_logits: list[mx.array] = []
+        for e in range(len(self.uids)):
+            sample_logits = logits[e : e + 1]
+            if self.logits_processors[e]:
+                history = mx.array(self.tokens[e])
+                for processor in self.logits_processors[e]:
+                    sample_logits = processor(history, sample_logits)
+            processed_logits.append(sample_logits)
+        logits = mx.concatenate(processed_logits, axis=0)
+
+    # Normalise in float32. In bfloat16 the log-probs of the likeliest tokens are
+    # rounded to steps of up to 0.125 and close candidates tie, which changes what
+    # greedy and top-k sampling pick and what the API reports as log-probs.
+    logits = logits.astype(mx.float32)
+    return logits - mx.logsumexp(logits, axis=-1, keepdims=True)
+
+
+def _choose(self: GenerationBatch, logprobs: mx.array) -> mx.array:
+    if not any(self.samplers or ()):
+        return self.fallback_sampler(logprobs)
+    all_samples: list[mx.array] = []
+    for e in range(len(self.uids)):
+        sample_sampler = self.samplers[e] or self.fallback_sampler
+        all_samples.append(sample_sampler(logprobs[e : e + 1]))
+    return mx.concatenate(all_samples, axis=0)
+
+
+@final
+@dataclass(frozen=True)
+class ShowsLogprobs:
+    """The sampler of a request whose client wants to see log-probabilities (adurham fork). In a
+    model split by layers only the node that chooses the tokens has them, unless one asks."""
+
+    sampler: Callable[[mx.array], mx.array]
+
+    def __call__(self, logprobs: mx.array) -> mx.array:
+        return self.sampler(logprobs)
+
+
+class _BufferLimits(Protocol):
+    """What the fork's mlx.core.metal has, and the stubs lack"""
+
+    def get_max_ops_per_buffer(self) -> int: ...
+    def set_max_ops_per_buffer(self, value: int) -> None: ...
+    def get_max_mb_per_buffer(self) -> int: ...
+    def set_max_mb_per_buffer(self, value: int) -> None: ...
+
+
+@contextmanager
+def _uncut_command_buffers() -> Iterator[None]:
+    """MLX gives the GPU what it has collected for it whenever that is more than some operations
+    or megabytes, and lets nobody go on who has given it more than EXO_MAX_ACTIVE_TASKS of such
+    pieces. For a step of a model split by layers that is a trap: none of the second node's ends
+    before the first one's half is there. Here only an evaluation ends a piece, which isn't
+    counted. (A prompt's passes need the limit: it is what bounds their memory.)"""
+    if not hasattr(mx.metal, "set_max_ops_per_buffer"):
+        yield  # not the fork's mlx
+        return
+    metal = cast(_BufferLimits, mx.metal)
+    operations = metal.get_max_ops_per_buffer()
+    megabytes = metal.get_max_mb_per_buffer()
+    try:
+        metal.set_max_ops_per_buffer(_UNCUT)
+        metal.set_max_mb_per_buffer(_UNCUT)
+        yield
+    finally:
+        metal.set_max_ops_per_buffer(operations)
+        metal.set_max_mb_per_buffer(megabytes)
+
+
+def _step_of_split(
+    self: GenerationBatch, split: SplitByLayers
+) -> tuple[list[int], list[mx.array | None]]:
+    """A step of a model split by layers over two nodes (adurham fork). Each node does it for a
+    group of replies while the other one is at work on another group (turns.py), or waits.
+
+    The second node chooses the tokens, for both. Only it has the logits, which saves the first
+    one an LM head: that is a seventh of a step. If a client wants to see log-probabilities, both
+    have them.
+
+    Nobody waits for anything but the tokens, and for them, not for an operation on them, be it a
+    reshape: that would be new work for the GPU, and end after everything the GPU was given
+    before. On the second node this is the other group's step, which waits for the first node."""
+    tokens, shown = cast(mx.array, self._next_tokens), self._next_logprobs
+    self._current_tokens, self._current_logprobs = tokens, shown
+    mx.eval(tokens)
+    written = cast(list[int], tokens.tolist())
+
+    count = len(written)
+    on_both = any(isinstance(it, ShowsLogprobs) for it in self.samplers or ())
+    with _uncut_command_buffers():
+        rows = mx.array([[token] for token in written], dtype=tokens.dtype)
+        logits = split.write(self.model, rows, self.prompt_cache, on_both=on_both)
+        chosen: mx.array | None = None
+        next_shown: mx.array | list[None] = [None] * count
+        if logits is not None:
+            logprobs = _log_probabilities(self, logits[:, -1, :])
+            if not split.is_first:
+                chosen = _choose(self, logprobs).astype(mx.uint32)
+            if on_both:
+                next_shown = logprobs
+        self._next_tokens = split.from_the_second(chosen, count)
+        self._next_logprobs = next_shown  # pyright: ignore[reportAttributeAccessIssue]
+        # The first node computes them when they are due. Now they would keep its GPU waiting
+        # for the second node, and the other group's step with it
+        if isinstance(next_shown, mx.array) and not split.is_first:
+            mx.async_eval(next_shown)
+        mx.async_eval(*_lazy_cache_metadata(self.prompt_cache))
+
+    if isinstance(shown, mx.array):
+        mx.eval(shown)
+    else:
+        rows = cast(list[mx.array | None], shown)
+        mx.eval([row for row in rows if row is not None])
+    for text, token in zip(self.tokens, written, strict=True):
+        text.append(token)
+    return written, list(shown)
+
+
+def _patched_step(
+    self: GenerationBatch,
+) -> tuple[list[int], list[mx.array] | list[mx.array | None]]:
+    split = split_by_layers(self.model)
+    if split is not None:
+        return _step_of_split(self, split)
+
     # GPU-utilization probe (optional). Same pattern as the upstream mlx-lm
     # probe in mlx_lm/generate.py:GenerationBatch._step, copied here because
     # this monkey-patch replaces _step at import time so the upstream probe
@@ -114,31 +244,8 @@ def _patched_step(self: GenerationBatch) -> tuple[list[int], list[mx.array]]:
     if _gpu_probe:
         _t_post_forward = _time.perf_counter()
 
-    if self.logits_processors is not None and any(self.logits_processors):
-        processed_logits: list[mx.array] = []
-        for e in range(len(self.uids)):
-            sample_logits = logits[e : e + 1]
-            if self.logits_processors[e]:
-                history = mx.array(self.tokens[e])
-                for processor in self.logits_processors[e]:
-                    sample_logits = processor(history, sample_logits)
-            processed_logits.append(sample_logits)
-        logits = mx.concatenate(processed_logits, axis=0)
-
-    # Normalise in float32. In bfloat16 the log-probs of the likeliest tokens are
-    # rounded to steps of up to 0.125 and close candidates tie, which changes what
-    # greedy and top-k sampling pick and what the API reports as log-probs.
-    logits = logits.astype(mx.float32)
-    logprobs = logits - mx.logsumexp(logits, axis=-1, keepdims=True)
-
-    if self.samplers is not None and any(self.samplers):
-        all_samples: list[mx.array] = []
-        for e in range(len(self.uids)):
-            sample_sampler = self.samplers[e] or self.fallback_sampler
-            all_samples.append(sample_sampler(logprobs[e : e + 1]))
-        sampled = mx.concatenate(all_samples, axis=0)
-    else:
-        sampled = self.fallback_sampler(logprobs)
+    logprobs = _log_probabilities(self, logits)
+    sampled = _choose(self, logprobs)
 
     self._next_tokens = sampled
     self._next_logprobs = logprobs
@@ -160,18 +267,20 @@ def _patched_step(self: GenerationBatch) -> tuple[list[int], list[mx.array]]:
             values=pending_values,
             selected=pending_selected,
         )
-        begun = [
+        mx.async_eval(
             self._next_tokens,
             self._next_logprobs,
             pending_indices,
             pending_values,
             pending_selected,
-        ]
+            *_lazy_cache_metadata(self.prompt_cache),
+        )
     else:
-        begun = [self._next_tokens, self._next_logprobs]
-    if gives_way(self):
-        begun = []
-    mx.async_eval(*begun, *_lazy_cache_metadata(self.prompt_cache))
+        mx.async_eval(
+            self._next_tokens,
+            self._next_logprobs,
+            *_lazy_cache_metadata(self.prompt_cache),
+        )
 
     if _gpu_probe:
         _t_post_async_eval = _time.perf_counter()
@@ -308,6 +417,6 @@ def _prompt_after_decode_step(
 
 
 def apply_batch_gen_patch() -> None:
-    GenerationBatch._step = _patched_step
+    GenerationBatch._step = _patched_step  # pyright: ignore[reportAttributeAccessIssue]
     GenerationBatch.extend = _extend_with_array_logprobs
     PromptProcessingBatch.prompt = _prompt_after_decode_step

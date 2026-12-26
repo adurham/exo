@@ -96,6 +96,28 @@ def test_answers_are_those_of_an_instance_alone(pair: Ranks, alone: Ranks) -> No
     assert split.answers == whole.answers
 
 
+def test_a_client_that_wants_log_probabilities_gets_them(
+    pair: Ranks, alone: Ranks
+) -> None:
+    """Also from the first of two nodes that have a half of the layers each. It has the logits
+    only for such a client, whose answer is written beside others'."""
+    script = Script(
+        [
+            Ask("chat", _tokens(300, 1), 30),
+            Ask("curious", _tokens(40, 2), 10, at=(4, 4), logprobs=True),
+            Ask("side", _tokens(90, 3), 25, at=(6, 6)),
+        ]
+    )
+    split = _in_step(pair.run(script))
+    (whole,) = alone.run(script)
+    assert split.answers == whole.answers
+    assert split.logprobs.keys() == {"curious"}
+    ours, theirs = split.logprobs["curious"], whole.logprobs["curious"]
+    assert [len(it) for it in ours] == [4] * 10
+    for mine, right in zip(ours, theirs, strict=True):
+        assert all(abs(a - b) < 1e-3 for a, b in zip(mine, right, strict=True))
+
+
 def test_the_next_turn_starts_from_the_cached_prompt(pair: Ranks, alone: Ranks) -> None:
     """Of both chats, though their turns arrive together"""
     chats = {"a": _tokens(700, 5), "b": _tokens(500, 6)}

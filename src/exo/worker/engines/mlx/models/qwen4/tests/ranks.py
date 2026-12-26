@@ -159,6 +159,8 @@ class Ask:
     request_class: str = "interactive"
     seed: int = 0
     temperature: float = 0.0
+    # Its client wants to see log-probabilities
+    logprobs: bool = False
 
 
 @dataclass(frozen=True)
@@ -215,6 +217,8 @@ class Record:
     """What one rank did"""
 
     answers: dict[str, list[int]] = field(default_factory=dict)
+    # Of a request that wants them: its tokens' log-probabilities, and the likeliest ones'
+    logprobs: dict[str, list[list[float]]] = field(default_factory=dict)
     ended: dict[str, str] = field(default_factory=dict)
     # Which step gave a request's first token, and its end
     first_step: dict[str, int] = field(default_factory=dict)
@@ -366,10 +370,13 @@ class _Lane:
                 temperature=ask.temperature,
                 seed=ask.seed,
                 request_class=ask.request_class,
+                logprobs=ask.logprobs,
+                top_logprobs=3 if ask.logprobs else None,
             ),
         )
 
     def run(self, script: Script) -> Record:
+        from exo.shared.types.chunks import TokenChunk
         from exo.shared.types.worker.runner_response import (
             CancelledResponse,
             FinishedResponse,
@@ -394,6 +401,11 @@ class _Lane:
                         continue
                     assert hasattr(result, "token_id"), f"{name}: {result}"
                     record.answers.setdefault(name, []).append(result.token_id)
+                    if isinstance(result, TokenChunk) and result.logprob is not None:
+                        likeliest = [it.logprob for it in result.top_logprobs or ()]
+                        record.logprobs.setdefault(name, []).append(
+                            [result.logprob, *likeliest]
+                        )
                     record.first_step.setdefault(name, step)
                     record.why[name] = result.finish_reason
                     if result.usage is not None:

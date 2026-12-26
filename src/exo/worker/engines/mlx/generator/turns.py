@@ -13,6 +13,7 @@ import copy
 import os
 from typing import Any, Final, Protocol, cast, final, runtime_checkable
 
+import mlx.core as mx
 import mlx.nn as nn
 from mlx_lm.generate import GenerationBatch, _merge_caches
 
@@ -37,9 +38,20 @@ _OF_EACH: Final = (
 
 @runtime_checkable
 class SplitByLayers(Protocol):
-    """The text transformer of a model whose layers are on two nodes, one after the other"""
+    """The text transformer of a model whose layers are on two nodes, one after the other. Both
+    nodes make the same calls in the same order."""
 
     is_first: bool
+
+    def write(
+        self, model: nn.Module, rows: mx.array, cache: list[Any], *, on_both: bool
+    ) -> mx.array | None:
+        """The logits after a token of each reply: on the second node, or `on_both`, else None"""
+        ...
+
+    def from_the_second(self, tokens: mx.array | None, count: int) -> mx.array:
+        """`count` tokens that the second node has chosen, on both. The first one has none."""
+        ...
 
 
 def split_by_layers(model: nn.Module) -> SplitByLayers | None:
@@ -54,17 +66,6 @@ def groups_of_split() -> int:
 
 def groups_of(model: nn.Module) -> int:
     return 1 if split_by_layers(model) is None else groups_of_split()
-
-
-def gives_way(batch: GenerationBatch) -> bool:
-    """Whether the GPU mustn't be handed the rest of a step that a group has just begun, because it
-    begins with what comes back from the second node. The GPU works in the order in which it gets
-    its work: the other group's next step would wait for that, too, in place of being computed
-    meanwhile. What isn't handed to it now is as this group's next step begins."""
-    split = (
-        split_by_layers(batch.model) if getattr(batch, "has_company", False) else None
-    )
-    return split is not None and split.is_first
 
 
 @final
@@ -115,10 +116,8 @@ class Turns(GenerationBatch):
 
     def next(self) -> list[GenerationBatch.Response]:
         """One more token of every reply"""
-        busy = [group for group in self.groups if len(group)]
         responses: list[GenerationBatch.Response] = []
-        for group in busy:
-            group.has_company = len(busy) > 1  # pyright: ignore[reportAttributeAccessIssue]
+        for group in self.groups:
             responses += group.next()
         self._level()
         return responses

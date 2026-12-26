@@ -77,6 +77,7 @@ from exo.worker.engines.mlx.generator.remote_prefill import (
 from exo.worker.engines.mlx.generator.turns import Turns, groups_of
 from exo.worker.engines.mlx.model_layout import text_transformer
 from exo.worker.engines.mlx.models.registry import keeps_think_tags, model_type_of
+from exo.worker.engines.mlx.patches.opt_batch_gen import ShowsLogprobs
 from exo.worker.engines.mlx.phase_marks import runner_phase_marks
 from exo.worker.engines.mlx.sampling import card_sampling_values, resolve_sampling
 from exo.worker.engines.mlx.speculative.qwen4_mtp import is_qwen4_moe_model
@@ -2659,6 +2660,8 @@ class ExoBatchGenerator:
                 top_k=_resolved["top_k"],
                 min_p=_resolved["min_p"],
             )
+            if task_params.logprobs:
+                sampler = ShowsLogprobs(sampler)
 
         # 2026-08-06 cross-rank eligibility divergence fix (bug #6, see
         # docs/batched-decode-n2-admission-handoff-2026-08-05.md, section
@@ -3561,6 +3564,8 @@ class ExoBatchGenerator:
                 top_k=_resolved["top_k"],
                 min_p=_resolved["min_p"],
             )
+            if task_params.logprobs:
+                sampler = ShowsLogprobs(sampler)
             sampler_list.append(sampler)
 
             _rp = _resolved["repetition_penalty"]
