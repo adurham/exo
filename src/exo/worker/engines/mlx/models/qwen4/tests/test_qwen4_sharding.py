@@ -16,7 +16,7 @@ import socket
 from collections.abc import Callable
 from functools import wraps
 from pathlib import Path
-from typing import Any, Literal
+from typing import Any, Literal, final
 
 import mlx.core as mx
 import mlx.nn as nn
@@ -24,6 +24,11 @@ import numpy as np
 import pytest
 from mlx.utils import tree_flatten
 from mlx_lm.models.qwen4_moe import Model, ModelArgs
+
+from exo.worker.engines.mlx.models.qwen4.sharding import (
+    OfAllRanks,
+    Qwen4MoeShardingStrategy,
+)
 
 VOCAB = 96
 # Two chunks of prompt, then token by token; past the first chunk the sparse attention's index
@@ -120,8 +125,9 @@ def _round_as_the_gpu() -> None:
 
     def in_float32(operation: Callable[..., mx.array]) -> Callable[..., mx.array]:
         def wide(value: object) -> object:
-            half = isinstance(value, mx.array) and value.dtype == mx.bfloat16
-            return value.astype(mx.float32) if half else value
+            if isinstance(value, mx.array) and value.dtype == mx.bfloat16:
+                return value.astype(mx.float32)
+            return value
 
         @wraps(operation)
         def rounded_once(*args: Any, **kwargs: Any) -> mx.array:
@@ -156,7 +162,8 @@ def _logits(model: Model, cache: list[Any]) -> mx.array:
 
 def _held(model: Model, cache: list[Any]) -> dict[str, int]:
     """Bytes of the parts of the model, and of its state after a prompt"""
-    held = dict.fromkeys(("table", "up", "down", "rest", "kv", "index", "state"), 0)
+    parts = ("table", "up", "down", "rest", "kv", "index", "state")
+    held: dict[str, int] = dict.fromkeys(parts, 0)
     params: list[tuple[str, mx.array]] = tree_flatten(model.parameters())
     for name, value in params:
         part = (
@@ -311,6 +318,97 @@ def test_parts_of_products_added_up_give_other_answers(tmp_path: Path) -> None:
     # A split goes live with less than 0.25 of either
     assert apart["sums"] > 0.5 and surer["sums"] > 0.5
     assert apart["exo"] == surer["exo"] == 0
+
+
+@final
+class _OneOf:
+    """A rank of a group of two, for what doesn't need the other one"""
+
+    def __init__(self, rank: int) -> None:
+        self._rank = rank
+
+    def rank(self) -> int:
+        return self._rank
+
+    def size(self) -> int:
+        return 2
+
+
+def _strategy(rank: int) -> Qwen4MoeShardingStrategy:
+    unused: Any = None
+    group: Any = _OneOf(rank)
+    return Qwen4MoeShardingStrategy(group, unused, unused, unused, unused)
+
+
+def test_what_the_ranks_exchange_arrives_bit_by_bit(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """A -0 plus the other rank's 0 would be a 0, and a NaN another one"""
+    odd = mx.array([0x8000, 0x0000, 0x7FC1, 0xFF80, 0x0001, 0x8001, 0x3F80, 0xBF81])
+    whole = mx.tile(odd.astype(mx.uint16), (3, 1, 2)).view(mx.bfloat16)
+    said: list[mx.array] = []
+
+    def says(x: mx.array, *, group: object) -> mx.array:
+        said.append(x)
+        return x
+
+    monkeypatch.setattr(mx.distributed, "all_sum", says)
+    for rank, part in enumerate(mx.split(whole, 2, axis=-1)):
+        group: Any = _OneOf(rank)
+        OfAllRanks(nn.Identity(), group)(part)
+    both = (said[0] + said[1]).view(mx.bfloat16)
+    assert both.shape == whole.shape
+    assert mx.array_equal(both.view(mx.uint16), whole.view(mx.uint16))
+
+
+@pytest.mark.parametrize("rank", [0, 1])
+def test_each_rank_has_its_rows_of_every_expert(rank: int) -> None:
+    whole = _model("checkpoint").layers[0].mlp.switch_mlp
+    model = _model("checkpoint")
+    for _ in _strategy(rank).shard_model(model):
+        pass
+    for layer in model.layers:
+        experts = layer.mlp.switch_mlp
+        for name in ("gate_proj", "up_proj"):
+            for of in ("weight", "scales", "biases"):
+                # Experts, rows, columns: an axis of 8, one of 128
+                mine, everything = experts[name][of], whole[name][of]
+                assert mine.shape == (8, 64, everything.shape[-1])
+                if layer is model.layers[0]:
+                    rows = everything[:, 64 * rank : 64 * (rank + 1)]
+                    assert mx.array_equal(mine, rows)
+        down: Any = experts.down_proj
+        assert down.projection.weight.shape == whole.down_proj.weight.shape
+
+
+def test_an_mlx_that_computes_rows_otherwise_in_parts_is_noticed_as_it_loads(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    plain = mx.gather_qmm
+
+    def by_number_of_rows(x: mx.array, weight: mx.array, *more: Any, **how: Any):
+        result = plain(x, weight, *more, **how)
+        if weight.shape[1] == 64 and result.size > 64 * 8 * 2 * 100:
+            # Only for a long part of a prompt, and in one number's last bit
+            words = result.view(mx.uint16).reshape(-1)
+            words = mx.concatenate([words[:-1], mx.bitwise_xor(words[-1:], 1)])
+            result = words.astype(mx.uint16).view(mx.bfloat16).reshape(result.shape)
+        return result
+
+    monkeypatch.setattr(mx, "gather_qmm", by_number_of_rows)
+    with pytest.raises(RuntimeError, match="would answer differently"):
+        for _ in _strategy(0).shard_model(_model("checkpoint")):
+            pass
+
+
+def test_rows_that_cant_be_halved_are_refused() -> None:
+    model = _model("float32")
+    for up in ("gate_proj", "up_proj"):
+        projection = model.layers[0].mlp.switch_mlp[up]
+        projection.weight = projection.weight[:, :-1]
+    with pytest.raises(ValueError, match="127 rows can't be split evenly"):
+        for _ in _strategy(0).shard_model(model):
+            pass
 
 
 def test_reading_a_prompt_computes_no_logits() -> None:
