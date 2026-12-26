@@ -19,7 +19,7 @@ import pytest
 from mlx.utils import tree_flatten
 from mlx_lm.models.qwen4_moe import Model, ModelArgs
 
-from exo.worker.engines.mlx.models.qwen4 import pipeline
+from exo.worker.engines.mlx.models.qwen4 import exchanges, pipeline
 from exo.worker.engines.mlx.models.qwen4.tests import ranks as instance
 
 VOCAB = 96
@@ -255,7 +255,7 @@ def _rank(rank: int, ring: tuple[str, int], how: dict[str, Any], results: Any) -
         from exo.worker.engines.mlx import auto_parallel
 
         group = instance.start_rank(rank, *ring)
-        pipeline._AT_ONCE = how["at_once"]
+        exchanges.AT_ONCE = how["at_once"]
         if how["generic"]:
             auto_parallel.architecture_for_model = _unknown
         model = small_model(how["shape"], quantized=how["quantized"])
@@ -296,7 +296,7 @@ def split(
     *,
     quantized: bool = False,
     generic: bool = False,
-    at_once: int = pipeline._AT_ONCE,
+    at_once: int = exchanges.AT_ONCE,
     scenarios: Sequence[Callable[[Reader], None]] = SCENARIOS,
     within: float = 180.0,
 ) -> list[Outcome]:
@@ -332,7 +332,7 @@ def test_two_ranks_answer_as_one_device(
     expected = alone(shape, quantized=quantized)
     whole = _bytes(small_model(shape, quantized=quantized))
     # What goes over at once: as over RDMA, or less than a token of each reply
-    at_once = 3_000 if quantized else pipeline._AT_ONCE
+    at_once = 3_000 if quantized else exchanges.AT_ONCE
     first, second = split(tmp_path, shape, cut, quantized=quantized, at_once=at_once)
 
     # To the last bit: each layer computes what it does on one device, from the same numbers
@@ -381,8 +381,9 @@ class _Sums:
     def _noted(self, how: str, go: Callable[..., None]) -> Callable[..., None]:
         def call(*arrays: Any) -> None:
             if self.lazy is not None:
-                assert how == "start" and [it is self.lazy for it in arrays] == [True]
-                assert self.lazy.nbytes <= pipeline._AT_ONCE
+                # Either it, or what is made of it: the CPU does that, like the sum itself
+                assert how == "start"
+                assert self.lazy.nbytes <= exchanges.AT_ONCE
                 how_much, self.lazy = f"sum of {self.lazy.nbytes}", None
                 self.log.append(how_much)
             else:
@@ -398,6 +399,10 @@ class _Sums:
         return 2
 
 
+def _itself(group: object) -> object:
+    return group
+
+
 @pytest.mark.parametrize("rank", [0, 1])
 def test_what_a_node_sends_unheard_is_little_and_started_by_itself(
     monkeypatch: pytest.MonkeyPatch, rank: int
@@ -409,14 +414,13 @@ def test_what_a_node_sends_unheard_is_little_and_started_by_itself(
     def alike(*_: object) -> bool:
         return True
 
-    def itself(group: object) -> object:
-        return group
-
-    monkeypatch.setattr(utils_mlx, "get_coord_group", itself)
+    monkeypatch.setattr(utils_mlx, "get_coord_group", _itself)
     monkeypatch.setattr(utils_mlx, "mx_all_same_int", alike)
     monkeypatch.setattr(utils_mlx, "mx_barrier", alike)
     model = small_model(LIKE_THE_REAL_ONE, quantized=False)
     sums = _Sums(monkeypatch)
+    # There is no other node to compare with: test_exchanges.py
+    monkeypatch.setattr(exchanges.Exchanges, "check", alike)
     model, _ = instance.split(model, cast(Any, sums), 8, rank=rank)
 
     def what_starts(ids: list[int], cache: list[Any]) -> list[str]:
@@ -431,20 +435,21 @@ def test_what_a_node_sends_unheard_is_little_and_started_by_itself(
     # The first time the zeros are made, too
     what_starts(prompt, model.make_cache())
     cache = model.make_cache()
-    # 100 tokens of 4 * 128 float32: 204,800 bytes at the cut
-    parts = [f"sum of {size}" for size in (49_116, 49_116, 49_116, 49_116, 8_336)]
+    # 100 tokens of 4 * 128 float32: 204,800 bytes at the cut, and 24 of the two tags. Then what
+    # is made of the sums on the CPU, for the GPU
+    parts = [f"sum of {size}" for size in (49_116, 49_116, 49_116, 49_116, 8_360)]
     assert what_starts(prompt, cache) == (
-        ["wait", *parts] if rank == 0 else ["wait", *parts, "wait"]
+        ["wait", *parts, "start"] if rank == 0 else ["wait", *parts, "start", "wait"]
     )
 
     what_starts([5], cache)
     # The first node's GPU gets the very first layer alone, then those from the n-gram table's on
-    layers, cut = ["start"] * (3 if rank == 0 else 1), ["sum of 2048"]
-    final = ["sum of 512", "start"]
+    layers, cut = ["start"] * (3 if rank == 0 else 1), ["sum of 2072"]
+    final = ["sum of 536"]
     assert what_starts([5], cache) == (
         ["wait", *layers, *cut, *final]
         if rank == 0
-        else ["wait", *cut, "start", *layers, *final]
+        else ["wait", *cut, *layers, *final]
     )
 
     # A step of the replies: the final state stays where it is, and the tokens come back
@@ -454,16 +459,68 @@ def test_what_a_node_sends_unheard_is_little_and_started_by_itself(
     logits = stage.write(model, mx.array([[5]]), cache, on_both=False)
     assert (logits is None) == (rank == 0)
     assert sums.log == (
-        ["wait", *layers, *cut] if rank == 0 else ["wait", *cut, "start", *layers]
+        ["wait", *layers, *cut] if rank == 0 else ["wait", *cut, *layers]
     )
     sums.log.clear()
     chosen = None if rank == 0 else mx.array([7, 9], mx.uint32)
     stage.from_the_second(None if rank == 0 else mx.array([1, 1], mx.uint32), 2)
     sums.log.clear()
-    said = stage.from_the_second(chosen, 2)
-    assert sums.log == ["sum of 8"] and (rank == 0 or said.tolist() == [7, 9])
+    said, number = stage.from_the_second(chosen, 2)
+    assert sums.log == ["sum of 32"] and number == stage.exchanges.count
+    assert rank == 0 or said.tolist() == [7, 9]
     # Whoever else asks the model still gets the logits on both
-    assert what_starts([5], cache)[-2:] == final
+    assert what_starts([5], cache)[-1:] == final
+
+
+@pytest.mark.parametrize(
+    "name", ["the cut", "settings", "mlx", "exo", "mlx-lm", "the model's files"]
+)
+def test_two_nodes_that_are_not_set_up_alike_do_not_start(
+    monkeypatch: pytest.MonkeyPatch, name: str
+) -> None:
+    from exo.worker.engines.mlx import utils_mlx
+
+    asked: list[int] = []
+
+    def alike(value: int, _: object) -> bool:
+        asked.append(value)
+        return len(asked) != 1 + list(about).index(name)
+
+    monkeypatch.setattr(utils_mlx, "get_coord_group", _itself)
+    monkeypatch.setattr(utils_mlx, "mx_all_same_int", alike)
+    model = small_model(LIKE_THE_REAL_ONE, quantized=False)
+    shard = instance._shard(model, 0, 8)
+    about = pipeline._set_up(shard, 8, (mx.float32, mx.float32))
+    with pytest.raises(RuntimeError, match=f"aren't set up alike.* other {name}: "):
+        instance.split(model, cast(Any, _Sums(monkeypatch)), 8, rank=0)
+    assert len(set(asked)) == len(about)
+    monkeypatch.setenv("EXO_DECODE_PER_PREFILL", "7")
+    changed = pipeline._set_up(shard, 8, (mx.float32, mx.float32))
+    assert [it for it in about if about[it] != changed[it]] == ["settings"]
+
+
+def test_a_file_that_differs_is_seen(tmp_path: Path) -> None:
+    """In its name, its size, or what it starts with. (Weights: the names, types and places of
+    all that is in the file.)"""
+
+    def checksum(most: int | None = None) -> int:
+        return pipeline._checksum(tmp_path.rglob("*"), tmp_path, most=most)
+
+    def files() -> list[int]:
+        return [checksum(), checksum(most=4)]
+
+    (tmp_path / "a").write_bytes(b"name12345")
+    seen = [files()]
+    (tmp_path / "a").write_bytes(b"name12346")
+    seen.append(files())
+    assert seen[0][0] != seen[1][0] and seen[0][1] == seen[1][1]
+    (tmp_path / "a").write_bytes(b"nome12345")
+    seen.append(files())
+    (tmp_path / "a").write_bytes(b"nome123456")
+    seen.append(files())
+    (tmp_path / "a").rename(tmp_path / "b")
+    seen.append(files())
+    assert len({it[1] for it in seen[1:]}) == 4
 
 
 @pytest.mark.parametrize(

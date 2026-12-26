@@ -24,7 +24,7 @@ that is what the links are set up, tested and tuned for (MLX_JACCL_SHARDING_MODE
 tensor parallel model's ranks come to each sum at the same moment. Here a node waits for as long as
 the other one takes for its layers, up to seconds for a part of a prompt. Therefore:
 
-- A sum is never larger than what a rank sends before it hears from the other one (_AT_ONCE). JACCL
+- A sum is never larger than what a rank sends before it hears from the other one (AT_ONCE). JACCL
   has eight receives ready. What a rank that comes early sends beyond that is lost, and sent again
   only after half a second without a sign of it.
 - Each is started by itself, not as a part of what is computed with it. The GPU then waits for it by
@@ -33,18 +33,21 @@ the other one takes for its layers, up to seconds for a part of a prompt. Theref
 
 Sums are matched by their order, so that has to be the same on both nodes: they are started within
 the pass, one after the other, whether or not anybody ever reads what comes of them, and only after
-what the pass's tokens depend on. A pass that reads a part of a prompt has no logits (None): nobody
+what the pass's tokens depend on. Each says what it is, and both nodes compare that: exchanges.py. A pass that reads a part of a prompt has no logits (None): nobody
 reads them, and what they are made of stays on the second node.
 """
 
-import math
+import os
 import zlib
-from collections.abc import Generator
-from functools import lru_cache
-from typing import Any, cast
+from collections.abc import Generator, Iterable
+from importlib import metadata
+from pathlib import Path
+from typing import Any, Final, cast
 
 import mlx.core as mx
 import mlx.nn as nn
+import mlx_lm
+import numpy as np
 from mlx_lm.layers.attention import create_attention_mask
 from mlx_lm.models import qwen4_moe  # pyright: ignore[reportAttributeAccessIssue]
 from mlx_lm.models.qwen4_moe import Model as Qwen4MoeModel
@@ -55,21 +58,24 @@ from mlx_lm.models.qwen4_qsa import (  # pyright: ignore[reportMissingImports]
 
 from exo.shared.types.worker.runner_response import ModelLoadingResponse
 from exo.shared.types.worker.shards import PipelineShardMetadata
-from exo.worker.engines.mlx.generator.turns import groups_of_split
+from exo.worker.engines.mlx.generator import awake
+from exo.worker.engines.mlx.generator.turns import GROUPS, groups_of_split
+from exo.worker.engines.mlx.models.qwen4.exchanges import AT_ONCE, Exchanges, What
 
 _NODES = 2
-# The bytes of three of JACCL's frames, 16 KiB with a header of 12 bytes. Up to that a sum is one
-# message each way (MLX_JACCL_RELIABLE_MAX_SZ=2, MLX_JACCL_RELIABLE_SMALL_CHUNKS)
-_AT_ONCE = 3 * (16 * 1024 - 12)
-
-
-@lru_cache(maxsize=64)
-def _zeros(shape: tuple[int, ...], dtype: mx.Dtype) -> mx.array:
-    """On the CPU, where the sum is: on the GPU they would wait for what that has to do first"""
-    with mx.stream(mx.Device(mx.cpu)):
-        zeros = mx.contiguous(mx.zeros(shape, dtype))
-    mx.eval(zeros)
-    return zeros
+# What decides in which order the engine does things, and so has to be the same on both nodes
+_SETTINGS: Final = (
+    GROUPS,
+    "EXO_BG_DECODE_PER_PREFILL",
+    "EXO_BG_MAX_WAIT_S",
+    "EXO_DECODE_PER_PREFILL",
+    "EXO_DSV4_BATCHED_PREFILL",
+    "EXO_MAX_CONCURRENT_REQUESTS",
+    "EXO_PREFILL_CAP_ACTIVE",
+    "EXO_PRIORITY_QUEUE",
+    "EXO_TP_INTERLEAVED_PREFILL",
+    "MLX_LM_QWEN4_EVAL_EVERY",
+)
 
 
 def _is_step(inputs: mx.array) -> bool:
@@ -99,8 +105,10 @@ class StagedTextModel(Qwen4TextModel):
 class Stage(Qwen4Model):
     """One node's layers. `pipeline_parallel` makes it of a whole Qwen4Model."""
 
-    group: mx.distributed.Group
+    exchanges: Exchanges
     is_first: bool
+    # Of the tokens that the last pass has read, a checksum
+    about: int
     # Of the hidden state at the cut and of the final one: a sum needs them on both nodes
     cut_dtype: mx.Dtype
     final_dtype: mx.Dtype
@@ -108,9 +116,6 @@ class Stage(Qwen4Model):
     in_a_row: bool
     # Whether the final hidden state goes to the first node, and with it the logits
     comes_back: bool
-    # On the first node: whether it keeps its half for itself, and the last one that it has made
-    keeps_half: bool
-    last_half: mx.array | None
 
     def write(
         self, model: nn.Module, rows: mx.array, cache: list[Any], *, on_both: bool
@@ -122,31 +127,22 @@ class Stage(Qwen4Model):
         finally:
             self.comes_back = True
 
-    def from_the_second(self, tokens: mx.array | None, count: int) -> mx.array:
+    def from_the_second(
+        self, tokens: mx.array | None, count: int
+    ) -> tuple[mx.array, int]:
         """As turns.SplitByLayers has it"""
-        return self._on_both(tokens, (count,), mx.uint32)
+        both = self.exchanges.on_both(
+            What.TOKENS, tokens, (count,), mx.uint32, self.about
+        )
+        return both, self.exchanges.count
 
-    def half_ahead(self, rows: mx.array, cache: list[Any]) -> mx.array:
+    def check(self, exchange: int) -> None:
         """As turns.SplitByLayers has it"""
-        assert self.is_first
-        self.keeps_half = True
-        try:
-            half = self._run(rows, self.embed_tokens(rows), None, cache, None)
-        finally:
-            self.keeps_half = False
-        mx.async_eval(half)
-        self.last_half = half
-        return half
+        self.exchanges.check(exchange)
 
-    def hand_over(self, half: mx.array) -> None:
+    def start_over(self) -> None:
         """As turns.SplitByLayers has it"""
-        self._on_both(half, half.shape, self.cut_dtype)
-        self.last_half = half
-
-    def wait_for_own_half(self) -> None:
-        """As turns.SplitByLayers has it"""
-        if self.last_half is not None:
-            mx.eval(self.last_half)
+        self.exchanges.start_over()
 
     def __call__(
         self,
@@ -167,6 +163,7 @@ class Stage(Qwen4Model):
         # keys and values: MLX writes them in place only if nothing uses the buffers any more.
         # (The n-gram layer waits for the tokens, too, but only one node has that.)
         mx.eval(inputs)
+        self.about = zlib.crc32(np.array(inputs).astype(np.int64).tobytes())
         of_batch = cache[self.fa_idx]
         if isinstance(of_batch, BatchQSAKVCache) and of_batch.padded:
             self.in_a_row = True
@@ -178,11 +175,13 @@ class Stage(Qwen4Model):
             final = self._run(inputs, embeds, mask, cache, position_ids)
         if not (_is_step(inputs) and self.comes_back):
             return final
-        both = self._on_both(
-            None if self.is_first else final, final.shape, self.final_dtype
+        return self.exchanges.on_both(
+            What.FINAL,
+            None if self.is_first else final,
+            final.shape,
+            self.final_dtype,
+            self.about,
         )
-        mx.async_eval(both)
-        return both
 
     def _run(
         self,
@@ -202,10 +201,14 @@ class Stage(Qwen4Model):
 
         is_step = _is_step(inputs)
         if not self.is_first:
-            hidden = self._on_both(None, hidden.shape, self.cut_dtype)
-            # The first node may take seconds for its part of a prompt. The GPU must not be kept
-            # waiting for that long: macOS ends work that seems to hang
-            (mx.async_eval if is_step else mx.eval)(hidden)
+            hidden = self.exchanges.on_both(
+                What.CUT, None, hidden.shape, self.cut_dtype, self.about
+            )
+            if not is_step:
+                # The first node may take seconds for its part of a prompt. The GPU must not be
+                # kept waiting for that long: macOS ends work that seems to hang
+                mx.eval(hidden)
+                self.exchanges.check(self.exchanges.count)
 
         # In a step, give the GPU the first layers while Python builds the next ones. On the
         # first node it has nothing to do until then, if this is the only group: it gets the
@@ -226,40 +229,11 @@ class Stage(Qwen4Model):
                 mx.async_eval(hidden)
 
         if self.is_first:
-            if self.keeps_half:
-                return hidden
-            self.hand_over(hidden)
+            self.exchanges.on_both(
+                What.CUT, hidden, hidden.shape, self.cut_dtype, self.about
+            )
             return embeds
         return cast(mx.array, self.hyper_connection_mixer(hidden))
-
-    def _on_both(
-        self, mine: mx.array | None, shape: tuple[int, ...], dtype: mx.Dtype
-    ) -> mx.array:
-        """What one node has, on both; the other one has nothing to add (None). When this returns
-        all of it is on its way, but not there yet."""
-        if mine is not None and mine.dtype != dtype:
-            raise TypeError(
-                f"a hidden state is {mine.dtype}, the other node has {dtype}"
-            )
-        count, most = math.prod(shape), _AT_ONCE // dtype.size
-        if count <= most:
-            return self._start(_zeros(tuple(shape), dtype) if mine is None else mine)
-        with mx.stream(mx.Device(mx.cpu)):
-            flat = None if mine is None else mine.reshape(-1)
-            parts = [
-                self._start(
-                    _zeros((min(most, count - start),), dtype)
-                    if flat is None
-                    else flat[start : start + most]
-                )
-                for start in range(0, count, most)
-            ]
-            return mx.concatenate(parts).reshape(*shape)
-
-    def _start(self, part: mx.array) -> mx.array:
-        both = mx.distributed.all_sum(part, group=self.group)
-        mx.async_eval(both)
-        return both
 
 
 def _dtypes(model: Qwen4Model, cut: int) -> tuple[mx.Dtype, mx.Dtype]:
@@ -301,6 +275,40 @@ def _layers_of(
     return cut, parts[shard.device_rank]
 
 
+def _checksum(files: Iterable[Path], root: Path, *, most: int | None = None) -> int:
+    """Of their names, sizes and contents, or of as much of these"""
+    checksum = 0
+    for file in sorted(files):
+        with file.open("rb") as opened:
+            start = opened.read(-1 if most is None else most)
+        about = f"{file.relative_to(root)} {file.stat().st_size}"
+        checksum = zlib.crc32(start, zlib.crc32(about.encode(), checksum))
+    return checksum
+
+
+def _set_up(
+    shard: PipelineShardMetadata, cut: int, dtypes: tuple[mx.Dtype, mx.Dtype]
+) -> dict[str, str]:
+    """What has to be the same on both nodes, or they come out of step, or their halves aren't of
+    one model. Each has only its own layers, so nothing else would show a wrong file."""
+    from exo.download.download_utils import build_model_path
+    from exo.worker.engines.mlx import utils_mlx
+
+    ours, mlx_lms = Path(utils_mlx.__file__).parents[2], Path(mlx_lm.__file__).parent
+    weights = build_model_path(shard.model_card.model_id)
+    settings = {name: os.environ.get(name) for name in _SETTINGS}
+    return {
+        "the cut": repr((cut, dtypes, AT_ONCE, qwen4_moe._EVAL_MAX_TOKENS)),
+        "settings": repr((groups_of_split(), qwen4_moe._EVAL_EVERY, settings)),
+        "mlx": metadata.version("mlx"),
+        "exo": f"{_checksum(ours.rglob('*.py'), ours):08x}",
+        "mlx-lm": f"{_checksum(mlx_lms.rglob('*.py'), mlx_lms):08x}",
+        # A file of weights starts with the names, types and places of all that is in it
+        "the model's files": f"{_checksum(weights.glob('*.safetensors'), weights, most=1 << 20):08x} "
+        f"{_checksum(weights.glob('*.json'), weights):08x}",
+    }
+
+
 def pipeline_parallel(
     model: nn.Module,
     group: mx.distributed.Group,
@@ -319,9 +327,17 @@ def pipeline_parallel(
     cut_dtype, final_dtype = _dtypes(inner, cut)
     # Made here, where both nodes come at about the same time
     control = get_coord_group(group)
-    setup = repr((cut, cut_dtype, final_dtype, groups_of_split()))
-    if not mx_all_same_int(zlib.crc32(setup.encode()) & 0x7FFFFFFF, control):
-        raise RuntimeError(f"the two nodes aren't set up alike: this one has {setup}")
+    others = [
+        f"{name}: {value}"
+        for name, value in _set_up(
+            model_shard_meta, cut, (cut_dtype, final_dtype)
+        ).items()
+        if not mx_all_same_int(zlib.crc32(value.encode()) & 0x7FFFFFFF, control)
+    ]
+    if others:
+        raise RuntimeError(
+            f"the two nodes aren't set up alike. This one has other {'; '.join(others)}"
+        )
 
     for index, layer in enumerate(layers):
         mx.eval(layer.parameters())
@@ -332,15 +348,16 @@ def pipeline_parallel(
     inner.__class__ = Stage
     stage = cast(Stage, inner)
     stage.layers = layers
-    stage.group = group
     stage.is_first = model_shard_meta.device_rank == 0
+    stage.exchanges = Exchanges(group, is_first=stage.is_first)
+    stage.about = 0
     stage.cut_dtype, stage.final_dtype = cut_dtype, final_dtype
     stage.in_a_row, stage.comes_back = False, True
-    stage.keeps_half, stage.last_half = False, None
     stage.fa_idx = _position(layers, linear=False)
     stage.ssm_idx = _position(layers, linear=True)
     stage.ple_idx = next((i for i, layer in enumerate(layers) if "ple" in layer), 0)
     mx.eval(model.parameters())
+    awake.calibrate()
 
     # The node with the n-gram table has twice as much to load. A sum over RDMA gives up after
     # 15 s, the control channel after some minutes

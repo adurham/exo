@@ -49,21 +49,20 @@ class SplitByLayers(Protocol):
         """The logits after a token of each reply: on the second node, or `on_both`, else None"""
         ...
 
-    def from_the_second(self, tokens: mx.array | None, count: int) -> mx.array:
-        """`count` tokens that the second node has chosen, on both. The first one has none."""
+    def from_the_second(
+        self, tokens: mx.array | None, count: int
+    ) -> tuple[mx.array, int]:
+        """`count` tokens that the second node has chosen, on both (the first one has none), and
+        the number of the exchange that they come with"""
         ...
 
-    def half_ahead(self, rows: mx.array, cache: list[Any]) -> mx.array:
-        """On the first node: its half of a step for tokens that may turn out to be others. Like
-        `write`, but the second node gets nothing of it"""
+    def check(self, exchange: int) -> None:
+        """Raises if the two nodes haven't meant the same thing with each of the exchanges up to
+        this one, for which it waits"""
         ...
 
-    def hand_over(self, half: mx.array) -> None:
-        """On the first node, in place of `write`: gives the second one what `half_ahead` made"""
-        ...
-
-    def wait_for_own_half(self) -> None:
-        """Until the first node's GPU has done its last half, `ahead` or not"""
+    def start_over(self) -> None:
+        """Whatever was under way between the nodes is lost, and both know it"""
         ...
 
 

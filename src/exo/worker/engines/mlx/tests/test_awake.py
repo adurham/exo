@@ -68,9 +68,34 @@ def test_only_one_that_is_alone_waits(
 def test_nothing_to_do_is_nothing_for_the_gpu(monkeypatch: pytest.MonkeyPatch) -> None:
     rounds: list[int] = []
     monkeypatch.setattr(awake, "_loop", lambda n: rounds.append(n) or [])
-    monkeypatch.setattr(awake, "_rounds_per_ms", lambda: 1000.0)
+    monkeypatch.setattr(awake, "_rounds_per_ms", 1000.0)
     monkeypatch.setattr(awake.mx, "async_eval", lambda _: None)
     awake.keep_busy(0.0)
     assert rounds == []
     awake.keep_busy(2.5)
     assert rounds == [2500]
+    awake.keep_busy(1e9)
+    assert rounds[1:] == [int(awake._LONGEST * 1000)]
+    monkeypatch.setattr(awake, "_rounds_per_ms", 0.0)
+    awake.keep_busy(2.5)
+    assert len(rounds) == 2
+
+
+@pytest.mark.parametrize(
+    ("measured", "believed"),
+    [(58_000.0, True), (3e6, False), (0.0, False), (900.0, False)],
+)
+def test_only_a_likely_speed_of_the_loop_is_believed(
+    clock: list[float],
+    monkeypatch: pytest.MonkeyPatch,
+    measured: float,
+    believed: bool,
+) -> None:
+    """Else it may be at work for much longer than it should, on the GPU's own queue"""
+    monkeypatch.setattr(awake, "_rounds_per_ms", 5.0)
+    monkeypatch.setattr(awake, "_measured", lambda: measured)
+    awake.calibrate()
+    assert awake._rounds_per_ms == (measured if believed else 0.0)
+    monkeypatch.setenv(awake.NAP, "0")
+    awake.calibrate()
+    assert awake._rounds_per_ms == 0.0

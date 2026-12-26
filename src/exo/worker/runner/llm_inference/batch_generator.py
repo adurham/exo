@@ -42,6 +42,7 @@ from exo.worker.engines.mlx.generator.generate import (
     ranks_compute_together,
     warmup_inference,
 )
+from exo.worker.engines.mlx.generator.turns import split_by_layers
 from exo.worker.engines.mlx.models.registry import model_type_of
 from exo.worker.engines.mlx.phase_marks import runner_phase_marks
 from exo.worker.engines.mlx.types import Model
@@ -160,6 +161,10 @@ class SequentialGenerator(Engine):
     ) = field(default=None, init=False)
 
     def warmup(self):
+        # It is tried again once the link has been mended (runner.py), and by then one node may
+        # have been further than the other (adurham fork)
+        if (split := split_by_layers(self.model)) is not None:
+            split.start_over()
         self.check_for_cancel_every = warmup_inference(
             model=self.model,
             tokenizer=self.tokenizer,
@@ -558,6 +563,10 @@ class BatchGenerator(Engine):
         return EXO_DSV4_BATCHED_PREFILL and not self._gen.interleaves_prefill
 
     def warmup(self):
+        # It is tried again once the link has been mended (runner.py), and by then one node may
+        # have been further than the other (adurham fork)
+        if (split := split_by_layers(self.model)) is not None:
+            split.start_over()
         self.check_for_cancel_every = warmup_inference(
             model=self.model,
             tokenizer=self.tokenizer,

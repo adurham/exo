@@ -7,6 +7,7 @@ the models that are split by layers: models/qwen4/tests/test_qwen4_two_ranks.py.
 import random
 from collections.abc import Callable, Iterator
 from contextlib import contextmanager
+from functools import partial
 from types import SimpleNamespace
 from typing import Any
 
@@ -17,12 +18,12 @@ from mlx.utils import tree_flatten
 from mlx_lm.generate import BatchGenerator
 from mlx_lm.models.qwen4_moe import Model
 
-from exo.worker.engines.mlx.generator import ahead, turns
+from exo.worker.engines.mlx.generator import turns
 from exo.worker.engines.mlx.generator.turns import Turns
 from exo.worker.engines.mlx.model_layout import text_transformer
 from exo.worker.engines.mlx.models.qwen4.tests.ranks import VOCAB, small_qwen4
 from exo.worker.engines.mlx.patches import opt_batch_gen
-from exo.worker.engines.mlx.patches.opt_batch_gen import OfSplit
+from exo.worker.engines.mlx.patches.opt_batch_gen import ShowsLogprobs
 
 
 def tree_leaves(tree: Any) -> list[Any]:
@@ -111,12 +112,7 @@ def test_its_groups_look_like_one_batch(model: Model) -> None:
     assert len(batch) == 0 and batch.next() == []
 
 
-def _greedy(prompt: list[int], *, shows_logprobs: bool = False) -> OfSplit:
-    return OfSplit(
-        lambda logprobs: mx.argmax(logprobs, axis=-1),
-        shows_logprobs,
-        mx.array(prompt),
-    )
+_greedy = ShowsLogprobs(lambda logprobs: mx.argmax(logprobs, axis=-1))
 
 
 class _Half:
@@ -126,15 +122,15 @@ class _Half:
     def __init__(
         self, model: Model, monkeypatch: pytest.MonkeyPatch, *, is_first: bool
     ) -> None:
-        self.is_first, self.model = is_first, model
-        self.last_half: mx.array | None = None
+        self.is_first = is_first
         self.log: list[str] = []
         self.asked_on_both: list[bool] = []
         # What the second node has chosen, for the first one
         self._theirs: mx.array | None = None
         self._names: list[tuple[mx.array, str]] = []
-        # In whose scope a command buffer isn't cut
-        self._uncut = 0
+        # In whose scope a command buffer isn't cut, and whether a step is under way
+        self._uncut, self._in_step = 0, False
+        self.checked: list[int] = []
 
         def half(it: nn.Module) -> object:
             return self if it is model else text_transformer(it)
@@ -142,6 +138,8 @@ class _Half:
         monkeypatch.setattr(turns, "text_transformer", half)
         config = SimpleNamespace(scoped_update=self._scope)
         monkeypatch.setattr(mx, "config", config, raising=False)
+        step = opt_batch_gen._step_of_split
+        monkeypatch.setattr(opt_batch_gen, "_step_of_split", partial(self._step, step))
         for name, verb in (("async_eval", "start"), ("eval", "wait for")):
             monkeypatch.setattr(mx, name, self._noted(verb, getattr(mx, name)))
 
@@ -153,8 +151,19 @@ class _Half:
         yield
         self._uncut -= 1
 
+    def _step(self, step: Callable[..., Any], *of: Any) -> Any:
+        self._in_step = True
+        try:
+            return step(*of)
+        finally:
+            self._in_step = False
+
     def _noted(self, verb: str, go: Callable[..., None]) -> Callable[..., None]:
         def call(*arrays: Any) -> None:
+            # What a step computes, also of what the last one has made
+            assert self._uncut == self._in_step, (
+                "its buffers are cut, or a prompt's aren't"
+            )
             flat = [it for some in arrays for it in tree_leaves(some)]
             self.log += [
                 f"{verb} {name}"
@@ -175,31 +184,22 @@ class _Half:
         self._theirs = mx.argmax(logits[:, -1, :], axis=-1).astype(mx.uint32)
         return logits if on_both or not self.is_first else None
 
-    def half_ahead(self, rows: mx.array, cache: list[Any]) -> mx.array:
-        """What stands for the first node's half are the logits: it has all the layers here"""
-        assert self.is_first and rows.shape == (1, 1) and self._uncut == 1
-        self.last_half = self.model(rows, cache=cache)
-        mx.async_eval(self.last_half)
-        return self.last_half
+    def start_over(self) -> None: ...
 
-    def hand_over(self, half: mx.array) -> None:
-        self._theirs = mx.argmax(half[:, -1, :], axis=-1).astype(mx.uint32)
+    def check(self, exchange: int) -> None:
+        """Only of what is there: a later one may be the other group's, which isn't waited for"""
+        assert exchange <= len(self._names)
+        self.checked.append(exchange)
 
-    def wait_for_own_half(self) -> None:
-        if self.last_half is not None:
-            mx.eval(self.last_half)
-
-    def from_the_second(self, tokens: mx.array | None, count: int) -> mx.array:
+    def from_the_second(
+        self, tokens: mx.array | None, count: int
+    ) -> tuple[mx.array, int]:
         assert (tokens is None) == self.is_first
         both = self._theirs if tokens is None else tokens + 0
         assert both is not None and both.shape == (count,) and both.dtype == mx.uint32
         self._names.append((both, f"tokens {len(self._names)}"))
         mx.async_eval(both)
-        return both
-
-    @property
-    def cuts(self) -> bool:
-        return self._uncut == 0
+        return both, len(self._names)
 
 
 @pytest.mark.parametrize("is_first", [True, False])
@@ -237,8 +237,54 @@ def test_a_node_waits_for_the_tokens_and_nothing_else(
             assert did == ["wait for", "start"] * 2
     assert turns_of_both > 5
     assert replies == expected
-    assert half.cuts, "a prompt needs the limits"
     assert set(half.asked_on_both) == {False}
+    # Each exchange is checked, by the group that waits for its tokens, and in their order
+    checked = [it for it in half.checked if it]
+    assert checked == sorted(checked) and len(set(checked)) > 20
+
+
+@pytest.mark.parametrize("is_first", [True, False])
+@pytest.mark.parametrize("seed", range(6))
+def test_whoever_joins_and_leaves_a_node_of_a_split_writes_the_same(
+    model: Model, monkeypatch: pytest.MonkeyPatch, is_first: bool, seed: int
+) -> None:
+    """Also when a group has just been emptied, when a reply ends with its first token, and when
+    some want to see log-probabilities. Never is an exchange waited for that is to come."""
+
+    def written(count: int) -> tuple[dict[int, list[int]], list[list[int]]]:
+        draw = random.Random(seed)
+        generator = _generator(model, count)
+        replies: dict[int, list[int]] = {}
+        sizes: list[list[int]] = []
+        for _turn in range(90):
+            for _joins in range(draw.choice([0, 0, 0, 0, 1, 2, 3])):
+                sampler: Any = _greedy if draw.random() < 0.3 else None
+                length = draw.choice([1, 1, 2, 9, 30])
+                (uid,) = generator.insert(
+                    [_prompt(draw.randrange(99))], [length], samplers=[sampler]
+                )
+                replies[uid] = []
+            busy = sorted(generator._generation_batch.uids)
+            if busy and draw.random() < 0.15:
+                # Now and then all of them at once
+                gone = busy if draw.random() < 0.3 else busy[:1]
+                generator.remove(gone)
+            for reply in generator.next()[1]:
+                replies[reply.uid].append(reply.token)
+            if count > 1:
+                sizes.append(_sizes(generator))
+        return replies, sizes
+
+    expected, _ = written(1)
+    half = _Half(model, monkeypatch, is_first=is_first)
+    replies, sizes = written(2)
+    assert replies == expected
+    assert set(half.asked_on_both) == {True, False}
+    emptied = sum(
+        max(before) > 0 and min(before) > 0 and min(after) == 0 and max(after) > 0
+        for before, after in zip(sizes, sizes[1:], strict=False)
+    )
+    assert emptied and max(sum(it) for it in sizes) > 3, "this tests too little"
 
 
 @pytest.mark.parametrize("is_first", [True, False])
@@ -246,7 +292,7 @@ def test_both_nodes_have_the_logits_while_a_client_wants_to_see_them(
     model: Model, monkeypatch: pytest.MonkeyPatch, is_first: bool
 ) -> None:
     prompts = [_prompt(1), _prompt(2)]
-    samplers: list[Any] = [None, _greedy(prompts[1], shows_logprobs=True)]
+    samplers: list[Any] = [None, _greedy]
     plain = _generator(model, 1)
     plain.insert(prompts, [20, 9], samplers=samplers)
     expected = [reply for _ in range(24) for reply in plain.next()[1]]
@@ -268,126 +314,11 @@ def test_both_nodes_have_the_logits_while_a_client_wants_to_see_them(
     assert half.asked_on_both[-5:] == [False] * 5
 
 
-def _content(cache: list[Any]) -> list[Any]:
-    """Of a reply's caches, all numbers and where it counts up to"""
-    parts = [it for entry in cache for it in tree_leaves(entry.state)]
-    return [
-        it.astype(mx.float32).tolist() if isinstance(it, mx.array) else it
-        for it in parts
-    ]
-
-
-@pytest.mark.parametrize("how", ["as it does", "right", "wrong", "either", "not"])
-def test_what_the_first_node_guesses_changes_nothing(
-    model: Model, monkeypatch: pytest.MonkeyPatch, how: str
-) -> None:
-    """No token and no number in the caches, whether the guess is right or wrong, alone, when
-    another reply joins and leaves, and when the next turn takes up the cached prompt"""
-    prompts = [_prompt(1), _prompt(5)]
-    draw = random.Random(7)
-
-    def written() -> tuple[dict[int, list[int]], list[Any]]:
-        generator = _generator(model, 2)
-        (first,) = generator.insert([prompts[0]], [300], samplers=[_greedy(prompts[0])])
-        replies: dict[int, list[int]] = {first: []}
-        contents: list[Any] = []
-        cached: list[Any] = []
-        for step in range(150):
-            if step == 60:
-                (second,) = generator.insert(
-                    [prompts[1]], [25], samplers=[_greedy(prompts[1])]
-                )
-                replies[second] = []
-            if step == 110:
-                # Its caches, as they are kept for the next turn; and somebody goes on from them
-                cached = generator._generation_batch.extract_cache(0)
-                contents.append(_content(cached))
-                (third,) = generator.insert(
-                    [prompts[1][:3]],
-                    [20],
-                    caches=[cached],
-                    samplers=[_greedy(prompts[1][:3])],
-                )
-                replies[third] = []
-            for reply in generator.next()[1]:
-                replies[reply.uid].append(reply.token)
-            if step % 10 == 5 and len(generator._generation_batch):
-                batch = generator._generation_batch
-                contents.append(_content(batch.extract_cache(0)))
-        contents.append(_content(cached))
-        return replies, contents
-
-    _Half(model, monkeypatch, is_first=True)
-    monkeypatch.setenv(ahead.GUESS, "0")
-    expected, contents = written()
-    assert [len(it) for it in expected.values()] == [148, 25, 20]
-
-    text = expected[0]
-    guess = ahead.Guesser.guess
-
-    asked: dict[ahead.Guesser, int] = {}
-
-    def forced(self: ahead.Guesser) -> int | None:
-        # It has read the first reply's prompt and a token more for each time that it was asked,
-        # but for those that were written beside another reply. (The others' guesser is as it is)
-        at = asked.get(self, 0)
-        while at <= len(text):
-            if (self._two, self._one) == tuple((prompts[0] + text[:at])[-2:]):
-                break
-            at += 1
-        else:
-            return guess(self)
-        asked[self] = at + 1
-        right = text[at] if at < len(text) else 5
-        wrong = (right + 1 + draw.randrange(VOCAB - 1)) % VOCAB
-        if how == "right":
-            return right
-        return wrong if how == "wrong" or draw.random() < 0.5 else right
-
-    if how in ("right", "wrong", "either"):
-        monkeypatch.setattr(ahead.Guesser, "guess", forced)
-    elif how == "not":
-        monkeypatch.setattr(ahead.Guesser, "guess", lambda _: None)
-    else:
-        assert guess(ahead.Guesser([4, 5, 6, 4, 5])) == 6
-    monkeypatch.setenv(ahead.GUESS, "1")
-    before = (ahead.TALLY.right, ahead.TALLY.wrong)
-    replies, others = written()
-    right, wrong = ahead.TALLY.right - before[0], ahead.TALLY.wrong - before[1]
-    assert replies == expected
-    assert others == contents
-    # While it is alone: 150 turns, but for those with one of the others
-    assert (right > 60) == (how in ("right",)) or how in ("as it does", "either")
-    assert (wrong > 60) == (how == "wrong") or how in ("as it does", "either")
-    assert right + wrong == 0 if how == "not" else right + wrong > 60
-    if how == "either":
-        assert min(right, wrong) > 15
-
-
-def test_a_guess_is_what_came_the_last_time() -> None:
-    it = ahead.Guesser([1, 2, 3, 9, 2, 4])
-    assert it.guess() is None
-    it.read([2])
-    assert it.guess() == 4  # after a 2
-    it.read([3, 9])
-    assert it.guess() == 2
-    it.read([2])
-    assert it.guess() == 4  # after a 9 and a 2, though the last 2 had a 3 behind it
-    assert ahead.guesser_of(mx.array([7, 8, 7])).guess() == 8
-
-
 def test_only_a_split_model_has_groups(
     model: Model, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     assert turns.groups_of(model) == 1
-    for name in (
-        "is_first",
-        "write",
-        "from_the_second",
-        "half_ahead",
-        "hand_over",
-        "wait_for_own_half",
-    ):
+    for name in ("is_first", "write", "from_the_second", "check", "start_over"):
         monkeypatch.setattr(model.model, name, True, raising=False)
     assert turns.groups_of(model) == 2
     monkeypatch.setenv(turns.GROUPS, "1")

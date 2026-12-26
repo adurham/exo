@@ -36,25 +36,17 @@ ENVIRONMENT = {
 }
 
 
-# None: each layer is split. Else the first layer of the second rank, of 4, in how many groups
-# the replies take turns on the two ranks, and whether the first one guesses the next token
-KINDS = {
-    "tensor": None,
-    "layers": (2, 1, 0),
-    "layers-in-turns": (2, 2, 0),
-    "layers-in-turns-guessing": (2, 2, 1),
-}
+# None: each layer is split. Else the first layer of the second rank, of 4, and in how many
+# groups the replies take turns on the two ranks
+KINDS = {"tensor": None, "layers": (2, 1), "layers-in-turns": (2, 2)}
 
 
 @pytest.fixture(scope="module", params=KINDS)
 def split_up(request: pytest.FixtureRequest) -> Callable[..., Ranks]:
     """Makes a pair of ranks of the one kind"""
     kind = cast(str, request.param)
-    cut, groups, guesses = KINDS[kind] or (None, 1, 0)
-    environment = ENVIRONMENT | {
-        "EXO_PP_GROUPS": str(groups),
-        "EXO_PP_GUESS": str(guesses),
-    }
+    cut, groups = KINDS[kind] or (None, 1)
+    environment = ENVIRONMENT | {"EXO_PP_GROUPS": str(groups)}
 
     def make(**more: str) -> Ranks:
         return Ranks(2, environment | more, cut)
@@ -102,31 +94,6 @@ def test_answers_are_those_of_an_instance_alone(pair: Ranks, alone: Ranks) -> No
     # and that on who else's prompt is read when. The ranks draw the same ones (_in_step)
     assert len(split.answers.pop("warm")) == len(whole.answers.pop("warm"))
     assert split.answers == whole.answers
-
-
-def test_what_the_first_rank_guesses_changes_no_answer(
-    pair: Ranks, alone: Ranks
-) -> None:
-    """Right or wrong, beside another reply that comes and goes, and in the next turn, which
-    starts from what is cached of this one"""
-    chat = Ask("chat", _tokens(40, 2), 150)
-    script = Script([chat, Ask("side", _tokens(30, 12), 9, (70, 70))])
-    (whole,) = alone.run(script)
-    answer = whole.answers["chat"]
-    records = pair.run(replace(script, guesses=answer))
-    assert _in_step(records).answers == whole.answers
-    right, wrong = records[0].guessed
-    if pair.environment["EXO_PP_GUESS"] == "1":
-        assert right > 60 and wrong > 30
-    else:
-        assert (right, wrong) == (0, 0)
-    assert records[1].guessed == (0, 0), "the second node knows nothing of it"
-
-    turn = Ask("turn", [*chat.prompt, *answer, *_tokens(20, 13)], 40)
-    (whole,) = alone.run(Script([turn], keep_cache=True))
-    after = replace(Script([turn], keep_cache=True), guesses=whole.answers["turn"])
-    split = _in_step(pair.run(after))
-    assert split.answers == whole.answers and split.cached == whole.cached
 
 
 def test_a_client_that_wants_log_probabilities_gets_them(
@@ -314,6 +281,45 @@ def test_a_place_only_one_rank_would_mark_is_marked_by_none(
     (whole,) = alone.run(second)
     assert after.cached["second"] == 0
     assert after.answers == whole.answers
+
+
+@pytest.mark.parametrize("fuller", [0, 1])
+def test_ranks_whose_memory_is_not_equally_full_drop_the_same_prompts(
+    pair: Ranks, alone: Ranks, fuller: int
+) -> None:
+    """The first Studio has the n-gram table, so its memory gets short first"""
+    asks = [Ask(f"{n}", _tokens(300 + 40 * n, 50 + n), 4) for n in range(4)]
+    used = (0.99, 0.2) if fuller == 0 else (0.2, 0.99)
+    _in_step(pair.run(Script(asks, memory_used=used)))
+    again = [replace(ask, name=f"again {ask.name}") for ask in asks]
+    split = _in_step(pair.run(Script(again, keep_cache=True)))
+    (whole,) = alone.run(Script(again))
+    assert split.answers == whole.answers
+    cached = [split.cached[ask.name] for ask in again]
+    assert min(cached) == 0 < max(cached), "some prompts went, and not all of them"
+
+
+def _by_layers(groups: int) -> Ranks:
+    return Ranks(2, ENVIRONMENT | {"EXO_PP_GROUPS": str(groups)}, 2)
+
+
+@pytest.mark.parametrize("groups", [1, 2])
+@pytest.mark.parametrize("rank", [0, 1])
+def test_ranks_that_do_not_mean_the_same_text_both_stop(rank: int, groups: int) -> None:
+    asks = [Ask("one", _tokens(30, 1), 40), Ask("two", _tokens(50, 2), 40)]
+    with _by_layers(groups) as ranks:
+        ends = ranks.failures(Script(asks, others=[Slip(rank, 12)]))
+        assert all("OutOfStepError: the two nodes are out of step" in it for it in ends)
+
+
+@pytest.mark.parametrize("groups", [1, 2])
+@pytest.mark.parametrize("rank", [0, 1])
+def test_a_rank_that_makes_an_exchange_more_ends_both(rank: int, groups: int) -> None:
+    """RDMA pairs what comes next all the same, and so does TCP here"""
+    asks = [Ask("one", _tokens(30, 1), 40), Ask("two", _tokens(50, 2), 40)]
+    with _by_layers(groups) as ranks:
+        ends = ranks.failures(Script(asks, strays=[Slip(rank, 12)]))
+        assert any("OutOfStepError: the two nodes are out of step" in it for it in ends)
 
 
 def test_ranks_that_write_different_words_stop(

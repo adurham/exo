@@ -17,12 +17,15 @@ from functools import lru_cache
 from typing import Any, Final, final
 
 import mlx.core as mx
+from loguru import logger
 
 # The longest that a GPU may have nothing to do, in ms, as far as this can see to it. 0: it isn't
 # kept awake
 NAP: Final = "EXO_PP_LONGEST_NAP_MS"
 # No loop is longer than this many ms, however long the steps are
 _LONGEST: Final = 12.0
+# Rounds of the loop in a ms. An M4 Max: 58,000
+_LIKELY: Final = (15_000.0, 240_000.0)
 # The first node starts later than it ends by about so much more than the second one: that one
 # also has the LM head, and the first node's host has to get and look up the token first
 _LATER_MS: Final = 0.9
@@ -93,18 +96,37 @@ def _loop(rounds: int) -> mx.array:
 
 def keep_busy(milliseconds: float) -> None:
     """Gives the GPU a loop that takes about so long, behind what it has to do already"""
-    if milliseconds > 0.0:
-        mx.async_eval(_loop(int(milliseconds * _rounds_per_ms())))
+    rounds = int(min(milliseconds, _LONGEST) * _rounds_per_ms)
+    if rounds > 0:
+        mx.async_eval(_loop(rounds))
 
 
-@lru_cache(maxsize=1)
-def _rounds_per_ms() -> float:
-    """How many rounds of the loop take a ms: measured once, with two lengths, so that what comes
-    on top of the loop itself doesn't count"""
+# How many rounds of the loop take a ms. 0: not known, so there is no loop
+_rounds_per_ms = 0.0
+
+
+def calibrate() -> None:
+    """As the model is loaded, when the GPU has nothing else to do. A loop that is much longer than
+    it should be would hold up every step, so an unlikely result counts as none."""
+    global _rounds_per_ms
+    _rounds_per_ms = 0.0
+    if longest_nap() <= 0.0 or not mx.metal.is_available():
+        return
+    measured = _measured()
+    if _LIKELY[0] <= measured <= _LIKELY[1]:
+        _rounds_per_ms = measured
+    logger.info(
+        f"a GPU that waits for the other node is kept awake: {_rounds_per_ms > 0} "
+        f"(the loop does {measured:,.0f} rounds a ms, {_LIKELY[0]:,.0f} to {_LIKELY[1]:,.0f} are likely)"
+    )
+
+
+def _measured() -> float:
+    """From two lengths, so that what comes on top of the loop itself doesn't count"""
 
     def shortest(rounds: int) -> float:
         took: list[float] = []
-        for _ in range(3):
+        for _ in range(5):
             began = time.perf_counter()
             mx.eval(_loop(rounds))
             took.append(time.perf_counter() - began)
@@ -112,4 +134,5 @@ def _rounds_per_ms() -> float:
 
     few, many = 100_000, 600_000
     shortest(few)
-    return (many - few) / max((shortest(many) - shortest(few)) * 1000, 0.1)
+    took = (shortest(many) - shortest(few)) * 1000
+    return (many - few) / took if took > 0 else 0.0
