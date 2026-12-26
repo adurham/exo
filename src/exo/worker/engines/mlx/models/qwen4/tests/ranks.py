@@ -162,6 +162,8 @@ class Ask:
     temperature: float = 0.0
     # Its client wants to see log-probabilities
     logprobs: bool = False
+    # Words that end the answer, as text
+    stop: Sequence[str] = ()
 
 
 @dataclass(frozen=True)
@@ -390,6 +392,7 @@ class _Lane:
                 seed=ask.seed,
                 request_class=ask.request_class,
                 logprobs=ask.logprobs,
+                stop=list(ask.stop) or None,
                 top_logprobs=3 if ask.logprobs else None,
             ),
         )

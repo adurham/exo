@@ -182,6 +182,32 @@ def test_drafts_make_fewer_steps_and_no_other_words(alone: Ranks, nodes: int) ->
         assert (checked < steps) == (wrong == 100), "with bad guesses it rests"
 
 
+def test_words_that_end_an_answer_end_it_in_the_middle_of_a_step(
+    pair: Ranks, alone: Ranks
+) -> None:
+    """With drafts a step brings several tokens. What comes behind the words is nobody's, and the
+    others go on. The words can begin in one step and end in the next."""
+    prompts = {name: _tokens(40, seed) for seed, name in enumerate("abcd", 1)}
+    (whole,) = alone.run(Script([Ask(it, prompts[it], 40) for it in prompts]))
+    for at in (4, 9, 10, 11, 12, 15):
+        stops = {
+            it: " ".join(f"t{token}" for token in whole.answers[it][at : at + 2])
+            for it in "ab"
+        }
+        script = Script(
+            [
+                Ask(it, prompts[it], 40, stop=[stops[it]] if it in stops else ())
+                for it in prompts
+            ]
+        )
+        split, (right,) = _in_step(pair.run(script)), alone.run(script)
+        assert split.answers == right.answers
+        assert split.why == right.why
+        assert {split.why["a"], split.why["b"]} == {"stop"}
+        assert len(split.answers["a"]) <= at + 2 < len(whole.answers["a"])
+        assert split.answers["c"] == whole.answers["c"]
+
+
 @pytest.mark.parametrize("late", range(5))
 @pytest.mark.parametrize("first", [0, 1])
 def test_a_cancellation_that_reaches_one_rank_first(
