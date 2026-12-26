@@ -90,6 +90,67 @@ def test_replies_are_those_of_one_batch(model: Model, groups: int, seed: int) ->
     assert all(max(it) - min(it) < 2 for it in sizes)
 
 
+def _what_is_left_in(group: Any, model: Model) -> dict[str, Any]:
+    """What a group has that a new one doesn't have"""
+    new = vars(turns.GenerationBatch.empty(model, group.fallback_sampler))
+    return {
+        name: it
+        for name, it in vars(group).items()
+        if not (
+            it.tolist() == new[name].tolist()
+            if isinstance(it, mx.array) and isinstance(new.get(name), mx.array)
+            else name in new and it is new[name] or it == new.get(name, ...)
+        )
+    }
+
+
+@pytest.mark.parametrize("how", ["done", "cancelled", "all of them"])
+@pytest.mark.parametrize("is_first", [None, True, False])
+def test_nobody_gets_anything_of_those_who_were_in_a_group_before(
+    model: Model, monkeypatch: pytest.MonkeyPatch, how: str, is_first: bool | None
+) -> None:
+    """Whether they were done or cancelled, on one node and on each of two"""
+    limits = {"done": [60, 7], "cancelled": [60, 60], "all of them": [7, 7]}[how]
+    left: list[dict[str, Any]] = []
+    joined: list[tuple[int, int]] = []
+
+    def written(count: int) -> dict[int, list[int]]:
+        generator = _generator(model, count)
+        batch = generator._generation_batch
+        uids = generator.insert(
+            [_prompt(1), _prompt(2)], limits, samplers=[_greedy] * 2
+        )
+        replies: dict[int, list[int]] = {uid: [] for uid in uids}
+        for step in range(45):
+            if step == 10 and how == "cancelled":
+                generator.remove(uids[1:])
+            if step == 12:
+                if count > 1:
+                    left.extend(
+                        _what_is_left_in(it, model)
+                        for it in batch.groups
+                        if not it.uids
+                    )
+                (uid,) = generator.insert([_prompt(3)], [30], samplers=[_greedy])
+                replies[uid] = []
+            for reply in generator.next()[1]:
+                replies[reply.uid].append(reply.token)
+            if count > 1 and step > 11 and not joined:
+                joined.extend(
+                    (len(it._current_tokens), len(it._current_logprobs))
+                    for it in batch.groups
+                    if it.uids == [2]
+                )
+        return replies
+
+    expected = written(1)
+    if is_first is not None:
+        _Half(model, monkeypatch, is_first=is_first)
+    assert written(2) == expected
+    assert left == [{}] * (2 if how == "all of them" else 1)
+    assert joined == [(1, 0)], "there is more than the newcomer's own prompt"
+
+
 def test_its_groups_look_like_one_batch(model: Model) -> None:
     generator = _generator(model, 2)
     uids = generator.insert([_prompt(it) for it in range(5)], [50] * 5)

@@ -11,6 +11,7 @@ comes of it, the other group's. Both ranks do it in the same order, as everythin
 
 import copy
 import os
+from functools import partial
 from typing import Any, Final, Protocol, cast, final, runtime_checkable
 
 import mlx.core as mx
@@ -88,9 +89,8 @@ class Turns(GenerationBatch):
 
     # Not GenerationBatch's __init__: what it sets are the groups' own
     def __init__(self, model: nn.Module, fallback_sampler: Any, groups: int) -> None:
-        self.groups: list[GenerationBatch] = [
-            GenerationBatch.empty(model, fallback_sampler) for _ in range(groups)
-        ]
+        self._new_group = partial(GenerationBatch.empty, model, fallback_sampler)
+        self.groups: list[GenerationBatch] = [self._new_group() for _ in range(groups)]
 
     def __len__(self) -> int:
         return sum(len(group) for group in self.groups)
@@ -138,12 +138,21 @@ class Turns(GenerationBatch):
         return responses
 
     def _level(self) -> None:
-        """Groups of one size: a node is idle for as long as the other has more to do"""
+        """Groups of one size: a node is idle for as long as the other has more to do. And one
+        that its last reply has left, whether it was done or cancelled, makes room for a new one:
+        mlx-lm keeps things of its last step in it, and would put the next reply's behind them."""
+        self.groups = [
+            self._new_group() if _is_used_up(group) else group for group in self.groups
+        ]
         while True:
             least, most = min(self.groups, key=len), max(self.groups, key=len)
             if len(most) - len(least) < 2:
                 return
             least.extend(_take_last(most))
+
+
+def _is_used_up(group: GenerationBatch) -> bool:
+    return not len(group) and group._current_tokens is not None
 
 
 def _take_last(group: GenerationBatch) -> GenerationBatch:
