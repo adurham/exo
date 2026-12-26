@@ -25,6 +25,7 @@ import pytest
 from mlx.utils import tree_flatten
 from mlx_lm.models.qwen4_moe import Model, ModelArgs
 
+from exo.worker.engines.mlx import utils_mlx
 from exo.worker.engines.mlx.models.qwen4.sharding import (
     OfAllRanks,
     Qwen4MoeShardingStrategy,
@@ -221,6 +222,8 @@ def _rank(
             os.environ["MLX_HOSTFILE"] = hostfile
             os.environ["MLX_RANK"] = str(rank)
             group = mx.distributed.init(backend="ring", strict=True)
+            # The ring has no control channel of its own, as JACCL has
+            utils_mlx._COORD_GROUP_CACHE[id(group)] = group  # pyright: ignore[reportPrivateUsage]
             if plan == "exo":
                 model, reported = _loaded(model, group)
             else:
@@ -334,10 +337,22 @@ class _OneOf:
         return 2
 
 
-def _strategy(rank: int) -> Qwen4MoeShardingStrategy:
+def _strategy(rank: int, *, agrees: bool = True) -> Qwen4MoeShardingStrategy:
+    """One rank's, without the other one, which says that it has the same numbers, or not"""
+
+    class Alone(Qwen4MoeShardingStrategy):
+        def _agrees(self, results: list[list[mx.array]]) -> bool:
+            return agrees and bool(results)
+
     unused: Any = None
     group: Any = _OneOf(rank)
-    return Qwen4MoeShardingStrategy(group, unused, unused, unused, unused)
+    return Alone(group, unused, unused, unused, unused)
+
+
+def test_two_macs_that_compute_different_numbers_share_no_model() -> None:
+    with pytest.raises(RuntimeError, match="they can't share a model"):
+        for _ in _strategy(0, agrees=False).shard_model(_model("checkpoint")):
+            pass
 
 
 def test_what_the_ranks_exchange_arrives_bit_by_bit(

@@ -1,8 +1,10 @@
+import zlib
 from collections.abc import Generator
 from typing import cast
 
 import mlx.core as mx
 import mlx.nn as nn
+import numpy as np
 from mlx.nn.layers.distributed import shard_inplace
 from mlx_lm.layers.moe import SwitchGLU
 from mlx_lm.models.qwen4_moe import Model as Qwen4MoeModel
@@ -10,9 +12,9 @@ from mlx_lm.models.qwen4_moe import Model as Qwen4MoeModel
 from exo.shared.types.worker.runner_response import ModelLoadingResponse
 from exo.worker.engines.mlx.sharding.tensor import TensorParallelShardingStrategy
 
-# Tokens at once for which a split is tried: one and eight replies, and parts of a prompt that
-# give an expert so few or so many tokens that mlx takes another kernel (2 and 6 of them)
-_TRIED = (1, 8, 96, 400)
+# Tokens at once for which a split is tried: some replies, and parts of a prompt that give an
+# expert so few or so many tokens that mlx takes another kernel (from 2 on, and from 6)
+_TRIED = (1, 2, 8, 24, 96, 200, 400, 1000)
 
 
 class OfAllRanks(nn.Module):
@@ -95,7 +97,11 @@ class Qwen4MoeShardingStrategy(TensorParallelShardingStrategy):
         if rows % (2 * self.N) or experts.up_proj.output_dims != rows:
             raise ValueError(f"{rows} rows can't be split evenly over {self.N} ranks")
         whole = [_projections_up(experts, count) for count in _TRIED] if tries else []
-        mx.eval(whole)
+        if tries and not self._agrees(whole):
+            raise RuntimeError(
+                "the nodes compute different numbers from the same ones (another mlx, another "
+                "macOS, or a file that differs): they can't share a model"
+            )
         for up in (experts.gate_proj, experts.up_proj):
             shard_inplace(up, "all-to-sharded", group=self.group)
         for count, right in zip(_TRIED, whole, strict=False):
@@ -104,9 +110,21 @@ class Qwen4MoeShardingStrategy(TensorParallelShardingStrategy):
                 _projections_up(experts, count), right, strict=True
             ):
                 mine = mx.split(all_rows, self.N, axis=-1)[self.group.rank()]
-                if not mx.array_equal(part, mine):
+                # Bit by bit: to array_equal a -0 is a 0
+                if not mx.array_equal(part.view(mx.uint32), mine.view(mx.uint32)):
                     raise RuntimeError(
                         f"this mlx computes a part of the experts' rows otherwise than all of "
                         f"them ({count} tokens): split like this, Qwen4 would answer differently"
                     )
         cast(nn.Module, experts).down_proj = OfAllRanks(experts.down_proj, self.group)
+
+    def _agrees(self, results: list[list[mx.array]]) -> bool:
+        """Whether every rank has these very bits"""
+        # utils_mlx imports the registry of the model families, and with it this module
+        from exo.worker.engines.mlx.utils_mlx import get_coord_group, mx_all_same_int
+
+        checksum = 0
+        for result in (it for those in results for it in those):
+            words = np.array(result.view(mx.uint32))
+            checksum = zlib.crc32(words.tobytes(), checksum)
+        return mx_all_same_int(checksum & 0x7FFFFFFF, get_coord_group(self.group))
