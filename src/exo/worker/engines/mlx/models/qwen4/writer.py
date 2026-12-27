@@ -4,6 +4,7 @@
 rows.py, how it guesses in draft.py, and what goes from one node to the other in pipeline.py."""
 
 import os
+import time
 import zlib
 from collections.abc import Sequence
 from contextlib import AbstractContextManager, nullcontext
@@ -38,6 +39,43 @@ MOST: Final = 3
 
 def drafts() -> int:
     return min(MOST, max(0, int(os.environ.get(DRAFTS, "0"))))
+
+
+# --- Per-stage timing of a split Qwen4 (temporary study instrument)
+#
+# EXO_QWEN4_STAGE_TRACE=1: each node times its own parts of a step in ms - its layers, the LM head,
+# the draft head, and the waits at the hand-overs (the mx.eval of an exchange's result) - and logs
+# one line every _STAGE_EVERY steps. Every timed boundary is mx.eval()'d first, so the clock covers
+# the GPU work and not the graph build. Off (unset), all of it is one resolved bool test.
+_STAGE_TRACE: Final = os.environ.get("EXO_QWEN4_STAGE_TRACE", "0") == "1"
+_STAGE_EVERY: Final = 32
+
+
+class _StageTimer:
+    """Milliseconds per named part of a step on this node, one log line every _STAGE_EVERY steps."""
+
+    __slots__ = ("rank", "totals", "steps")
+
+    def __init__(self, rank: int) -> None:
+        self.rank = rank
+        self.totals: dict[str, float] = {}
+        self.steps = 0
+
+    def add(self, name: str, since: float) -> float:
+        now = time.perf_counter()
+        self.totals[name] = self.totals.get(name, 0.0) + (now - since) * 1000.0
+        return now
+
+    def done(self) -> None:
+        self.steps += 1
+        if self.steps % _STAGE_EVERY:
+            return
+        n = _STAGE_EVERY
+        parts = " ".join(
+            f"{name}={total / n:.2f}ms" for name, total in self.totals.items()
+        )
+        logger.info(f"[STAGE_PROF qwen4 R{self.rank} x{n}] {parts}")
+        self.totals = {}
 
 
 # --- Prompts, which the head reads, too
@@ -245,6 +283,9 @@ class HalfWriter:
         self._marks = _marks(len(self._stage.layers), first)
         self._awake = Awake(is_first=self._stage.is_first)
         self._about = 0
+        self._timer = (
+            _StageTimer(0 if self._stage.is_first else 1) if _STAGE_TRACE else None
+        )
 
     def start(self) -> None:
         if (head := self._head) is not None:
@@ -255,6 +296,8 @@ class HalfWriter:
         self, tokens: Sequence[Sequence[int]], caches: list[Any], *, on_both: bool
     ) -> Written:
         stage, exchanges = self._stage, self._stage.exchanges
+        timer = self._timer
+        since = time.perf_counter() if timer is not None else 0.0
         self._about = zlib.crc32(repr([list(own) for own in tokens]).encode())
         count = sum(len(own) for own in tokens)
         size = stage.args.hidden_size
@@ -268,45 +311,88 @@ class HalfWriter:
                 caches,
                 marks=self._marks,
             )
+            if timer is not None:
+                mx.eval(hidden)
+                since = timer.add("layers", since)
             exchanges.on_both(What.CUT, hidden, at_cut, stage.cut_dtype, self._about)
             if not on_both:
+                if timer is not None:
+                    timer.done()
                 return Written(went, None, None)
             final = exchanges.on_both(
                 What.FINAL, None, (1, count, size), stage.final_dtype, self._about
             )
-            return Written(went, rows.project(self._lm_head, final)[0], None)
+            if timer is not None:
+                mx.eval(final)
+                since = timer.add("wait_final", since)
+            out = rows.project(self._lm_head, final)[0]
+            if timer is not None:
+                mx.eval(out)
+                timer.add("lm_head", since)
+                timer.done()
+            return Written(went, out, None)
         came = exchanges.on_both(What.CUT, None, at_cut, stage.cut_dtype, self._about)
+        if timer is not None:
+            mx.eval(came)
+            since = timer.add("wait_cut", since)
         hidden, went, parts = rows.run_layers(
             stage.layers, came, tokens, caches, marks=self._marks, waits=True
         )
+        if timer is not None:
+            mx.eval(hidden)
+            since = timer.add("layers", since)
         final = rows.mix_down(stage.hyper_connection_mixer, hidden)
         if on_both:
             exchanges.on_both(
                 What.FINAL, final, (1, count, size), stage.final_dtype, self._about
             )
         logits = rows.project(self._lm_head, final)[0]
+        if timer is not None:
+            mx.eval(logits)
+            timer.add("lm_head", since)
+            timer.done()
         return Written(went, logits, hidden, parts)
 
     def tell(self, words: list[int] | None, count: int) -> list[int]:
         exchanges = self._stage.exchanges
+        timer = self._timer
+        since = time.perf_counter() if timer is not None else 0.0
         mine = None if words is None else mx.array(words, dtype=mx.uint32)
         both = exchanges.on_both(What.TOKENS, mine, (count,), mx.uint32, self._about)
         if words is not None:
             # It knows them. What came before has to have been meant for it, though
             exchanges.check(exchanges.count - 1)
+            if timer is not None:
+                timer.add("tell", since)
             return words
         mx.eval(both)
         exchanges.check(exchanges.count)
-        return cast(list[int], both.tolist())
+        told = cast(list[int], both.tolist())
+        if timer is not None:
+            timer.add("tell_wait", since)
+        return told
 
     def complete(
         self, cache: list[Any], parts: Sequence[Unread], last: mx.array
     ) -> None:
+        timer = self._timer
+        if timer is None:
+            _complete(self._head, cache, parts, last)
+            return
+        since = time.perf_counter()
         _complete(self._head, cache, parts, last)
+        timer.add("complete", since)
 
     def guess(self, news: Sequence[News], count: int) -> tuple[mx.array, mx.array]:
         assert self._head is not None
-        return _guess(self._head, news, count)
+        timer = self._timer
+        if timer is None:
+            return _guess(self._head, news, count)
+        since = time.perf_counter()
+        best, likely = _guess(self._head, news, count)
+        mx.eval(best, likely)
+        timer.add("draft", since)
+        return best, likely
 
     def scope(self) -> AbstractContextManager[object]:
         return uncut_command_buffers()
