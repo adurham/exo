@@ -8,7 +8,7 @@ from exo.worker.engines.mlx.models.nemochonk.sharding import fix_pipeline_shard
 
 def _inner() -> NemoChonkModel:
     # __init__ builds 72 layers and a 262k vocabulary; the fixup only touches the indexes.
-    return object.__new__(NemoChonkModel)
+    return NemoChonkModel.__new__(NemoChonkModel)
 
 
 def _layers(*kinds: bool) -> list:
