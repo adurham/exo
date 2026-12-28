@@ -339,6 +339,37 @@ def _shares_of_layers(
     return [node_memory[node_id].ram_available / total_memory for node_id in node_ids]
 
 
+def _layer_split_override_for_model(
+    override: str, model_card: ModelCard
+) -> list[int] | None:
+    """The EXO_PP_LAYER_SPLIT that belongs to THIS model (adurham fork).
+
+    Two forms are accepted:
+      "23,17"                            one split: used by the model whose layer count it sums
+                                         to (other models on the cluster keep the normal
+                                         allocation)
+      "qwen4_moe=23,17;nemochonk=36,36"  one entry per model_type: a model whose type has no
+                                         entry keeps the normal allocation
+    """
+    raw = (override or "").strip()
+    if not raw:
+        return None
+    if "=" not in raw:
+        values = [int(x) for x in raw.split(",")]
+        if sum(values) != model_card.n_layers:
+            return None  # the split is for another model on this cluster
+        return values
+    entries: dict[str, list[int]] = {}
+    for item in raw.split(";"):
+        key, sep, val = item.partition("=")
+        if not sep:
+            raise ValueError(
+                f"EXO_PP_LAYER_SPLIT entry {item!r} is not model_type=a,b"
+            )
+        entries[key.strip()] = [int(x) for x in val.split(",")]
+    return entries.get(str(model_card.model_type or ""))
+
+
 def _allocate_and_validate_layers(
     node_ids: list[NodeId],
     node_memory: Mapping[NodeId, MemoryUsage],
@@ -346,12 +377,17 @@ def _allocate_and_validate_layers(
     model_card: ModelCard,
 ) -> list[int]:
     # EXO_PP_LAYER_SPLIT overrides proportional allocation.
-    # Format: "33,27" for a 2-node split giving R0=33 layers, R1=27 layers.
+    # Format: "33,27" for a 2-node split giving R0=33 layers, R1=27 layers (or
+    # "qwen4_moe=23,17;nemochonk=36,36" when several models share the cluster).
     # Use this to balance pipeline stages when one rank is consistently faster.
-    # adurham fork: a model that comes to a single node instead has nothing to split
-    layer_split_override = os.environ.get("EXO_PP_LAYER_SPLIT", "")
-    if layer_split_override and len(node_ids) > 1:
-        layer_allocations = [int(x) for x in layer_split_override.split(",")]
+    # adurham fork: a model that comes to a single node instead has nothing to split, and an
+    # override that is not this model's (its layers don't sum to it) leaves the model its
+    # normal allocation.
+    layer_split_override = _layer_split_override_for_model(
+        os.environ.get("EXO_PP_LAYER_SPLIT", ""), model_card
+    )
+    if layer_split_override is not None and len(node_ids) > 1:
+        layer_allocations = layer_split_override
         if len(layer_allocations) != len(node_ids):
             raise ValueError(
                 f"EXO_PP_LAYER_SPLIT has {len(layer_allocations)} entries "

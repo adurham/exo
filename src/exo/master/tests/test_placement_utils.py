@@ -1508,3 +1508,49 @@ def test_a_family_can_ask_for_equal_parts_in_a_pipeline(
     assert [share[node].in_kb for node in cycle.node_ids] == [
         1000 * count // 40 for count in layers
     ]
+
+
+def _pipeline_layer_counts(monkeypatch, override: str, model_type: str, n_layers: int) -> list[int]:
+    """Layer counts per node for a two-node pipeline with equal free memory."""
+    monkeypatch.setenv("EXO_PP_LAYER_SPLIT", override)
+    first, second = NodeId(), NodeId()
+    topology = Topology()
+    for node in (first, second):
+        topology.add_node(node)
+    for number, (source, sink) in enumerate(((first, second), (second, first)), 1):
+        edge = create_socket_connection(number)
+        topology.add_connection(Connection(source=source, sink=sink, edge=edge))
+    (cycle,) = (it for it in topology.get_cycles() if len(it) == 2)
+    memory = {node: create_node_memory(3000 * 1024) for node in cycle.node_ids}
+    model = ModelCard(
+        model_id=ModelId("some-model"),
+        n_layers=n_layers,
+        storage_size=Memory.from_kb(1000),
+        hidden_size=1,
+        supports_tensor=True,
+        model_type=model_type,
+        tasks=[ModelTask.TextGeneration],
+        backends=[Backend.MlxMetal],
+    )
+    assignments = get_shard_assignments_for_pipeline_parallel(model, cycle, memory)
+    shards = [
+        assignments.runner_to_shard[assignments.node_to_runner[node]]
+        for node in cycle.node_ids
+    ]
+    return [it.end_layer - it.start_layer for it in shards]
+
+
+def test_pp_layer_split_override_applies_only_to_the_model_it_fits(monkeypatch) -> None:
+    """adurham fork: one EXO_PP_LAYER_SPLIT serves the cluster; a model whose layers don't
+    sum to it keeps its normal (equal-memory -> even) split instead of raising."""
+    monkeypatch.delenv("EXO_PP_LAYER_SPLIT", raising=False)
+    assert _pipeline_layer_counts(monkeypatch, "23,17", "qwen4_moe", 40) == [23, 17]
+    assert _pipeline_layer_counts(monkeypatch, "23,17", "nemochonk", 72) == [36, 36]
+
+
+def test_pp_layer_split_override_per_model_type(monkeypatch) -> None:
+    override = "qwen4_moe=23,17;nemochonk=33,39"
+    assert _pipeline_layer_counts(monkeypatch, override, "qwen4_moe", 40) == [23, 17]
+    assert _pipeline_layer_counts(monkeypatch, override, "nemochonk", 72) == [33, 39]
+    # A model type with no entry keeps the normal split.
+    assert _pipeline_layer_counts(monkeypatch, override, "llama", 40) == [20, 20]
