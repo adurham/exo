@@ -38,6 +38,7 @@ from exo.worker.engines.mlx.models.laguna.family import FAMILY as LAGUNA
 from exo.worker.engines.mlx.models.llama.family import FAMILY as LLAMA
 from exo.worker.engines.mlx.models.minimax.family import FAMILY as MINIMAX
 from exo.worker.engines.mlx.models.muse_spark.family import FAMILY as MUSE_SPARK
+from exo.worker.engines.mlx.models.nemochonk.family import FAMILY as NEMOCHONK
 from exo.worker.engines.mlx.models.nemotron_h.family import FAMILY as NEMOTRON_H
 from exo.worker.engines.mlx.models.qwen3.family import FAMILY as QWEN3
 from exo.worker.engines.mlx.models.qwen4.family import FAMILY as QWEN4
@@ -58,6 +59,7 @@ FAMILIES: tuple[ModelFamily, ...] = (
     DEEPSEEK_V4,
     LLAMA,
     MINIMAX,
+    NEMOCHONK,
     NEMOTRON_H,
     STEP,
     FLINT,

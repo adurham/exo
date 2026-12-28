@@ -19,6 +19,7 @@ from exo.worker.engines.mlx.models.laguna.spec import SPEC as LAGUNA
 from exo.worker.engines.mlx.models.llama.spec import SPEC as LLAMA
 from exo.worker.engines.mlx.models.minimax.spec import SPEC as MINIMAX
 from exo.worker.engines.mlx.models.muse_spark.spec import SPEC as MUSE_SPARK
+from exo.worker.engines.mlx.models.nemochonk.spec import SPEC as NEMOCHONK
 from exo.worker.engines.mlx.models.nemotron_h.spec import SPEC as NEMOTRON_H
 from exo.worker.engines.mlx.models.qwen3.spec import SPEC as QWEN3
 from exo.worker.engines.mlx.models.qwen4.spec import SPEC as QWEN4
@@ -40,6 +41,7 @@ FAMILY_SPECS: tuple[FamilySpec, ...] = (
     DEEPSEEK_V4,
     LLAMA,
     MINIMAX,
+    NEMOCHONK,
     NEMOTRON_H,
     STEP,
     FLINT,
