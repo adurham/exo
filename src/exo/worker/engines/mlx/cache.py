@@ -30,8 +30,12 @@ from exo.worker.engines.mlx.constants import (
     TURBOQUANT_RESIDUAL,
     TURBOQUANT_SKETCH_DIM,
 )
-from exo.worker.engines.mlx.kv_park import KVParkStore
-from exo.worker.engines.mlx.kv_park import store_for as kv_park_store_for
+from exo.worker.engines.mlx.kv_park import (
+    KVParkStore,
+    decode_states as kv_park_decode_states,
+    encode_states as kv_park_encode_states,
+    store_for as kv_park_store_for,
+)
 from exo.worker.engines.mlx.models.deepseek_v4.cache import copy_deepseek_v4_cache
 from exo.worker.engines.mlx.models.deepseek_v4.model import DeepseekV4Cache
 from exo.worker.engines.mlx.phase_marks import runner_phase_marks
@@ -572,6 +576,22 @@ def _at_depth(cache: Any, depth: int) -> Any:
     part = cache.share()
     part.trim(part.offset - depth)
     return part
+
+
+def _slim_aux_states(states: list[Any], depth: int) -> list[Any]:
+    """The QSA states of ``states`` trimmed to ``depth``, with buffers of their own of
+    exactly depth rows (a parked file's arrays are its base depth long; sharing them
+    would keep a whole loaded history alive for a shallower restore)."""
+    out: list[Any] = []
+    for c in states:
+        if c is None or not _preserves_auxiliary_kv_state(c):
+            out.append(c)
+            continue
+        part = _at_depth(c, depth)
+        arrays, meta = kv_park_encode_states([part])
+        arrays = {k: mx.array(np.asarray(v)) for k, v in arrays.items()}
+        out.append(kv_park_decode_states(arrays, meta)[0])
+    return out
 
 
 def _with_own_rows(
@@ -1144,6 +1164,15 @@ class KVPrefixCache:
         leaf.clock = self._clock
         self._leaves[leaf_id] = leaf
         self._increment_ref_count(node)
+        if self._max_bytes is not None:
+            # The byte check at the top of add_kv_cache ran before this session existed;
+            # check again with it counted, never evicting the session just stored (the
+            # alternative was an over-budget cache until the next add).
+            while self._is_over_bytes(self._max_bytes) and len(self._leaves) > 1:
+                if not self._evict_lru_once(
+                    f"byte cap {self._max_bytes}", keep=leaf_id
+                ):
+                    break
         self._trace(
             f"add_kv_cache leaf={leaf_id} leaves={len(self._leaves)} "
             f"access_counter={self._access_counter} "
@@ -1565,7 +1594,7 @@ class KVPrefixCache:
         self.last_match_length = match_length
         # A parked leaf (kv_park.py) may cover more of this prompt than the trie does.
         if self._park is not None and match_length < max_length - 1:
-            if self._unpark(prompt_tokens, match_length):
+            if self._unpark(prompt_tokens, match_length, query_regions):
                 match_node, match_length = self._longest_prefix_match(
                     prompt_tokens, query_regions
                 )
@@ -2440,13 +2469,27 @@ class KVPrefixCache:
         return min(evictable, key=lambda leaf: leaf.last_used)
 
     # ── Park / unpark (kv_park.py) ─────────────────────────────────────────
+    @staticmethod
+    def _leaf_has_media(leaf: "_Leaf") -> bool:
+        node: _TrieNode | None = leaf.node
+        while node is not None:
+            if node.media_regions:
+                return True
+            node = node.parent
+        return False
+
     def _park_leaf(self, leaf: "_Leaf") -> None:
         """Write an evicted leaf to the SSD park before it is dropped.
 
-        Only a leaf whose every layer is a non-sliceable state object carries its whole
-        history in ``leaf_layer_caches`` (Qwen4: 10 QSA + 30 linear-attention layers);
-        a sliceable model keeps part of it in trie edges, which are not saved. Small
-        and low-priority (side) leaves are not worth parking. Never raises.
+        Only a leaf whose every layer is a non-sliceable state object can be parked
+        (Qwen4: 10 QSA + 30 linear-attention layers); a sliceable model keeps part of
+        its history in trie edges, which are not saved. The state comes from the leaf's
+        DEEPEST SNAPSHOT, not from leaf_layer_caches: when a chat grows,
+        _extend_leaf_suffix refreshes the QSA entries there but keeps the old objects
+        for the recurrent layers (a deliberate no-deepcopy), so for a grown leaf
+        leaf_layer_caches holds a mix of depths. Snapshot states are all at their
+        snapshot's depth. Small, low-priority and vision leaves are not parked. Never
+        raises.
         """
         if self._park is None:
             return
@@ -2454,34 +2497,54 @@ class KVPrefixCache:
         if not caches or any(c is None for c in caches) or leaf.low_priority:
             return
         ntok = int(leaf.full_tokens.shape[0])
-        if ntok < self._park.min_tokens:
+        if ntok < self._park.min_tokens or self._leaf_has_media(leaf):
             return
         try:
-            tokens_np = np.ascontiguousarray(np.asarray(leaf.full_tokens), dtype=np.int32)
-            states = [
-                _at_depth(c, ntok) if _preserves_auxiliary_kv_state(c) else c
-                for c in caches
-            ]
-            snaps: list[tuple[int, list[Any]]] = [
-                (s.token_count, s.states) for s in (leaf.leaf_snapshots or [])
-            ]
-            snaps.append((ntok, states))  # the leaf's own depth is a restore point too
-            entry = self._park.put(tokens_np, states, snaps)
+            snaps = list(leaf.leaf_snapshots or [])
+            if snaps:
+                deepest = max(snaps, key=lambda s: int(s.token_count))
+                base_depth = int(deepest.token_count)
+                states = list(deepest.states)
+            else:
+                # A leaf that was never extended: its creation state is at its depth.
+                base_depth = ntok
+                states = [
+                    _at_depth(c, ntok) if _preserves_auxiliary_kv_state(c) else c
+                    for c in caches
+                ]
+            if (
+                base_depth <= 0
+                or base_depth < self._park.min_tokens
+                or any(st is None for st in states)
+            ):
+                return
+            tokens_np = np.ascontiguousarray(
+                np.asarray(leaf.full_tokens[:base_depth]), dtype=np.int32
+            )
+            snap_args = [(int(s.token_count), s.states) for s in snaps]
+            entry = self._park.put(tokens_np, states, snap_args)
             if entry is None:
                 return
             logger.info(
-                f"KV cache parked leaf {leaf.leaf_id}: {ntok} tokens, "
-                f"{entry['bytes'] / 2**20:.0f} MB, {len(snaps)} snapshots -> {entry['file']}"
+                f"KV cache parked leaf {leaf.leaf_id}: {base_depth} tokens, "
+                f"{entry['bytes'] / 2**20:.0f} MB, {len(snap_args)} snapshots -> {entry['file']}"
             )
         except Exception as ex:  # a park failure must never break eviction
-            logger.warning(f"KV cache park failed for leaf {leaf.leaf_id}: {ex}")
+            logger.error(f"KV cache park failed for leaf {leaf.leaf_id}: {ex}")
 
-    def _unpark(self, prompt_tokens: mx.array, match_length: int) -> bool:
+    def _unpark(
+        self,
+        prompt_tokens: mx.array,
+        match_length: int,
+        query_regions: list["MediaRegion"] | None = None,
+    ) -> bool:
         """Bring a parked leaf back when this prompt shares more tokens with it than
         ``match_length``: the deepest snapshot at or below the common prefix is added
         as a leaf, and the normal restore path continues from there. True when a leaf
         was added."""
         assert self._park is not None
+        if query_regions:
+            return False  # the image fail-closed path needs the real regions
         try:
             prompt_np = np.ascontiguousarray(np.asarray(prompt_tokens), dtype=np.int32)
             entry, lcp = self._park.find(prompt_np, match_length)
@@ -2493,23 +2556,45 @@ class KVPrefixCache:
                 )
                 return False
             target = min(lcp, int(prompt_np.shape[0]) - 1)
+            # Decide on the index metadata before loading a multi-GB file.
+            wanted = [
+                int(d)
+                for d in entry.get("depths", [entry["ntok"]])
+                if 0 < int(d) <= target
+            ]
+            if not wanted or max(wanted) <= match_length:
+                return False
+            want = max(wanted)
             loaded = self._park.load(entry)
             if loaded is None:
                 return False
             _, snaps = loaded
-            usable = [(d, st) for d, st in snaps if 0 < d <= target]
+            usable = [(d, st) for d, st in snaps if 0 < d <= want]
             if not usable:
                 return False
             depth, cache_at = max(usable, key=lambda x: x[0])
             snap_objs = [
                 CacheSnapshot(states=st, token_count=d) for d, st in snaps if d <= depth
             ]
+            ntok = int(entry["ntok"])
+            if depth < ntok:
+                # The loaded arrays are ntok long; copies sized to depth so the leaf
+                # does not keep the whole history alive while counting as depth.
+                cache_at = _slim_aux_states(cache_at, depth)
+                snap_objs = [
+                    CacheSnapshot(
+                        states=_slim_aux_states(s.states, s.token_count),
+                        token_count=s.token_count,
+                    )
+                    for s in snap_objs
+                ]
             leaf_id = self.add_kv_cache(
                 prompt_tokens[:depth], cache_at, snap_objs, prefill_tps=0.0
             )
-            self._park.consume(entry)
+            if depth == ntok:
+                self._park.consume(entry)  # nothing deeper left in the file
             logger.info(
-                f"KV cache unparked leaf {leaf_id}: {depth} of {entry['ntok']} tokens restored "
+                f"KV cache unparked leaf {leaf_id}: {depth} of {ntok} tokens restored "
                 f"({entry['bytes'] / 2**20:.0f} MB from {entry['file']}, common prefix {lcp})"
             )
             return True

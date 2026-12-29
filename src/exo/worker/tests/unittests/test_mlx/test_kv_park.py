@@ -125,3 +125,25 @@ class TestKVPark:
         pc._max_bytes = size
         pc._evict_if_needed()
         assert len(pc._leaves) <= 1
+
+    def test_park_reads_the_deepest_snapshot_not_leaf_layer_caches(self, park_env):
+        """A grown leaf's leaf_layer_caches keeps old recurrent-layer objects
+        (_extend_leaf_suffix does not refresh them): the park base must be the deepest
+        snapshot, all layers at one depth."""
+        pc = KVPrefixCache(None, max_sessions=1, park_tag="test/model")
+        a = mx.array(list(range(1, 11)), dtype=mx.int32)
+        full = [_qsa_cache(10), _linear_cache(10)]
+        snap10 = snapshot_ssm_states(full, 10)
+        leaf_id = pc.add_kv_cache(a, full, [snap10])
+        leaf = pc._leaves[leaf_id]
+        leaf.leaf_layer_caches = [_qsa_cache(4), _linear_cache(4)]  # stale objects, depth 4
+        b = mx.array(list(range(100, 110)), dtype=mx.int32)
+        fb = [_qsa_cache(10), _linear_cache(10)]
+        pc.add_kv_cache(b, fb, [snapshot_ssm_states(fb, 10)])  # evicts A -> parked
+        entry = pc._park.entries()[0]
+        assert entry["ntok"] == 10 and entry["depths"] == [10]
+        loaded = pc._park.load(entry)
+        assert loaded is not None
+        states, snaps = loaded
+        assert int(states[0].offset) == 10
+        assert [d for d, _ in snaps] == [10]

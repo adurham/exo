@@ -21,7 +21,7 @@ Only leaves whose every layer is a non-sliceable state object can be parked
 in trie edges, which are not saved here.
 
 Environment: ``EXO_KV_PARK`` (default 1), ``EXO_KV_PARK_DIR``
-(default ``~/.exo/kv_park``), ``EXO_KV_PARK_MAX_GB`` (default 48),
+(default ``~/.exo/kv_park``), ``EXO_KV_PARK_MAX_GB`` (default 72: three 24.3 GiB 1M sessions),
 ``EXO_KV_PARK_MIN_TOKENS`` (default 4096: a smaller chat is dropped, not parked —
 re-prefilling 4K tokens is ~2.5 s, and parking a small chat writes ~200 MB because
 of the 16,384-row initial chunk: 55 tiny parks wrote 9.8 GB in 15 min before this
@@ -43,6 +43,9 @@ import numpy as np
 from exo.worker.runner.bootstrap import logger
 
 
+PARK_FORMAT = "4"  # bump when the on-disk layout or semantics change
+
+
 def _env_on() -> bool:
     return os.environ.get("EXO_KV_PARK", "1").strip().lower() not in ("0", "off", "false", "no")
 
@@ -53,10 +56,10 @@ def store_for(tag: str | None) -> "KVParkStore | None":
         return None
     root = os.environ.get("EXO_KV_PARK_DIR", os.path.expanduser("~/.exo/kv_park"))
     try:
-        max_bytes = int(float(os.environ.get("EXO_KV_PARK_MAX_GB", "48")) * 2**30)
+        max_bytes = int(float(os.environ.get("EXO_KV_PARK_MAX_GB", "72")) * 2**30)
         min_tokens = int(os.environ.get("EXO_KV_PARK_MIN_TOKENS", "4096"))
     except ValueError:
-        max_bytes, min_tokens = 48 * 2**30, 4096
+        max_bytes, min_tokens = 72 * 2**30, 4096
     safe = "".join(c if c.isalnum() or c in "-_." else "_" for c in tag)
     return KVParkStore(os.path.join(root, safe), max_bytes, min_tokens)
 
@@ -148,7 +151,7 @@ def encode_states(states: list[Any]) -> tuple[dict[str, mx.array], dict[str, str
             }
         specs.append(spec)
     meta = {
-        "kv_park": "3",
+        "kv_park": PARK_FORMAT,
         "classes": json.dumps(classes),
         "states": json.dumps(specs),
     }
@@ -156,18 +159,23 @@ def encode_states(states: list[Any]) -> tuple[dict[str, mx.array], dict[str, str
 
 
 def encode_snapshots(
-    snapshots: list[tuple[int, list[Any]]], arrays: dict[str, mx.array]
+    snapshots: list[tuple[int, list[Any]]],
+    arrays: dict[str, mx.array],
+    base_depth: int,
 ) -> str:
     """Snapshots [(depth, states)]. A QSA state is a trimmed view of the leaf's
     own history (rows are append-only), so it is stored as a reference and
     rebuilt from the leaf state at decode; the recurrent (ArraysCache) states are
-    copies and are stored."""
+    copies and are stored. The snapshot at the base depth IS the leaf state: it is
+    a reference too (no second copy of the arrays)."""
     out: list[dict[str, Any]] = []
     for j, (depth, states) in enumerate(snapshots):
         specs: list[Any] = []
         for i, st in enumerate(states):
             if st is None:
                 specs.append(None)
+            elif int(depth) == base_depth:
+                specs.append({"t": "base"})
             elif _preserves_aux(st):
                 specs.append({"t": "q"})
             else:
@@ -211,6 +219,8 @@ def decode_snapshots(
         for i, spec in enumerate(sm["specs"]):
             if spec is None:
                 states.append(None)
+            elif spec.get("t") == "base":
+                states.append(base[i])
             elif spec.get("t") == "q":
                 part = base[i].share()
                 part.trim(int(part.offset) - depth)
@@ -282,7 +292,7 @@ class KVParkStore:
         tokpath = os.path.join(self.dir, tokfile)
         os.makedirs(self.dir, exist_ok=True)
         arrays, meta = encode_states(states)
-        meta["snapshots"] = encode_snapshots(snapshots or [], arrays)
+        meta["snapshots"] = encode_snapshots(snapshots or [], arrays, ntok)
         arrays["tokens"] = mx.array(np.ascontiguousarray(tokens_np, dtype=np.int32))
         meta["ntok"] = str(ntok)
         meta["sha"] = sha
@@ -290,10 +300,12 @@ class KVParkStore:
         mx.save_safetensors(tmp, arrays, meta)
         os.replace(tmp, path)
         np.save(tokpath, np.ascontiguousarray(tokens_np, dtype=np.int32))
+        depths = sorted({int(d) for d, _ in (snapshots or [])} | {ntok})
         entry = {
             "file": name,
             "tokfile": tokfile,
             "ntok": ntok,
+            "depths": depths,
             "sha": sha,
             "bytes": os.path.getsize(path) + os.path.getsize(tokpath),
             "created": time.time(),
@@ -304,8 +316,15 @@ class KVParkStore:
         return entry if entry in entries else None
 
     def _trim(self, entries: list[dict[str, Any]]) -> None:
+        # Drop the least re-prefill value per disk byte first: tokens saved (the
+        # prefix length) over the file size; oldest among equals.
         total = sum(int(e.get("bytes", 0)) for e in entries)
-        entries.sort(key=lambda e: float(e.get("created", 0.0)))
+        entries.sort(
+            key=lambda e: (
+                int(e.get("ntok", 0)) / max(int(e.get("bytes", 1)), 1),
+                float(e.get("created", 0.0)),
+            )
+        )
         while entries and total > self.max_bytes:
             e = entries.pop(0)
             total -= int(e.get("bytes", 0))
@@ -360,6 +379,14 @@ class KVParkStore:
         path = os.path.join(self.dir, entry["file"])
         try:
             arrays, meta = mx.load(path, return_metadata=True)
+            if meta.get("kv_park") != PARK_FORMAT:
+                logger.warning(
+                    f"KV park: {path} format {meta.get('kv_park')!r} != {PARK_FORMAT}; dropping it"
+                )
+                self._drop(entry)
+                return None
+            # mx.load is lazy: force the reads now so a truncated file fails here.
+            mx.eval(list(arrays.values()))
             states = decode_states(arrays, meta)
             snaps = decode_snapshots(arrays, meta, states)
         except Exception as ex:
