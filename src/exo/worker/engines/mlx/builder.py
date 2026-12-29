@@ -191,7 +191,7 @@ class MlxBuilder(Builder):
             park_tag = (
                 str(self.model_id)
                 + "-"
-                + fingerprint_for_dir(build_model_path(str(self.model_id)), f"kv_bits={kv_bits}")
+                + fingerprint_for_dir(build_model_path(self.model_id), f"kv_bits={kv_bits}")
             )
         except Exception as ex:  # no fingerprint: keep the plain id
             logger.warning(f"kv_park: no model fingerprint: {ex}")
