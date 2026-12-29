@@ -185,6 +185,7 @@ class MlxBuilder(Builder):
             max_bytes=getattr(instance, "max_prefix_bytes", None),
             max_kv_tokens=getattr(instance, "max_kv_tokens", None),
             kv_cache_bits=getattr(instance, "kv_cache_bits", None),
+            park_tag=str(self.model_id),
         )
 
         device_rank = 0 if self.group is None else self.group.rank()

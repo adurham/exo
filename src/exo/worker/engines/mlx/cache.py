@@ -30,6 +30,8 @@ from exo.worker.engines.mlx.constants import (
     TURBOQUANT_RESIDUAL,
     TURBOQUANT_SKETCH_DIM,
 )
+from exo.worker.engines.mlx.kv_park import KVParkStore
+from exo.worker.engines.mlx.kv_park import store_for as kv_park_store_for
 from exo.worker.engines.mlx.models.deepseek_v4.cache import copy_deepseek_v4_cache
 from exo.worker.engines.mlx.models.deepseek_v4.model import DeepseekV4Cache
 from exo.worker.engines.mlx.phase_marks import runner_phase_marks
@@ -955,6 +957,7 @@ class KVPrefixCache:
         max_bytes: int | None = None,
         max_kv_tokens: int | None = None,
         kv_cache_bits: int | None = None,
+        park_tag: str | None = None,
     ):
         self._root = _TrieNode(
             parent=None,
@@ -998,6 +1001,9 @@ class KVPrefixCache:
         # can opt in (positive int), opt out (0), or defer to the global env
         # (None) independently of siblings on the same process.
         self._kv_cache_bits = kv_cache_bits
+        # Leaves the session cap evicts are parked on the node's SSD (kv_park.py) and put back
+        # when a prompt starts with the parked one. None (no park_tag) = no parking.
+        self._park: KVParkStore | None = kv_park_store_for(park_tag)
         # Populated only while an _evict_if_needed call is in flight (and only
         # when EXO_CACHE_EVICT_TIMING_LOG=1). get_memory_used_percentage
         # checks `is not None` to attribute its wall-time to the enclosing
@@ -1557,6 +1563,13 @@ class KVPrefixCache:
             prompt_tokens, query_regions
         )
         self.last_match_length = match_length
+        # A parked leaf (kv_park.py) may cover more of this prompt than the trie does.
+        if self._park is not None and match_length < max_length - 1:
+            if self._unpark(prompt_tokens, match_length):
+                match_node, match_length = self._longest_prefix_match(
+                    prompt_tokens, query_regions
+                )
+                self.last_match_length = match_length
         if _diag:
             logger.info(
                 f"[PREFIX_DIAG rank={_diag_rank}] match_length={match_length} "
@@ -2426,6 +2439,64 @@ class KVPrefixCache:
             return min(evictable, key=lambda it: (self._worth(it), it.last_used))
         return min(evictable, key=lambda leaf: leaf.last_used)
 
+    # ── Park / unpark (kv_park.py) ─────────────────────────────────────────
+    def _park_leaf(self, leaf: "_Leaf") -> None:
+        """Write an evicted leaf to the SSD park before it is dropped.
+
+        Only a leaf whose every layer is a non-sliceable state object carries its whole
+        history in ``leaf_layer_caches`` (Qwen4: 10 QSA + 30 linear-attention layers);
+        a sliceable model keeps part of it in trie edges, which are not saved. Small
+        and low-priority (side) leaves are not worth parking. Never raises.
+        """
+        if self._park is None:
+            return
+        caches = leaf.leaf_layer_caches
+        if not caches or any(c is None for c in caches) or leaf.low_priority:
+            return
+        ntok = int(leaf.full_tokens.shape[0])
+        if ntok < self._park.min_tokens:
+            return
+        try:
+            tokens_np = np.ascontiguousarray(np.asarray(leaf.full_tokens), dtype=np.int32)
+            states = [
+                _at_depth(c, ntok) if _preserves_auxiliary_kv_state(c) else c
+                for c in caches
+            ]
+            entry = self._park.put(tokens_np, states)
+            if entry is None:
+                return
+            logger.info(
+                f"KV cache parked leaf {leaf.leaf_id}: {ntok} tokens, "
+                f"{entry['bytes'] / 2**20:.0f} MB -> {entry['file']}"
+            )
+        except Exception as ex:  # a park failure must never break eviction
+            logger.warning(f"KV cache park failed for leaf {leaf.leaf_id}: {ex}")
+
+    def _unpark(self, prompt_tokens: mx.array, match_length: int) -> bool:
+        """Bring a parked leaf back into the trie when this prompt starts with its
+        tokens and it covers more than ``match_length``. True when a leaf was added."""
+        assert self._park is not None
+        try:
+            prompt_np = np.ascontiguousarray(np.asarray(prompt_tokens), dtype=np.int32)
+            entry = self._park.find(prompt_np, match_length)
+            if entry is None:
+                return False
+            states = self._park.take(entry)
+            if states is None:
+                return False
+            ntok = int(entry["ntok"])
+            tokens = prompt_tokens[:ntok]
+            snap = snapshot_ssm_states(states, ntok)
+            leaf_id = self.add_kv_cache(tokens, states, [snap], prefill_tps=0.0)
+            logger.info(
+                f"KV cache unparked leaf {leaf_id}: {ntok} tokens, "
+                f"{entry['bytes'] / 2**20:.0f} MB from {entry['file']}"
+            )
+            return True
+        except Exception as ex:
+            logger.warning(f"KV cache unpark failed: {ex}")
+            return False
+
     def _evict_lru_once(self, reason: str, keep: int | None = None) -> bool:
         lru = self._next_to_evict(keep)
         if lru is None:
@@ -2433,6 +2504,7 @@ class KVPrefixCache:
         evicted_tokens = int(lru.full_tokens.shape[0])
         if shares_rows(lru.leaf_layer_caches):
             self._clock = max(self._clock, self._worth(lru))
+        self._park_leaf(lru)
         self._decrement_ref_count(lru.node)
         del self._leaves[lru.leaf_id]
         logger.info(

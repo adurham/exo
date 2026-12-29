@@ -1,0 +1,87 @@
+"""KV park: an evicted leaf is written to SSD and comes back when its chat continues."""
+
+from __future__ import annotations
+
+from types import SimpleNamespace
+
+import mlx.core as mx
+import pytest
+from mlx_lm.models.qwen4_moe import QSAKVCache, Qwen4LinearCache
+
+from exo.worker.engines.mlx.cache import KVPrefixCache, snapshot_ssm_states
+from exo.worker.engines.mlx.kv_park import decode_states, encode_states
+
+
+def _qsa_cache(offset: int, head_dim: int = 8, kv_dim: int = 4) -> QSAKVCache:
+    cache = QSAKVCache()
+    if offset:
+        cache.update_indexer(
+            mx.zeros((1, offset, head_dim), dtype=mx.float32),
+            mx.arange(offset, dtype=mx.int32)[None],
+        )
+        new = mx.full((1, 2, offset, kv_dim), 1.0, dtype=mx.float32)
+        cache.update_and_fetch(new, new)
+    return cache
+
+
+def _linear_cache(offset: int) -> Qwen4LinearCache:
+    cache = Qwen4LinearCache(size=2)
+    if offset:
+        cache.cache[0] = mx.zeros((1, offset, 3), dtype=mx.float32)
+        cache.cache[1] = mx.zeros((1, 4, 3), dtype=mx.float32)
+    return cache
+
+
+@pytest.fixture
+def park_env(tmp_path, monkeypatch):
+    monkeypatch.setenv("EXO_KV_PARK_DIR", str(tmp_path))
+    monkeypatch.setenv("EXO_KV_PARK_MIN_TOKENS", "1")
+    monkeypatch.setenv("EXO_KV_PARK_MAX_GB", "1")
+    return tmp_path
+
+
+class TestKVPark:
+    def test_state_roundtrip_through_arrays(self, tmp_path):
+        states = [_qsa_cache(4), _linear_cache(4)]
+        arrays, meta = encode_states(states)
+        assert "L0_0" in arrays and "L1_0" in arrays
+        back = decode_states(arrays, meta)
+        assert isinstance(back[0], QSAKVCache) and isinstance(back[1], Qwen4LinearCache)
+        assert int(back[0].offset) == 4
+        assert int(back[0].index_keys.shape[1]) == 4
+        assert int(back[1].cache[0].shape[1]) == 4
+
+    def test_evicted_leaf_is_parked_and_comes_back(self, park_env):
+        pc = KVPrefixCache(None, max_sessions=1, park_tag="test/model")
+        model = SimpleNamespace(
+            layers=[None, None],
+            make_cache=lambda: [_qsa_cache(0), _linear_cache(0)],
+        )
+
+        # turn 1: chat A (10 tokens)
+        a = mx.array(list(range(1, 11)), dtype=mx.int32)
+        full = [_qsa_cache(10), _linear_cache(10)]
+        pc.add_kv_cache(a, full, [snapshot_ssm_states(full, 10)])
+
+        # turn 2: another chat B evicts A (cap 1) -> A is parked on disk
+        b = mx.array(list(range(100, 110)), dtype=mx.int32)
+        full_b = [_qsa_cache(10), _linear_cache(10)]
+        pc.add_kv_cache(b, full_b, [snapshot_ssm_states(full_b, 10)])
+        assert pc._park is not None
+        assert [e["ntok"] for e in pc._park.entries()] == [10]
+
+        # turn 3: chat A continues with 2 more tokens -> unparked, only 2 left to prefill
+        a2 = mx.array(list(range(1, 11)) + [50, 51], dtype=mx.int32)
+        cache, remaining, matched, _ = pc.get_kv_cache(model, a2)
+        assert matched is not None
+        assert int(remaining.shape[0]) == 2
+        assert isinstance(cache[0], QSAKVCache)
+        assert int(cache[0].offset) == 10
+        assert cache[0].index_keys is not None
+        assert int(cache[0].index_keys.shape[1]) == 10
+        assert pc._park.entries() == []
+
+    def test_park_is_skipped_without_a_tag(self, park_env):
+        pc = KVPrefixCache(None, max_sessions=1)
+        assert pc._park is None
+        assert not any(park_env.iterdir())
