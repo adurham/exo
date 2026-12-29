@@ -4,10 +4,17 @@ The prefix cache keeps a few sessions in RAM (``maxPrefixSessions``). The least
 recently used one beyond that used to be dropped, and the next turn of that chat
 re-prefilled its whole history (100K tokens = ~1.5 min). Here an evicted leaf is
 written to one ``.safetensors`` file (its prompt tokens + the state of every
-non-sliceable layer: Qwen4's 10 QSAKVCache + 30 Qwen4LinearCache hold the whole
-KV of the session there), an index line per file, and when a prompt arrives that
-starts with a parked leaf's tokens the file is loaded back into the trie as a
-leaf of its own before the normal lookup — so only the new suffix is prefilled.
+non-sliceable layer at the leaf's depth, and its snapshots) plus a small
+``.tokens.npy``; an index line per file. When a prompt arrives that shares more
+tokens with a parked leaf than with anything in the trie, the deepest snapshot
+at or below the common prefix is loaded back into the trie as a leaf of its own
+(``get_kv_cache`` in cache.py), and the normal restore path continues from
+there: only the rest of the prompt is prefilled.
+
+Matching is by common token prefix, not by exact prompt hash: a chat whose next
+turn is a token-prefix extension matches at its full length, and a chat whose
+prompt changed early (dynamic system text, compaction) still matches everything
+before the change and restores its deepest snapshot at or below it.
 
 Only leaves whose every layer is a non-sliceable state object can be parked
 (``leaf_layer_caches`` has no None): a sliceable model keeps part of its history
@@ -57,6 +64,17 @@ def _sha(tokens: np.ndarray) -> str:
     ).hexdigest()[:32]
 
 
+def common_prefix_len(a: np.ndarray, b: np.ndarray) -> int:
+    """How many leading tokens two int arrays have in common."""
+    n = min(int(a.shape[0]), int(b.shape[0]))
+    if n == 0:
+        return 0
+    diff = a[:n] != b[:n]
+    if not bool(diff.any()):
+        return n
+    return int(np.argmax(diff))
+
+
 # ── state <-> (arrays, JSON spec) ────────────────────────────────────────────
 #
 # A cache's ``state`` is nested tuples/lists of mx.arrays, Nones and small
@@ -99,21 +117,53 @@ def _dec(spec: Any, prefix: str, arrays: dict[str, mx.array]) -> Any:
     return spec["v"]
 
 
+def _class_of(obj: Any) -> list[str]:
+    return [type(obj).__module__, type(obj).__name__]
+
+
+def _preserves_aux(obj: Any) -> bool:
+    return bool(getattr(obj, "preserve_auxiliary_kv_state", False))
+
+
 def encode_states(states: list[Any]) -> tuple[dict[str, mx.array], dict[str, str]]:
+    """Leaf layer states at its depth → arrays + metadata spec."""
     arrays: dict[str, mx.array] = {}
     classes: list[list[str]] = []
     specs: list[Any] = []
     for i, c in enumerate(states):
         if c is None:
             raise ValueError("a None layer cannot be parked")
-        classes.append([type(c).__module__, type(c).__name__])
+        classes.append(_class_of(c))
         specs.append(_enc(c.state, f"L{i}", arrays))
     meta = {
-        "kv_park": "1",
+        "kv_park": "2",
         "classes": json.dumps(classes),
         "states": json.dumps(specs),
     }
     return arrays, meta
+
+
+def encode_snapshots(
+    snapshots: list[tuple[int, list[Any]]], arrays: dict[str, mx.array]
+) -> str:
+    """Snapshots [(depth, states)]. A QSA state is a trimmed view of the leaf's
+    own history (rows are append-only), so it is stored as a reference and
+    rebuilt from the leaf state at decode; the recurrent (ArraysCache) states are
+    copies and are stored."""
+    out: list[dict[str, Any]] = []
+    for j, (depth, states) in enumerate(snapshots):
+        specs: list[Any] = []
+        for i, st in enumerate(states):
+            if st is None:
+                specs.append(None)
+            elif _preserves_aux(st):
+                specs.append({"t": "q"})
+            else:
+                specs.append(
+                    {"c": _class_of(st), "s": _enc(st.state, f"S{j}_L{i}", arrays)}
+                )
+        out.append({"depth": int(depth), "specs": specs})
+    return json.dumps(out)
 
 
 def decode_states(arrays: dict[str, mx.array], meta: dict[str, str]) -> list[Any]:
@@ -126,6 +176,30 @@ def decode_states(arrays: dict[str, mx.array], meta: dict[str, str]) -> list[Any
     return out
 
 
+def decode_snapshots(
+    arrays: dict[str, mx.array], meta: dict[str, str], base: list[Any]
+) -> list[tuple[int, list[Any]]]:
+    """Snapshots back: [(depth, states)]. QSA states are shares of ``base[i]``
+    trimmed to the snapshot depth; recurrent states are rebuilt from arrays."""
+    out: list[tuple[int, list[Any]]] = []
+    for j, sm in enumerate(json.loads(meta.get("snapshots", "[]"))):
+        depth = int(sm["depth"])
+        states: list[Any] = []
+        for i, spec in enumerate(sm["specs"]):
+            if spec is None:
+                states.append(None)
+            elif spec.get("t") == "q":
+                part = base[i].share()
+                part.trim(int(part.offset) - depth)
+                states.append(part)
+            else:
+                module_name, class_name = spec["c"]
+                cls = getattr(importlib.import_module(module_name), class_name)
+                states.append(cls.from_state(_dec(spec["s"], f"S{j}_L{i}", arrays)))
+        out.append((depth, states))
+    return out
+
+
 class KVParkStore:
     """Files + index of parked leaves for one model tag, under one directory."""
 
@@ -134,6 +208,7 @@ class KVParkStore:
         self.max_bytes = max_bytes
         self.min_tokens = min_tokens
         self._entries: list[dict[str, Any]] | None = None
+        self._tokens_cache: dict[str, np.ndarray] = {}
 
     # ── index ────────────────────────────────────────────────────────────
     def _index_path(self) -> str:
@@ -149,7 +224,9 @@ class KVParkStore:
         except Exception:
             self._entries = []
         self._entries = [
-            e for e in self._entries if os.path.exists(os.path.join(self.dir, e.get("file", "")))
+            e
+            for e in self._entries
+            if e.get("tokfile") and os.path.exists(os.path.join(self.dir, e.get("file", "")))
         ]
         return self._entries
 
@@ -162,7 +239,12 @@ class KVParkStore:
         os.replace(tmp, self._index_path())
 
     # ── write ────────────────────────────────────────────────────────────
-    def put(self, tokens_np: np.ndarray, states: list[Any]) -> dict[str, Any] | None:
+    def put(
+        self,
+        tokens_np: np.ndarray,
+        states: list[Any],
+        snapshots: list[tuple[int, list[Any]]] | None = None,
+    ) -> dict[str, Any] | None:
         ntok = int(tokens_np.shape[0])
         if ntok < self.min_tokens:
             return None
@@ -173,19 +255,24 @@ class KVParkStore:
                 return e  # already parked
         name = f"{ntok}-{sha[:16]}.safetensors"
         path = os.path.join(self.dir, name)
+        tokfile = f"{ntok}-{sha[:16]}.tokens.npy"
+        tokpath = os.path.join(self.dir, tokfile)
         os.makedirs(self.dir, exist_ok=True)
         arrays, meta = encode_states(states)
+        meta["snapshots"] = encode_snapshots(snapshots or [], arrays)
         arrays["tokens"] = mx.array(np.ascontiguousarray(tokens_np, dtype=np.int32))
         meta["ntok"] = str(ntok)
         meta["sha"] = sha
         tmp = path + ".tmp.safetensors"  # mlx appends .safetensors when the name lacks it
         mx.save_safetensors(tmp, arrays, meta)
         os.replace(tmp, path)
+        np.save(tokpath, np.ascontiguousarray(tokens_np, dtype=np.int32))
         entry = {
             "file": name,
+            "tokfile": tokfile,
             "ntok": ntok,
             "sha": sha,
-            "bytes": os.path.getsize(path),
+            "bytes": os.path.getsize(path) + os.path.getsize(tokpath),
             "created": time.time(),
         }
         entries.append(entry)
@@ -202,10 +289,14 @@ class KVParkStore:
             self._unlink(e)
 
     def _unlink(self, entry: dict[str, Any]) -> None:
-        try:
-            os.remove(os.path.join(self.dir, entry["file"]))
-        except OSError:
-            pass
+        for f in (entry.get("file"), entry.get("tokfile")):
+            if not f:
+                continue
+            try:
+                os.remove(os.path.join(self.dir, f))
+            except OSError:
+                pass
+        self._tokens_cache.pop(str(entry.get("tokfile")), None)
 
     def _drop(self, entry: dict[str, Any]) -> None:
         entries = self.entries()
@@ -215,28 +306,38 @@ class KVParkStore:
         self._unlink(entry)
 
     # ── read ─────────────────────────────────────────────────────────────
-    def find(self, prompt_np: np.ndarray, longer_than: int) -> dict[str, Any] | None:
-        """The longest parked prompt that is a strict prefix of this one and
-        longer than what the trie already gives (``longer_than`` tokens)."""
-        best: dict[str, Any] | None = None
-        n = int(prompt_np.shape[0])
-        for e in self.entries():
-            ntok = int(e.get("ntok", 0))
-            if ntok <= longer_than or ntok > n:
-                continue
-            if best is not None and ntok <= int(best["ntok"]):
-                continue
-            if _sha(prompt_np[:ntok]) != e.get("sha"):
-                continue
-            best = e
-        return best
+    def _tokens(self, entry: dict[str, Any]) -> np.ndarray | None:
+        key = str(entry.get("tokfile"))
+        if key in self._tokens_cache:
+            return self._tokens_cache[key]
+        try:
+            toks = np.load(os.path.join(self.dir, key))
+        except Exception:
+            return None
+        self._tokens_cache[key] = toks
+        return toks
 
-    def take(self, entry: dict[str, Any]) -> list[Any] | None:
-        """Load a parked leaf's layer states back into RAM and unpark it."""
+    def find(self, prompt_np: np.ndarray, longer_than: int) -> tuple[dict[str, Any] | None, int]:
+        """The parked leaf sharing the most leading tokens with the prompt, if that
+        is more than ``longer_than``. Returns (entry, common prefix length)."""
+        best: dict[str, Any] | None = None
+        best_len = longer_than
+        for e in self.entries():
+            toks = self._tokens(e)
+            if toks is None:
+                continue
+            lcp = common_prefix_len(toks, prompt_np)
+            if lcp > best_len:
+                best, best_len = e, lcp
+        return best, best_len
+
+    def load(self, entry: dict[str, Any]) -> tuple[list[Any], list[tuple[int, list[Any]]]] | None:
+        """Read a parked leaf back: (leaf states, snapshots). Does not consume it."""
         path = os.path.join(self.dir, entry["file"])
         try:
             arrays, meta = mx.load(path, return_metadata=True)
             states = decode_states(arrays, meta)
+            snaps = decode_snapshots(arrays, meta, states)
         except Exception as ex:
             logger.warning(f"KV park: cannot read {path}: {ex}")
             self._drop(entry)
@@ -245,5 +346,8 @@ class KVParkStore:
             logger.warning(f"KV park: {path} ntok mismatch; dropping it")
             self._drop(entry)
             return None
+        return states, snaps
+
+    def consume(self, entry: dict[str, Any]) -> None:
+        """The leaf is back in RAM: forget the file."""
         self._drop(entry)
-        return states

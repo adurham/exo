@@ -2462,35 +2462,50 @@ class KVPrefixCache:
                 _at_depth(c, ntok) if _preserves_auxiliary_kv_state(c) else c
                 for c in caches
             ]
-            entry = self._park.put(tokens_np, states)
+            snaps: list[tuple[int, list[Any]]] = [
+                (s.token_count, s.states) for s in (leaf.leaf_snapshots or [])
+            ]
+            snaps.append((ntok, states))  # the leaf's own depth is a restore point too
+            entry = self._park.put(tokens_np, states, snaps)
             if entry is None:
                 return
             logger.info(
                 f"KV cache parked leaf {leaf.leaf_id}: {ntok} tokens, "
-                f"{entry['bytes'] / 2**20:.0f} MB -> {entry['file']}"
+                f"{entry['bytes'] / 2**20:.0f} MB, {len(snaps)} snapshots -> {entry['file']}"
             )
         except Exception as ex:  # a park failure must never break eviction
             logger.warning(f"KV cache park failed for leaf {leaf.leaf_id}: {ex}")
 
     def _unpark(self, prompt_tokens: mx.array, match_length: int) -> bool:
-        """Bring a parked leaf back into the trie when this prompt starts with its
-        tokens and it covers more than ``match_length``. True when a leaf was added."""
+        """Bring a parked leaf back when this prompt shares more tokens with it than
+        ``match_length``: the deepest snapshot at or below the common prefix is added
+        as a leaf, and the normal restore path continues from there. True when a leaf
+        was added."""
         assert self._park is not None
         try:
             prompt_np = np.ascontiguousarray(np.asarray(prompt_tokens), dtype=np.int32)
-            entry = self._park.find(prompt_np, match_length)
+            entry, lcp = self._park.find(prompt_np, match_length)
             if entry is None:
                 return False
-            states = self._park.take(entry)
-            if states is None:
+            target = min(lcp, int(prompt_np.shape[0]) - 1)
+            loaded = self._park.load(entry)
+            if loaded is None:
                 return False
-            ntok = int(entry["ntok"])
-            tokens = prompt_tokens[:ntok]
-            snap = snapshot_ssm_states(states, ntok)
-            leaf_id = self.add_kv_cache(tokens, states, [snap], prefill_tps=0.0)
+            _, snaps = loaded
+            usable = [(d, st) for d, st in snaps if 0 < d <= target]
+            if not usable:
+                return False
+            depth, cache_at = max(usable, key=lambda x: x[0])
+            snap_objs = [
+                CacheSnapshot(states=st, token_count=d) for d, st in snaps if d <= depth
+            ]
+            leaf_id = self.add_kv_cache(
+                prompt_tokens[:depth], cache_at, snap_objs, prefill_tps=0.0
+            )
+            self._park.consume(entry)
             logger.info(
-                f"KV cache unparked leaf {leaf_id}: {ntok} tokens, "
-                f"{entry['bytes'] / 2**20:.0f} MB from {entry['file']}"
+                f"KV cache unparked leaf {leaf_id}: {depth} of {entry['ntok']} tokens restored "
+                f"({entry['bytes'] / 2**20:.0f} MB from {entry['file']}, common prefix {lcp})"
             )
             return True
         except Exception as ex:

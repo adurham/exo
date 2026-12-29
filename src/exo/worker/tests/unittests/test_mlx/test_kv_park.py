@@ -88,3 +88,26 @@ class TestKVPark:
         pc = KVPrefixCache(None, max_sessions=1)
         assert pc._park is None
         assert not any(park_env.iterdir())
+
+    def test_partial_prefix_restores_deepest_snapshot_below_it(self, park_env):
+        """A next prompt that only shares a prefix (e.g. its tokenization changes a few
+        tokens before the end) restores the deepest snapshot at or below the common prefix."""
+        pc = KVPrefixCache(None, max_sessions=1, park_tag="test/model")
+        model = SimpleNamespace(
+            layers=[None, None],
+            make_cache=lambda: [_qsa_cache(0), _linear_cache(0)],
+        )
+        a = mx.array(list(range(1, 11)), dtype=mx.int32)  # 10 tokens
+        full = [_qsa_cache(10), _linear_cache(10)]
+        snap4 = snapshot_ssm_states([_qsa_cache(4), _linear_cache(4)], 4)
+        pc.add_kv_cache(a, full, [snap4])
+        b = mx.array(list(range(100, 110)), dtype=mx.int32)
+        fb = [_qsa_cache(10), _linear_cache(10)]
+        pc.add_kv_cache(b, fb, [snapshot_ssm_states(fb, 10)])  # evicts A -> parked
+
+        # shares 8 tokens with A, then diverges (like the last tokens of a prompt changing)
+        c = mx.array(list(range(1, 9)) + [77, 78], dtype=mx.int32)
+        cache, remaining, matched, _ = pc.get_kv_cache(model, c)
+        assert matched is not None
+        assert int(cache[0].offset) == 4
+        assert int(remaining.shape[0]) == 6
