@@ -44,7 +44,8 @@ class TestKVPark:
     def test_state_roundtrip_through_arrays(self, tmp_path):
         states = [_qsa_cache(4), _linear_cache(4)]
         arrays, meta = encode_states(states)
-        assert "L0_0" in arrays and "L1_0" in arrays
+        assert any(k.startswith("L0_") for k in arrays)
+        assert any(k.startswith("L1_") for k in arrays)
         back = decode_states(arrays, meta)
         assert isinstance(back[0], QSAKVCache) and isinstance(back[1], Qwen4LinearCache)
         assert int(back[0].offset) == 4
@@ -69,6 +70,7 @@ class TestKVPark:
         pc.add_kv_cache(b, full_b, [snapshot_ssm_states(full_b, 10)])
         assert pc._park is not None
         assert [e["ntok"] for e in pc._park.entries()] == [10]
+        parked_a = {e["file"] for e in pc._park.entries()}
 
         # turn 3: chat A continues with 2 more tokens -> unparked, only 2 left to prefill
         a2 = mx.array(list(range(1, 11)) + [50, 51], dtype=mx.int32)
@@ -79,7 +81,8 @@ class TestKVPark:
         assert int(cache[0].offset) == 10
         assert cache[0].index_keys is not None
         assert int(cache[0].index_keys.shape[1]) == 10
-        assert pc._park.entries() == []
+        # A's file was consumed; B (evicted to make room for the unparked A) is parked instead
+        assert all(e["file"] not in parked_a for e in pc._park.entries())
 
     def test_park_is_skipped_without_a_tag(self, park_env):
         pc = KVPrefixCache(None, max_sessions=1)

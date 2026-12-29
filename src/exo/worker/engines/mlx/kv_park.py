@@ -178,7 +178,7 @@ class KVParkStore:
         arrays["tokens"] = mx.array(np.ascontiguousarray(tokens_np, dtype=np.int32))
         meta["ntok"] = str(ntok)
         meta["sha"] = sha
-        tmp = path + ".tmp"
+        tmp = path + ".tmp.safetensors"  # mlx appends .safetensors when the name lacks it
         mx.save_safetensors(tmp, arrays, meta)
         os.replace(tmp, path)
         entry = {
