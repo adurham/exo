@@ -47,10 +47,13 @@ if TYPE_CHECKING:
 
 # Fraction of device memory above which LRU eviction kicks in.
 # Smaller machines need more aggressive eviction.
+# A 128 GB Studio here runs one model and raises iogpu.wired_limit_mb to 120000 (117.2 GiB);
+# 0.90 of 128 GiB = 115.2 GiB is as far as the GPU memory can go without crossing that
+# limit, so cached chats are not evicted before the machine is actually full. (adurham fork)
 def _default_memory_threshold() -> float:
     total_gb = Memory.from_bytes(psutil.virtual_memory().total).in_gb
     if total_gb >= 128:
-        return 0.85
+        return 0.90
     if total_gb >= 64:
         return 0.80
     if total_gb >= 32:
