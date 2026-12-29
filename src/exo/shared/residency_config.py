@@ -73,7 +73,14 @@ class ManagedModel(_Strict):
     @model_validator(mode="after")
     def _usable(self) -> Self:
         cap = self.settings.max_prefix_sessions
-        if cap is None or cap < 1:
+        if cap is None:
+            # A byte budget is the other way to bound the prefix cache (memory-based:
+            # plenty of small chats plus a few huge ones). One of the two must be said.
+            if not self.settings.max_prefix_bytes:
+                raise ValueError(
+                    f"{self.model_id}: settings needs max_prefix_sessions or max_prefix_bytes"
+                )
+        elif cap < 1:
             raise ValueError(
                 f"{self.model_id}: settings.max_prefix_sessions must be a number above 0"
             )

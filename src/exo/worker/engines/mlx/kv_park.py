@@ -22,7 +22,10 @@ in trie edges, which are not saved here.
 
 Environment: ``EXO_KV_PARK`` (default 1), ``EXO_KV_PARK_DIR``
 (default ``~/.exo/kv_park``), ``EXO_KV_PARK_MAX_GB`` (default 48),
-``EXO_KV_PARK_MIN_TOKENS`` (default 256).
+``EXO_KV_PARK_MIN_TOKENS`` (default 4096: a smaller chat is dropped, not parked —
+re-prefilling 4K tokens is ~2.5 s, and parking a small chat writes ~200 MB because
+of the 16,384-row initial chunk: 55 tiny parks wrote 9.8 GB in 15 min before this
+floor).
 """
 
 from __future__ import annotations
@@ -51,9 +54,9 @@ def store_for(tag: str | None) -> "KVParkStore | None":
     root = os.environ.get("EXO_KV_PARK_DIR", os.path.expanduser("~/.exo/kv_park"))
     try:
         max_bytes = int(float(os.environ.get("EXO_KV_PARK_MAX_GB", "48")) * 2**30)
-        min_tokens = int(os.environ.get("EXO_KV_PARK_MIN_TOKENS", "256"))
+        min_tokens = int(os.environ.get("EXO_KV_PARK_MIN_TOKENS", "4096"))
     except ValueError:
-        max_bytes, min_tokens = 48 * 2**30, 256
+        max_bytes, min_tokens = 48 * 2**30, 4096
     safe = "".join(c if c.isalnum() or c in "-_." else "_" for c in tag)
     return KVParkStore(os.path.join(root, safe), max_bytes, min_tokens)
 
