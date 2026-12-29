@@ -134,9 +134,18 @@ def encode_states(states: list[Any]) -> tuple[dict[str, mx.array], dict[str, str
         if c is None:
             raise ValueError("a None layer cannot be parked")
         classes.append(_class_of(c))
-        specs.append(_enc(c.state, f"L{i}", arrays))
+        spec: dict[str, Any] = {"main": _enc(c.state, f"L{i}", arrays)}
+        draft = getattr(c, "draft", None)
+        if draft is not None:
+            # Qwen4's LastCache (last sparse layer) also carries the draft head's rows
+            spec["draft"] = {
+                "cls": _class_of(draft),
+                "state": _enc(draft.state, f"D{i}_s", arrays),
+                "ends": _enc(draft.ends, f"D{i}_e", arrays),
+            }
+        specs.append(spec)
     meta = {
-        "kv_park": "2",
+        "kv_park": "3",
         "classes": json.dumps(classes),
         "states": json.dumps(specs),
     }
@@ -172,7 +181,18 @@ def decode_states(arrays: dict[str, mx.array], meta: dict[str, str]) -> list[Any
     out: list[Any] = []
     for i, (module_name, class_name) in enumerate(classes):
         cls = getattr(importlib.import_module(module_name), class_name)
-        out.append(cls.from_state(_dec(specs[i], f"L{i}", arrays)))
+        sp = specs[i]
+        if isinstance(sp, dict) and "main" in sp:
+            obj = cls.from_state(_dec(sp["main"], f"L{i}", arrays))
+            dj = sp.get("draft")
+            if dj is not None:
+                dcls = getattr(importlib.import_module(dj["cls"][0]), dj["cls"][1])
+                d = dcls.from_state(_dec(dj["state"], f"D{i}_s", arrays))
+                d.ends = _dec(dj["ends"], f"D{i}_e", arrays)
+                obj.draft = d
+        else:  # older format: the state spec directly
+            obj = cls.from_state(_dec(sp, f"L{i}", arrays))
+        out.append(obj)
     return out
 
 
@@ -319,17 +339,18 @@ class KVParkStore:
 
     def find(self, prompt_np: np.ndarray, longer_than: int) -> tuple[dict[str, Any] | None, int]:
         """The parked leaf sharing the most leading tokens with the prompt, if that
-        is more than ``longer_than``. Returns (entry, common prefix length)."""
+        is more than ``longer_than``. Returns (entry or None, longest common prefix)."""
         best: dict[str, Any] | None = None
-        best_len = longer_than
+        best_len = 0
         for e in self.entries():
             toks = self._tokens(e)
             if toks is None:
                 continue
             lcp = common_prefix_len(toks, prompt_np)
             if lcp > best_len:
-                best, best_len = e, lcp
-        return best, best_len
+                best_len = lcp
+                best = e if lcp > longer_than else None
+        return (best, best_len) if best is not None else (None, best_len)
 
     def load(self, entry: dict[str, Any]) -> tuple[list[Any], list[tuple[int, list[Any]]]] | None:
         """Read a parked leaf back: (leaf states, snapshots). Does not consume it."""

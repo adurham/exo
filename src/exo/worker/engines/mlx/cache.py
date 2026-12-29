@@ -2486,6 +2486,11 @@ class KVPrefixCache:
             prompt_np = np.ascontiguousarray(np.asarray(prompt_tokens), dtype=np.int32)
             entry, lcp = self._park.find(prompt_np, match_length)
             if entry is None:
+                logger.debug(
+                    f"KV cache unpark: no parked prompt shares more than the trie match "
+                    f"{match_length} (best parked prefix {lcp}, prompt {int(prompt_np.shape[0])} tok, "
+                    f"parked {[(e['ntok'], str(e['tokfile'])[:8]) for e in self._park.entries()]})"
+                )
                 return False
             target = min(lcp, int(prompt_np.shape[0]) - 1)
             loaded = self._park.load(entry)
