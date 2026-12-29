@@ -47,13 +47,14 @@ if TYPE_CHECKING:
 
 # Fraction of device memory above which LRU eviction kicks in.
 # Smaller machines need more aggressive eviction.
-# A 128 GB Studio here runs one model and raises iogpu.wired_limit_mb to 122880 (120 GiB, RAM - 8);
-# 0.92 of 128 GiB = 117.8 GiB stays 2.2 GiB under that limit, so cached chats are not evicted
-# before the machine is actually full. (adurham fork)
+# adurham fork: a 128 GB Studio never evicts a cached chat on its own. 1.0 is "never":
+# eviction there is only the explicit maxPrefixSessions cap; the wired limit
+# (iogpu.wired_limit_mb = RAM - 8 GiB) is the ceiling, and crossing it fails an
+# allocation instead of dropping someone's chat.
 def _default_memory_threshold() -> float:
     total_gb = Memory.from_bytes(psutil.virtual_memory().total).in_gb
     if total_gb >= 128:
-        return 0.92
+        return 1.0
     if total_gb >= 64:
         return 0.80
     if total_gb >= 32:
