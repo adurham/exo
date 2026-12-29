@@ -463,7 +463,10 @@ class NGramTable:
                 found.setdefault(int(match["shard"]), {})[match["name"]] = key
         if not found or sorted(found) != list(range(len(found))):
             raise ValueError(f"qwen4_exp: no complete n-gram table under {prefix}")
-        if f"{prefix}.weight_scale" in weight_map:
+        # A weight_scale beside a complete shard set is unused (qwen4_moe's sanitize
+        # drops it); only a table with no shards at all is unsupported, and that
+        # already failed above.
+        if f"{prefix}.weight_scale" in weight_map and not found:
             raise ValueError(
                 "qwen4_exp: this n-gram table layout (with a weight_scale) is not supported"
             )
