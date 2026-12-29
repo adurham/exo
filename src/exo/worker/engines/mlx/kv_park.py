@@ -34,6 +34,7 @@ import hashlib
 import importlib
 import json
 import os
+import threading
 import time
 from typing import Any
 
@@ -62,6 +63,27 @@ def store_for(tag: str | None) -> "KVParkStore | None":
         max_bytes, min_tokens = 72 * 2**30, 4096
     safe = "".join(c if c.isalnum() or c in "-_." else "_" for c in tag)
     return KVParkStore(os.path.join(root, safe), max_bytes, min_tokens)
+
+
+def fingerprint_for_dir(model_dir: str, extra: str = "") -> str:
+    """A short hash of a model directory's checkpoint files (name, size, mtime) plus
+    ``extra`` (e.g. the KV cache bits): a re-quantized or replaced checkpoint under the
+    same model id must never restore KV computed from other weights (Fable consult)."""
+    h = hashlib.sha256()
+    h.update(extra.encode())
+    try:
+        names = sorted(os.listdir(model_dir))
+    except OSError:
+        names = []
+    for n in names:
+        if not (n.endswith(".safetensors") or n.endswith(".json")):
+            continue
+        try:
+            st = os.stat(os.path.join(model_dir, n))
+        except OSError:
+            continue
+        h.update(f"{n}:{st.st_size}:{st.st_mtime_ns}".encode())
+    return h.hexdigest()[:12]
 
 
 def _sha(tokens: np.ndarray) -> str:
@@ -242,12 +264,19 @@ class KVParkStore:
         self.min_tokens = min_tokens
         self._entries: list[dict[str, Any]] | None = None
         self._tokens_cache: dict[str, np.ndarray] = {}
+        # park writes run in a background thread (EXO_KV_PARK_ASYNC); put/consume/
+        # entries are shared with the request thread
+        self._lock = threading.RLock()
 
     # ── index ────────────────────────────────────────────────────────────
     def _index_path(self) -> str:
         return os.path.join(self.dir, "index.json")
 
     def entries(self) -> list[dict[str, Any]]:
+        with self._lock:
+            return self._entries_locked()
+
+    def _entries_locked(self) -> list[dict[str, Any]]:
         if self._entries is not None:
             return self._entries
         try:
@@ -278,42 +307,68 @@ class KVParkStore:
         states: list[Any],
         snapshots: list[tuple[int, list[Any]]] | None = None,
     ) -> dict[str, Any] | None:
+        prep = self.prepare(tokens_np, states, snapshots)
+        if prep is None:
+            return None
+        return self.write_prepared(prep)
+
+    def prepare(
+        self,
+        tokens_np: np.ndarray,
+        states: list[Any],
+        snapshots: list[tuple[int, list[Any]]] | None = None,
+    ) -> tuple[Any, ...] | None:
+        """Everything that touches the live mlx objects, on the caller's thread:
+        flatten the states into arrays + metadata. Returns (ntok, sha, tokens_np,
+        arrays, meta, snapshots) or None when the token count is below min_tokens.
+        The caller evaluates the arrays before handing them to write_prepared (a
+        worker thread has no mlx stream of its own)."""
         ntok = int(tokens_np.shape[0])
         if ntok < self.min_tokens:
             return None
         sha = _sha(tokens_np)
-        entries = self.entries()
-        for e in entries:
-            if e.get("sha") == sha and e.get("ntok") == ntok:
-                return e  # already parked
-        name = f"{ntok}-{sha[:16]}.safetensors"
-        path = os.path.join(self.dir, name)
-        tokfile = f"{ntok}-{sha[:16]}.tokens.npy"
-        tokpath = os.path.join(self.dir, tokfile)
-        os.makedirs(self.dir, exist_ok=True)
         arrays, meta = encode_states(states)
         meta["snapshots"] = encode_snapshots(snapshots or [], arrays, ntok)
         arrays["tokens"] = mx.array(np.ascontiguousarray(tokens_np, dtype=np.int32))
         meta["ntok"] = str(ntok)
         meta["sha"] = sha
-        tmp = path + ".tmp.safetensors"  # mlx appends .safetensors when the name lacks it
-        mx.save_safetensors(tmp, arrays, meta)
-        os.replace(tmp, path)
-        np.save(tokpath, np.ascontiguousarray(tokens_np, dtype=np.int32))
-        depths = sorted({int(d) for d, _ in (snapshots or [])} | {ntok})
-        entry = {
-            "file": name,
-            "tokfile": tokfile,
-            "ntok": ntok,
-            "depths": depths,
-            "sha": sha,
-            "bytes": os.path.getsize(path) + os.path.getsize(tokpath),
-            "created": time.time(),
-        }
-        entries.append(entry)
-        self._trim(entries)
-        self._save_index()
-        return entry if entry in entries else None
+        return (ntok, sha, tokens_np, arrays, meta, snapshots)
+
+    def write_prepared(self, prep: tuple[Any, ...]) -> dict[str, Any] | None:
+        """Write already-prepared (and evaluated) arrays: file I/O only, safe in a
+        worker thread; serialised by the store lock so two writers of the same leaf
+        (prepark + eviction) do not duplicate an entry."""
+        ntok, sha, tokens_np, arrays, meta, snapshots = prep
+        with self._lock:
+            entries = self.entries()
+            for e in entries:
+                if e.get("sha") == sha and e.get("ntok") == ntok:
+                    return e  # already parked
+            name = f"{ntok}-{sha[:16]}.safetensors"
+            path = os.path.join(self.dir, name)
+            tokfile = f"{ntok}-{sha[:16]}.tokens.npy"
+            tokpath = os.path.join(self.dir, tokfile)
+            os.makedirs(self.dir, exist_ok=True)
+            # mlx appends .safetensors when the name lacks it; per-thread name: two
+            # park writes of the same leaf must not share a temp file
+            tmp = f"{path}.{os.getpid()}.{threading.get_ident()}.tmp.safetensors"
+            mx.save_safetensors(tmp, arrays, meta)
+            os.replace(tmp, path)
+            np.save(tokpath, np.ascontiguousarray(tokens_np, dtype=np.int32))
+            depths = sorted({int(d) for d, _ in (snapshots or [])} | {ntok})
+            entry = {
+                "file": name,
+                "tokfile": tokfile,
+                "ntok": ntok,
+                "depths": depths,
+                "sha": sha,
+                "bytes": os.path.getsize(path) + os.path.getsize(tokpath),
+                "created": time.time(),
+            }
+            entries.append(entry)
+            self._trim(entries)
+            self._save_index()
+            return entry if entry in entries else None
 
     def _trim(self, entries: list[dict[str, Any]]) -> None:
         # Drop the least re-prefill value per disk byte first: tokens saved (the
@@ -341,11 +396,12 @@ class KVParkStore:
         self._tokens_cache.pop(str(entry.get("tokfile")), None)
 
     def _drop(self, entry: dict[str, Any]) -> None:
-        entries = self.entries()
-        if entry in entries:
-            entries.remove(entry)
-            self._save_index()
-        self._unlink(entry)
+        with self._lock:
+            entries = self.entries()
+            if entry in entries:
+                entries.remove(entry)
+                self._save_index()
+            self._unlink(entry)
 
     # ── read ─────────────────────────────────────────────────────────────
     def _tokens(self, entry: dict[str, Any]) -> np.ndarray | None:
@@ -401,4 +457,5 @@ class KVParkStore:
 
     def consume(self, entry: dict[str, Any]) -> None:
         """The leaf is back in RAM: forget the file."""
-        self._drop(entry)
+        with self._lock:
+            self._drop(entry)

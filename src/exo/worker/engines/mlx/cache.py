@@ -1,5 +1,6 @@
 import gc
 import os
+import threading
 import time
 import zlib
 from collections.abc import Sequence
@@ -1024,6 +1025,7 @@ class KVPrefixCache:
         # Leaves the session cap evicts are parked on the node's SSD (kv_park.py) and put back
         # when a prompt starts with the parked one. None (no park_tag) = no parking.
         self._park: KVParkStore | None = kv_park_store_for(park_tag)
+        self._preparked: tuple[int, int] | None = None
         # Populated only while an _evict_if_needed call is in flight (and only
         # when EXO_CACHE_EVICT_TIMING_LOG=1). get_memory_used_percentage
         # checks `is not None` to attribute its wall-time to the enclosing
@@ -1124,6 +1126,7 @@ class KVPrefixCache:
             )
         timing_on = _CACHE_EVICT_TIMING_LOG
         _t_add_start = time.perf_counter() if timing_on else 0.0
+        self._prepark_cold()  # one cold leaf to disk in the background, ahead of eviction
         self._incoming = _Incoming(prompt_tokens, ssm_snapshots)
         try:
             self._evict_if_needed()
@@ -2478,6 +2481,15 @@ class KVPrefixCache:
             node = node.parent
         return False
 
+    @staticmethod
+    def _park_async_on() -> bool:
+        return os.environ.get("EXO_KV_PARK_ASYNC", "1").strip().lower() not in (
+            "0",
+            "off",
+            "false",
+            "no",
+        )
+
     def _park_leaf(self, leaf: "_Leaf") -> None:
         """Write an evicted leaf to the SSD park before it is dropped.
 
@@ -2489,16 +2501,35 @@ class KVPrefixCache:
         for the recurrent layers (a deliberate no-deepcopy), so for a grown leaf
         leaf_layer_caches holds a mix of depths. Snapshot states are all at their
         snapshot's depth. Small, low-priority and vision leaves are not parked. Never
-        raises.
+        raises. With EXO_KV_PARK_ASYNC on (default) only the payload is gathered here
+        (share() views are copy-on-write safe) and the encode + file write run in a
+        daemon thread, so eviction does not block on the disk.
         """
-        if self._park is None:
+        payload = self._park_payload(leaf)
+        if payload is None:
             return
+        if not self._park_async_on():
+            self._park_write(*payload)
+            return
+        threading.Thread(
+            target=self._park_thread_entry, args=payload, daemon=True, name="kv-park-write"
+        ).start()
+
+    def _park_thread_entry(self, *args: Any) -> None:
+        try:
+            self._park_write(*args)
+        except Exception as ex:
+            logger.error(f"KV cache park failed: {ex}")
+
+    def _park_payload(self, leaf: "_Leaf") -> tuple[Any, ...] | None:
+        if self._park is None:
+            return None
         caches = leaf.leaf_layer_caches
         if not caches or any(c is None for c in caches) or leaf.low_priority:
-            return
+            return None
         ntok = int(leaf.full_tokens.shape[0])
         if ntok < self._park.min_tokens or self._leaf_has_media(leaf):
-            return
+            return None
         try:
             snaps = list(leaf.leaf_snapshots or [])
             if snaps:
@@ -2517,20 +2548,72 @@ class KVPrefixCache:
                 or base_depth < self._park.min_tokens
                 or any(st is None for st in states)
             ):
-                return
+                return None
             tokens_np = np.ascontiguousarray(
                 np.asarray(leaf.full_tokens[:base_depth]), dtype=np.int32
             )
             snap_args = [(int(s.token_count), s.states) for s in snaps]
-            entry = self._park.put(tokens_np, states, snap_args)
+            # Flatten and evaluate here, on the request thread: the worker thread has
+            # no mlx stream of its own, and save_safetensors of evaluated arrays is
+            # plain file I/O.
+            prep = self._park.prepare(tokens_np, states, snap_args)
+            if prep is None:
+                return None
+            mx.eval(list(prep[3].values()))
+            return (leaf.leaf_id, prep, base_depth, len(snap_args))
+        except Exception as ex:  # a park failure must never break eviction
+            logger.error(f"KV cache park failed for leaf {leaf.leaf_id}: {ex}")
+            return None
+
+    def _park_write(
+        self, leaf_id: int, prep: tuple[Any, ...], base_depth: int, n_snapshots: int
+    ) -> None:
+        assert self._park is not None
+        try:
+            entry = self._park.write_prepared(prep)
             if entry is None:
                 return
             logger.info(
-                f"KV cache parked leaf {leaf.leaf_id}: {base_depth} tokens, "
-                f"{entry['bytes'] / 2**20:.0f} MB, {len(snap_args)} snapshots -> {entry['file']}"
+                f"KV cache parked leaf {leaf_id}: {base_depth} tokens, "
+                f"{entry['bytes'] / 2**20:.0f} MB, {n_snapshots} snapshots -> {entry['file']}"
             )
         except Exception as ex:  # a park failure must never break eviction
-            logger.error(f"KV cache park failed for leaf {leaf.leaf_id}: {ex}")
+            logger.error(f"KV cache park failed for leaf {leaf_id}: {ex}")
+
+    def _prepark_cold(self) -> None:
+        """While a new prompt is served, write one cold resident leaf to the park in
+        the background, so the cap's later eviction finds the file already made (the
+        write is off the eviction path; Fable consult). put() dedupes on the token
+        hash, so a leaf already parked costs one hash; the same leaf is not spawned
+        twice in a row."""
+        if self._park is None or not self._park_async_on():
+            return
+        try:
+            cand: _Leaf | None = None
+            for leaf in self._leaves.values():
+                if (
+                    leaf.leaf_id == self._active_leaf_id
+                    or leaf.pinned
+                    or leaf.low_priority
+                    or int(leaf.full_tokens.shape[0]) < self._park.min_tokens
+                ):
+                    continue
+                if cand is None or leaf.last_used < cand.last_used:
+                    cand = leaf
+            if cand is None:
+                return
+            key = (cand.leaf_id, int(cand.full_tokens.shape[0]))
+            if self._preparked == key:
+                return
+            payload = self._park_payload(cand)
+            if payload is None:
+                return
+            self._preparked = key
+            threading.Thread(
+                target=self._park_thread_entry, args=payload, daemon=True, name="kv-park-write"
+            ).start()
+        except Exception as ex:
+            logger.debug(f"KV cache prepark skipped: {ex}")
 
     def _unpark(
         self,

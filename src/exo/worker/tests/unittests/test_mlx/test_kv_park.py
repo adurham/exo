@@ -37,6 +37,7 @@ def park_env(tmp_path, monkeypatch):
     monkeypatch.setenv("EXO_KV_PARK_DIR", str(tmp_path))
     monkeypatch.setenv("EXO_KV_PARK_MIN_TOKENS", "1")
     monkeypatch.setenv("EXO_KV_PARK_MAX_GB", "1")
+    monkeypatch.setenv("EXO_KV_PARK_ASYNC", "0")  # tests want the write done on return
     return tmp_path
 
 
@@ -147,3 +148,33 @@ class TestKVPark:
         states, snaps = loaded
         assert int(states[0].offset) == 10
         assert [d for d, _ in snaps] == [10]
+
+    def test_async_park_and_prepark_write_in_the_background(self, park_env, monkeypatch):
+        import time as _time
+
+        monkeypatch.setenv("EXO_KV_PARK_ASYNC", "1")
+        pc = KVPrefixCache(None, max_sessions=None, park_tag="test/model")  # no eviction
+        a = mx.array(list(range(1, 11)), dtype=mx.int32)
+        fa = [_qsa_cache(10), _linear_cache(10)]
+        pc.add_kv_cache(a, fa, [snapshot_ssm_states(fa, 10)])
+        b = mx.array(list(range(100, 110)), dtype=mx.int32)
+        fb = [_qsa_cache(10), _linear_cache(10)]
+        pc.add_kv_cache(b, fb, [snapshot_ssm_states(fb, 10)])  # prepark of A spawns here
+        deadline = _time.time() + 5
+        while _time.time() < deadline and not pc._park.entries():
+            _time.sleep(0.02)
+        assert pc._park.entries(), "prepark thread wrote nothing"
+        assert len(pc._leaves) == 2  # nothing was evicted: prepark only copies to disk
+
+    def test_fingerprint_for_dir_changes_with_the_checkpoint(self, tmp_path):
+        from exo.worker.engines.mlx.kv_park import fingerprint_for_dir
+
+        d = tmp_path / "m"
+        d.mkdir()
+        (d / "model-00001.safetensors").write_bytes(b"x" * 10)
+        (d / "config.json").write_text("{}")
+        f1 = fingerprint_for_dir(str(d), "kv_bits=None")
+        assert f1 == fingerprint_for_dir(str(d), "kv_bits=None")
+        assert f1 != fingerprint_for_dir(str(d), "kv_bits=8")
+        (d / "model-00001.safetensors").write_bytes(b"x" * 11)
+        assert fingerprint_for_dir(str(d), "kv_bits=None") != f1

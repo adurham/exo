@@ -179,13 +179,29 @@ class MlxBuilder(Builder):
         # of repeated OOM wedges as Hermes accumulated leaves across
         # turns.
         instance = self.bound_instance.instance if self.bound_instance else None
+        # Park files are keyed by the checkpoint they were computed from: a
+        # re-quantized or replaced model under the same id must not restore old KV
+        # (Fable consult). name + size + mtime of the .safetensors/.json files + the
+        # KV cache bits, 12 hex chars.
+        park_tag = str(self.model_id)
+        try:
+            from exo.worker.engines.mlx.kv_park import fingerprint_for_dir
+
+            kv_bits = getattr(instance, "kv_cache_bits", None)
+            park_tag = (
+                str(self.model_id)
+                + "-"
+                + fingerprint_for_dir(build_model_path(str(self.model_id)), f"kv_bits={kv_bits}")
+            )
+        except Exception as ex:  # no fingerprint: keep the plain id
+            logger.warning(f"kv_park: no model fingerprint: {ex}")
         kv_prefix_cache = KVPrefixCache(
             self.group,
             max_sessions=getattr(instance, "max_prefix_sessions", None),
             max_bytes=getattr(instance, "max_prefix_bytes", None),
             max_kv_tokens=getattr(instance, "max_kv_tokens", None),
             kv_cache_bits=getattr(instance, "kv_cache_bits", None),
-            park_tag=str(self.model_id),
+            park_tag=park_tag,
         )
 
         device_rank = 0 if self.group is None else self.group.rank()
