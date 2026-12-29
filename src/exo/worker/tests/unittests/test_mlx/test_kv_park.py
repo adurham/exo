@@ -111,3 +111,17 @@ class TestKVPark:
         assert matched is not None
         assert int(cache[0].offset) == 4
         assert int(remaining.shape[0]) == 6
+
+    def test_byte_cap_evicts_without_a_session_cap(self, park_env):
+        pc = KVPrefixCache(None, park_tag="test/model")  # no session cap: bytes bound it
+        a = mx.array(list(range(1, 11)), dtype=mx.int32)
+        fa = [_qsa_cache(10), _linear_cache(10)]
+        pc.add_kv_cache(a, fa, [snapshot_ssm_states(fa, 10)])
+        size = pc._total_bytes()
+        b = mx.array(list(range(100, 110)), dtype=mx.int32)
+        fb = [_qsa_cache(10), _linear_cache(10)]
+        pc.add_kv_cache(b, fb, [snapshot_ssm_states(fb, 10)])
+        assert len(pc._leaves) == 2
+        pc._max_bytes = size
+        pc._evict_if_needed()
+        assert len(pc._leaves) <= 1
